@@ -227,6 +227,7 @@ int getopt_long(int argc, char* const argv[], const char* optstring,
                 if (longindex) *longindex = i;
                 ++optind;
                 g_optpos = 1;
+                if (eq && longopts[i].has_arg == no_argument) return '?';
                 if (longopts[i].has_arg == required_argument) {
                     if (eq) {
                         optarg = const_cast<char*>(eq + 1);
@@ -307,7 +308,7 @@ long sysconf(int name) {
     switch (name) {
         case _SC_OPEN_MAX: return proc_limit("fds_per_task=");
         case _SC_CHILD_MAX: return proc_limit("tasks=");
-#if defined(__sparc__) && defined(__arch64__)
+#if (defined(__sparc__) && defined(__arch64__)) || defined(__alpha__)
         case _SC_PAGESIZE: return 8192L;
 #else
         case _SC_PAGESIZE: return 4096L;

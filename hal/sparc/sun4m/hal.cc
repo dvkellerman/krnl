@@ -4,9 +4,12 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "abi/platform.h"
 #include "abi/ring.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
+#include "../../common/ofw_fdt.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
 
@@ -27,6 +30,10 @@ struct TrapFrame32 {
 static_assert(sizeof(TrapFrame32) == 96);
 static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage));
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame32* frame);
+// trap.S: user windows the trap entry could not spill (count, then 17 words each), and the
+// user stack address a window handler could not reach
+uint32_t g_sparc32_win_stash[1 + 7 * 17];
+uint32_t g_sparc32_win_fault_va;
 }
 
 namespace {
@@ -109,9 +116,15 @@ struct AspaceRec {
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+char g_cmdline[256];
+alignas(8) uint8_t g_ofw_fdt[32768];
+uint32_t g_ofw_fdt_size = 0;
+hal::PlatformDevice g_platform_devs[16];
+size_t g_platform_dev_count = 0;
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame32* g_current_task = nullptr;
+hal::TaskContext* g_current_ctx = nullptr;
 hal::AspaceId g_current_aspace = 0;
 uint64_t g_timer_base_us = 0;
 uint32_t g_timer_period_us = 10000u;
@@ -137,6 +150,10 @@ uint64_t timer_now() {
 }
 
 void timer_set_next(uint64_t delta_ticks) {
+    // Writing the Slavio Limit register resets the hardware counter to 0;
+    // fold the elapsed microseconds into g_timer_base_us so timer_now() never stalls.
+    const uint32_t elapsed = (mmio_r32(kSysTimerBase + 4u) >> 9) & 0x001FFFFFu;
+    g_timer_base_us += elapsed;
     uint32_t us = (delta_ticks > 500000u) ? 500000u : static_cast<uint32_t>(delta_ticks);
     if (us < 1000u) us = 1000u;
     g_timer_period_us = us;
@@ -288,7 +305,9 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         else if (x) acc = 2u;
         l3[i3] = srmmu_pte(static_cast<uint32_t>(pa), acc, (flags & hal::kMapDevice) == 0);
     }
+    // The page flush acts on the current context; the TLB is tagged by context, so another aspace needs a full flush
     if (g_current_aspace == id) srmmu_flush_page(v);
+    else srmmu_flush_all();
     return true;
 }
 
@@ -321,20 +340,14 @@ void aspace_switch(hal::AspaceId id) {
     if (id != 0 && !g_aspaces.get(id)) return;
     g_current_aspace = id;
     srmmu_wr(kSrmmuRegCtx, id);
-    // Mask all Slavio IRQs and stop/ack CPU0 timer left active by OpenBIOS.
-    mmio_w32(kSysIntBase + 0x0Cu, 0xFFFFFFFFu);
-    mmio_w32(0x71D00000u, 0u);
-    (void)mmio_r32(0x71D00000u);
-    mmio_w32(0x71E00004u, 0xFFFFFFFFu);
-    (void)mmio_r32(kSysTimerBase + 0u);
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    __builtin_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
+    memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), 0, len);
+    memset(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), 0, len);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -363,9 +376,38 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
                                               [](hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); });
 }
 
+[[noreturn]] void halt();
+
+// Moves the windows the trap entry stashed (trap.S) into the current task.
+void take_stashed_windows() {
+    const uint32_t n = g_sparc32_win_stash[0];
+    g_sparc32_win_stash[0] = 0;
+    if (!g_current_ctx) return;
+    auto& b = g_current_ctx->wbuf;
+    for (uint32_t i = 0; i < n && b.count < 7u; ++i) memcpy(b.win[b.count++], &g_sparc32_win_stash[1u + i * 17u], 68u);
+}
+
+// Writes the current task's stashed windows to its stack, faulting the pages in; false
+// when the task was killed or blocked and another one is current now.
+bool flush_windows() {
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) {
+        auto& b = g_current_ctx->wbuf;
+        const uint32_t* w = b.win[b.count - 1u];
+        if ((w[0] & 7u) == 0 && copy_to_user(w[0], w + 1, 64u)) {
+            --b.count;
+            continue;
+        }
+        if (!g_callbacks || !g_callbacks->on_user_fault) halt();
+        const hal::TaskContext* ctx = g_current_ctx;
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, w[0]);
+        if (g_current_ctx != ctx) return false;
+    }
+    return true;
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame32*>(ctx->storage);
-    __builtin_memset(f, 0, sizeof(*f));
+    memset(f, 0, sizeof(*f));
     uint32_t cur_psr = 0;
     asm volatile("rd %%psr, %0" : "=r"(cur_psr));
     // User PSR: preserve IMPL/VER, EF=1, S=1 (before rett), PS=0 (user), PIL=0, ET=0.
@@ -373,9 +415,10 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->pc   = static_cast<uint32_t>(entry);
     f->npc  = static_cast<uint32_t>(entry + 4u);
     f->o[0] = static_cast<uint32_t>(arg0);
-    // SPARCv8 ABI requires a 96-byte register save + struct-return + 6-arg frame at [%sp].
-    f->o[6] = static_cast<uint32_t>((user_sp - 96u) & ~7u);
+    // SPARCv8 Linux ABI: 64-byte register window save area below argc at [sp + 64].
+    f->o[6] = static_cast<uint32_t>((user_sp - 64u) & ~7u);
     ctx->fpu_valid = 0;
+    ctx->wbuf.count = 0;
     ctx->step = false;
     ctx->tls = 0;
 }
@@ -393,8 +436,82 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame32*>(ctx->storage)->g[7];
 }
 
-void ctx_store(hal::TaskContext*) {}
-void ctx_load(const hal::TaskContext*) {}
+// %f0..%f31 and %fsr (132 bytes). User tasks run with PSR.EF, the kernel's own code need not.
+constexpr uint32_t kPsrEf = 0x1000u;
+alignas(16) const uint8_t g_zero_fpu[136]{};
+
+void fpu_save(uint8_t* p) {
+    uint32_t psr = 0, ef = 0;
+    asm volatile(
+        "rd %%psr, %[psr]\n"
+        "or %[psr], %[bit], %[ef]\n"
+        "wr %[ef], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        "std %%f0, [%[p] + 0]\n"
+        "std %%f2, [%[p] + 8]\n"
+        "std %%f4, [%[p] + 16]\n"
+        "std %%f6, [%[p] + 24]\n"
+        "std %%f8, [%[p] + 32]\n"
+        "std %%f10, [%[p] + 40]\n"
+        "std %%f12, [%[p] + 48]\n"
+        "std %%f14, [%[p] + 56]\n"
+        "std %%f16, [%[p] + 64]\n"
+        "std %%f18, [%[p] + 72]\n"
+        "std %%f20, [%[p] + 80]\n"
+        "std %%f22, [%[p] + 88]\n"
+        "std %%f24, [%[p] + 96]\n"
+        "std %%f26, [%[p] + 104]\n"
+        "std %%f28, [%[p] + 112]\n"
+        "std %%f30, [%[p] + 120]\n"
+        "st %%fsr, [%[p] + 128]\n"
+        "wr %[psr], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        : [psr] "=&r"(psr), [ef] "=&r"(ef)
+        : [p] "r"(p), [bit] "r"(kPsrEf)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint32_t psr = 0, ef = 0;
+    asm volatile(
+        "rd %%psr, %[psr]\n"
+        "or %[psr], %[bit], %[ef]\n"
+        "wr %[ef], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        "ldd [%[p] + 0], %%f0\n"
+        "ldd [%[p] + 8], %%f2\n"
+        "ldd [%[p] + 16], %%f4\n"
+        "ldd [%[p] + 24], %%f6\n"
+        "ldd [%[p] + 32], %%f8\n"
+        "ldd [%[p] + 40], %%f10\n"
+        "ldd [%[p] + 48], %%f12\n"
+        "ldd [%[p] + 56], %%f14\n"
+        "ldd [%[p] + 64], %%f16\n"
+        "ldd [%[p] + 72], %%f18\n"
+        "ldd [%[p] + 80], %%f20\n"
+        "ldd [%[p] + 88], %%f22\n"
+        "ldd [%[p] + 96], %%f24\n"
+        "ldd [%[p] + 104], %%f26\n"
+        "ldd [%[p] + 112], %%f28\n"
+        "ldd [%[p] + 120], %%f30\n"
+        "ld [%[p] + 128], %%fsr\n"
+        "wr %[psr], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        : [psr] "=&r"(psr), [ef] "=&r"(ef)
+        : [p] "r"(p), [bit] "r"(kPsrEf)
+        : "memory");
+}
+
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
 
 constexpr hal::RegDesc kRegs[] = {
     {"npc",  offsetof(TrapFrame32, npc),  4, hal::RegRole::kGp},
@@ -428,11 +545,16 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx;
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx->storage) : nullptr;
     if (aspace != hal::kInvalidAspace) aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) flush_windows();
     hal_enter_user_mode_asm(g_current_task);
 }
 
@@ -471,7 +593,9 @@ void wait_for_interrupt() {
 
 } // namespace
 
-extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
+namespace {
+
+void trap_dispatch(TrapFrame32* frame) {
     const bool from_user = (frame->psr & 0x40u) == 0u;
     TrapFrame32* caller = (from_user && g_current_task) ? g_current_task : nullptr;
     if (caller) *caller = *frame;
@@ -530,6 +654,16 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         return;
     }
 
+    // The window handlers could not reach the user stack at sfar: the entry flush wrote an
+    // overflowing window, an underflowing one needs its page before the restore is retried
+    if (from_user && (frame->tt == 0x05u || frame->tt == 0x06u)) {
+        uint32_t w[16];
+        if (frame->tt == 0x05u || ((frame->sfar & 7u) == 0 && copy_from_user(w, frame->sfar, sizeof(w)))) return;
+        if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, frame->sfar);
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
     if (!from_user) {
         console_write("[sparc32] KERNEL TRAP tt=0x", 27);
         const char* hex = "0123456789abcdef";
@@ -559,8 +693,92 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
     halt();
 }
 
-extern "C" [[noreturn]] void hal_main(uint32_t /*prom_vec*/) {
+} // namespace
+
+extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
+    const bool from_user = (frame->psr & 0x40u) == 0u;
+    if (!from_user) {
+        trap_dispatch(frame);
+        return;
+    }
+    // Stashed windows first: the trap is retried from its saved state if their task cannot go on
+    take_stashed_windows();
+    if (g_current_task) *g_current_task = *frame;
+    bool switched = !flush_windows();
+    if (!switched) trap_dispatch(frame);
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) {
+        if (!flush_windows()) switched = true;
+    }
+    if (switched) {
+        if (!g_current_task) halt();
+        *frame = *g_current_task;
+    }
+}
+
+extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
+    // Capture OpenBIOS/PROM v2+ bootargs (-append) and device tree while firmware mappings are active.
+    if (prom_vec) {
+        const auto* rv = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(prom_vec));
+        if (rv[0] == 0x10010407u) {
+            if (rv[1] >= 2u) {
+                const uint32_t bootargs_pp = rv[0x8Cu / 4u]; // pv_v2bootargs.bootargs
+                if (bootargs_pp) {
+                    const uint32_t bootargs_p = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(bootargs_pp));
+                    if (bootargs_p) {
+                        const char* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(bootargs_p));
+                        size_t i = 0;
+                        while (i + 1 < sizeof(g_cmdline) && s[i]) {
+                            g_cmdline[i] = s[i];
+                            ++i;
+                        }
+                        g_cmdline[i] = '\0';
+                    }
+                }
+            }
+            const auto* nops = reinterpret_cast<const hal::ofw::SunPromNodeOps*>(
+                static_cast<uintptr_t>(rv[0x1Cu / 4u])); // pv_nodeops
+            g_ofw_fdt_size = hal::ofw::flatten_prom_v2_to_fdt(g_ofw_fdt, sizeof(g_ofw_fdt), nops);
+        }
+    }
+
     init_srmmu();
+
+    // Discover platform devices (including SBus ESP SCSI) from the flattened OpenBIOS device tree.
+    if (g_ofw_fdt_size != 0) {
+        hal::fdt::FdtView fdt{};
+        if (hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt)) {
+            (void)hal::fdt::discover_platform_devices(fdt, g_platform_devs, 16u, g_platform_dev_count);
+            // OpenBOOT PROM v2 ESP nodes may carry only `name = "esp"` without a `compatible` property.
+            fdt.walk([&](const hal::fdt::Node& n) {
+                if (g_platform_dev_count >= 16u || !n.is_okay()) return;
+                if (!hal::fdt::detail::str_eq(n.name, "esp") &&
+                    !hal::fdt::detail::str_starts_with(n.name, "esp@") &&
+                    !hal::fdt::detail::str_eq(n.name, "SUNW,esp") &&
+                    !hal::fdt::detail::str_starts_with(n.name, "SUNW,esp@")) {
+                    return;
+                }
+                uint64_t base = 0, size = 0;
+                if (!n.get_reg_phys(0, base, size) || !base) return;
+                if (size == 0) size = 0x1000u;
+                for (size_t i = 0; i < g_platform_dev_count; ++i) {
+                    if (g_platform_devs[i].kind == abi::kPlatformEspScsi &&
+                        g_platform_devs[i].phys == static_cast<hal::PhysAddr>(base)) {
+                        return;
+                    }
+                }
+                uint32_t irq = 0;
+                (void)n.first_irq(irq);
+                hal::PlatformDevice dev{};
+                dev.phys = static_cast<hal::PhysAddr>(base);
+                dev.size = static_cast<uint32_t>(size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size);
+                dev.irq = irq;
+                dev.kind = abi::kPlatformEspScsi;
+                hal::fdt::copy_compat_str(dev.compat, "SUNW,esp");
+                dev.fdt_node = n.offset + 1u;
+                g_platform_devs[g_platform_dev_count++] = dev;
+            });
+        }
+    }
 
     // 128 MiB RAM: reserve [0x00000000, 0x01000000) (16 MiB for OpenBIOS + kernel), usable = 112 MiB.
     g_mem_regions[0] = hal::MemRegion{
@@ -623,7 +841,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*prom_vec*/) {
         .word_bits = 32,
         .boot_cpu_id = 0,
         .page_size = kPageSize,
-        .platform_blob = 0,
+        .platform_blob = g_ofw_fdt_size ? reinterpret_cast<uintptr_t>(g_ofw_fdt) : 0u,
         .timer_freq_hz = kTimerFreqHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
@@ -646,7 +864,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*prom_vec*/) {
         .net_irq = 0,
         .arch_name = "sparc",
         .platform_name = "sun4m",
-        .call_frame = 96,
+        .call_frame = 32, // struct-return + 6 register arg slots above the 64-byte save area
+        .cmdline = g_cmdline[0] ? g_cmdline : nullptr,
+        .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_platform_dev_count),
     };
 
     kern_main(ops, boot);

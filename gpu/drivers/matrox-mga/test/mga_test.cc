@@ -10,8 +10,12 @@
 #include "drivers/matrox-mga/mga_display.cc"
 #include "drivers/matrox-mga/mga_2d.cc"
 #include "drivers/matrox-mga/mga_3d.cc"
+#include "drivers/matrox-mga/mga_pll.cc"
+#include "drivers/matrox-mga/mga_server.cc"
+#include "drivers/matrox-mga/mga_tvp3026.cc"
 namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
+#include "core/util/sw_pipe_fixed.h"
 #include <set>
 
 // The probe, which is not part of this test, refers to these
@@ -31,6 +35,13 @@ uint8_t r8(uintptr_t, uintptr_t) { return 0; }
 void w8(uintptr_t, uintptr_t, uint8_t) {}
 uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
 void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+void mga_udelay(uint32_t) {}
+void mga_msleep(abi::IoRing*, uint32_t) {}
+uint64_t mga_now_us() { return 0; }
+uint16_t vr16(volatile void*, size_t) { return 0; }
+void vw16(volatile void*, size_t, uint16_t) {}
+uint32_t vr32(volatile void* fb, size_t off) { return *reinterpret_cast<volatile uint32_t*>(static_cast<volatile uint8_t*>(fb) + off); }
+void vw32(volatile void* fb, size_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(static_cast<volatile uint8_t*>(fb) + off) = v; }
 } // namespace fb::mga
 
 namespace {
@@ -41,8 +52,8 @@ using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using fb::g_mga;
 
-enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm };
-const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids"};
+enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill, kG100 };
+const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids", "2064W, no texture unit", "G100, no plane mask"};
 
 std::set<std::string> g_notes;
 void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
@@ -53,7 +64,8 @@ alignas(4096) uint8_t g_dma[kDmaBytes];
 void open_card(CardKind k) {
     g_emu.run();
     g_emu = emu::Card{};
-    g_emu.chip = k == kG400 ? emu::Card::kG400 : k == kStorm ? emu::Card::kStorm : emu::Card::kG200;
+    const bool storm = k == kStorm || k == kMill || k == kG100;
+    g_emu.chip = k == kG400 ? emu::Card::kG400 : storm ? emu::Card::kStorm : emu::Card::kG200;
     g_emu.tw_add = k == kG400 ? 11 : k == kG200 ? 28 : 4;
     g_emu.vram.assign(16u << 20, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
     g_emu.dma = g_dma, g_emu.dma_pa = 0x01000000, g_emu.dma_bytes = kDmaBytes;
@@ -61,11 +73,17 @@ void open_card(CardKind k) {
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::MgaDev& m = g_mga;
     m = fb::MgaDev{};
-    m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : k == kStorm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
+    m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : storm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
+    if (storm) { // the chip table: pitches the engine linearizes, the texture unit
+        m.info = fb::mga::mga_chip(k == kMill ? abi::kPciDevMatrox2064W : k == kG100 ? abi::kPciDevMatroxG100 : abi::kPciDevMatrox1064SG), m.chipset = m.info->chipset;
+        g_emu.g100 = k == kG100;
+        for (const uint16_t* p = m.info->pitches; *p; ++p) g_emu.lin_pitches.push_back(*p);
+        g_emu.has_tmu = !(m.info->flags & fb::mga::kMgaNoTmu);
+    }
     m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), m.base.vram_bytes = g_emu.vram.size();
     m.base.width = kW, m.base.height = kH, m.base.pitch = kW * 4, m.cur_pitch_px = kW;
-    m.base.mode_missing = on_missing;
-    m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio;
+    m.base.mode_missing = on_missing, m.base.hw_wait_idle = fb::mga_wait_idle; // as the probe: gpu-srv waits before software draws
+    m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio && k != kMill;
     // the smallest layout, to see the buffers start again
     m.prim_bytes = 16384, m.warp_ucode_off = 16384, m.vtx_off = 24576, m.vtx_bytes = 40960;
     if (m.dma_enabled) fb::mga_dma_begin(&m);
@@ -315,6 +333,7 @@ P::Surface surface(PipeFmt fmt, uint32_t at) {
     P::Surface s;
     s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
     s.mem = {at, uint64_t{s.pitch} * kH};
+    s.driver_zs = fmt == PipeFmt::kZ24UnormS8Uint; // stencil in the low byte, as gpu-srv has it from mga_pipe_zs_size
     return s;
 }
 
@@ -325,6 +344,7 @@ struct Triangles {
 float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * 16) / 16 + 1.0f / 32; } // off the pixel centres
 void random_triangles(Triangles& t, uint32_t n, uint32_t units, bool whole, bool extreme, bool sum, bool flat_color) {
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
+    t.b.fill = true; // filled triangles, as tnl makes them
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
     for (uint32_t i = 0; i < n; ++i) {
         const bool persp = t.b.units && rnd(2);
@@ -379,7 +399,11 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
 const uint8_t* ref_bytes() { return reinterpret_cast<const uint8_t*>(g_vram.data()); }
 
 bool clear_both(P::State& st, const P::Clear& c) {
-    const bool ok = g_mga.base.pipe_clear(&g_mga.base, st, c);
+    bool ok = g_mga.base.pipe_clear(&g_mga.base, st, c);
+    if (!ok && !fb::mga_plane_mask(&g_mga)) { // as gpu-srv: masked clears in software
+        fb::mga_wait_idle(&g_mga.base);
+        ok = gpu::sw::sw_pipe_clear(g_emu.vram.data(), g_emu.vram.size(), st, c);
+    }
     card_clear(nullptr, st, c);
     return ok;
 }
@@ -425,7 +449,9 @@ void test_2d(CardKind kind, uint32_t rounds) {
     fb::FbDev* d = &g_mga.base;
     std::vector<uint8_t> want = g_emu.vram;
     for (uint32_t round = 0; round < rounds; ++round) {
-        const uint32_t op = rnd(4), pitch = 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
+        // listed pitches the Storm engine linearizes itself, the others through linear y
+        const uint32_t lp = g_emu.lin_pitches.empty() ? 512u * (1 + rnd(4)) : g_emu.lin_pitches[rnd(static_cast<uint32_t>(g_emu.lin_pitches.size()))];
+        const uint32_t op = rnd(4), pitch = one_in(2) ? lp : 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
         const uint32_t w = op == 2 ? 8 * (1 + rnd(pitch / 8 - 1)) : 4 + rnd(pitch - 4), h = 4 + rnd(150), c = rnd(0x1000000), c2 = rnd(0x1000000);
         const uint32_t x = rnd(pitch - w + 1), y = rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
         auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * 4]; };
@@ -467,8 +493,14 @@ void limit_levels(P::TexBinding& b, bool g400) {
 }
 
 struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0;
+    uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0, software = 0, closest = 0;
 };
+
+bool kept(const std::string& n) { // closest modes the driver keeps, the reference follows them
+    for (const char* const* k = fb::mga::kMgaKept; *k; ++k)
+        if (n == *k) return true;
+    return false;
+}
 
 void test_pictures(CardKind kind, uint32_t rounds) {
     open_card(kind);
@@ -503,9 +535,9 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
         }
 
-        const uint32_t units = one_in(4) ? 0 : g400 ? 1 + rnd(3) : 1;
+        const uint32_t units = !g_emu.has_tmu ? (one_in(8) ? 1u : 0u) : one_in(4) ? 0 : g400 ? 1 + rnd(3) : 1; // without texture unit mostly untextured
         double scale = 1;
-        for (uint32_t tries = 0;; ++tries) { // environments this chip has; the others are in test_env
+        for (uint32_t tries = 0;; ++tries) { // mostly environments this chip has; the others are in test_env
             scale = 1;
             for (uint32_t u = 0; u < 2; ++u) {
                 if (!(units >> u & 1)) continue;
@@ -521,16 +553,17 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 b.samp.mip = trap ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd(3));
                 if (!trap && one_in(6)) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp, b.samp.min = b.samp.mag, rand_reg(b.samp.border);
                 if (one_in(5) && b.tex.levels > 3) b.tex.base_level = 1, b.tex.max_level = 2;
+                else if (one_in(8) && b.samp.mip != abi::PipeMipFilter::kNone) b.samp.min_lod = 0.5f + static_cast<float>(rnd(2)); // in software
                 if (!trap && b.samp.wrap[0] != abi::PipeWrap::kClamp && one_in(4)) // always the filter for magnification
                     b.samp.max_lod = 0, b.samp.min = b.samp.mag == abi::PipeFilter::kLinear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
             }
             g_notes.clear();
             const fb::mga::Combine m = g400 ? fb::mga::combine_g400(&g_mga.base, *st, units, true) : fb::mga::combine_g200(&g_mga.base, *st, units);
-            if (g_notes.empty() && !(trap && m.double_color)) break;
+            if ((g_notes.empty() || (!trap && one_in(5))) && !(trap && m.double_color)) break; // noted ones are drawn in software
         }
         if (!trap && rnd(2)) f->fog = abi::PipeFog::kLinear, rand4(f->fog_color, 0, 1, 3);
         if (rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
-        if (trap && units) f->frag_flags = 0;
+        if (trap && units && one_in(2)) f->frag_flags = 0; // the others in software
         // trapezoids have whole pixel corners: with a texture the outline the alpha test leaves moves as well
         if (one_in(3) && !(trap && units)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
         const uint32_t ref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
@@ -574,22 +607,46 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, trap ? 1 : one_in(6) ? 512 : 1 + rnd(12), units, trap, logic && c565, sum, sum && !units);
         while (trap && width(tri) < 20) random_triangles(tri, 1, units, trap, logic && c565, sum, true); // else all outline
+        if (!g400 && units && f->unit[0].env.shift_rgb && rnd(3)) // the G200 doubles vertex colours: exact below one half, else software
+            for (uint32_t i = 0; i < tri.b.verts; ++i)
+                for (uint32_t k = 4; k < 6; ++k) {
+                    uint32_t c;
+                    memcpy(&c, &tri.data[size_t{i} * tri.b.stride + k], 4);
+                    c &= sum ? 0xff3f3f3fu : k == 4 ? 0xff7f7f7fu : 0xffffffffu;
+                    memcpy(&tri.data[size_t{i} * tri.b.stride + k], &c, 4);
+                }
         g_notes.clear();
         const bool twice = st->ds.depth_func == PipeCompare::kEqual;
+        // as gpu-srv draws: state the card lacks (FbDev::fixed_exact) in software
+        const uint64_t sw_before = gpusrv::g_pipe_sw_draws;
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
-        ok &= g_mga.base.draw_tris(&g_mga.base, *st, tri.b);
+        ok &= gpusrv::pipe_fixed_tris(&g_mga.base, *st, tri.b, {});
         if (twice) st->ds.depth_func = PipeCompare::kEqual;
-        if (twice) ok &= g_mga.base.draw_tris(&g_mga.base, *st, tri.b); // equal depth: the same triangles again
+        if (twice) ok &= gpusrv::pipe_fixed_tris(&g_mga.base, *st, tri.b, {}); // equal depth: the same triangles again
+        const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
+        t.software += soft;
         check(ok, "%s: draw: %s", g_where.c_str(), g_mga.base.pipe_reason ? g_mga.base.pipe_reason : "");
-        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+        bool closest = false; // notes beyond the kept ones
+        for (const std::string& n : g_notes) closest |= !kept(n);
+        if (!gpusrv::g_fixed_exact_sw) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
+            check(closest || fb::mga_fixed_exact(&g_mga.base, *st), "%s: closest mode without a note", g_where.c_str());
+            if (closest) {
+                ++t.closest;
+                continue;
+            }
+        }
+        for (const std::string& n : g_notes) check(kept(n), "%s: %s reported missing", g_where.c_str(), n.c_str());
+        // the card compares alpha in 8 bits, the software route in the target's fixed point (alpha_test_steps(), GL 2.1
+        // sections 4.1.4 and 2.14.9): thresholds between two steps make the reference do the same
+        const float sw_steps = soft ? std::fabs(gpu::sw::alpha_test_steps(st->color[0].fmt)) : 0.0f;
+        if ((!soft || sw_steps != 0.0f) && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
+            const uint32_t top = soft ? static_cast<uint32_t>(sw_steps) : 255, step = (2 * ref * top + 255) / 510;
+            f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
-        for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t u = 0; u < 2 && !soft; ++u)
             if (units >> u & 1) limit_levels(st->tex[1][u], g400);
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
         card_draw(nullptr, *st, tri.b);
@@ -635,11 +692,11 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, wx, wy, tol) && g_fail < 12) {
             const P::Surface& col = st->color[0];
-            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u\n",
+            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u%s\n",
                    pixel(g_emu.vram.data(), col, wx, wy), pixel(ref_bytes(), col, wx, wy), card_pixel(st->zs, wx, wy), pixel(ref_bytes(), st->zs, wx, wy),
                    static_cast<uint32_t>(col.fmt), units, static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable,
                    static_cast<uint32_t>(b.src_rgb), static_cast<uint32_t>(b.dst_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask, st->ds.depth_test,
-                   st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3);
+                   st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3, soft ? ", in software" : "");
             for (uint32_t u = 0; u < 2; ++u)
                 if (units >> u & 1) {
                     const P::TexBinding& q = st->tex[1][u];
@@ -653,8 +710,8 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         if (one_in(3)) test_blit(st->color[0]);
         if (one_in(5)) check(desktop() == desk, "%s: the 2D hooks draw something else", g_where.c_str());
     }
-    printf("%-22s %lu scenes, %lu pixels drawn, %lu differ%s; %lu triangles, %lu DMA buffers, %lu pipe switches, %lu fills, %lu blits, %lu uploads\n", kName[kind],
-           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+    printf("%-22s %lu scenes (%lu in software, %lu closest), %lu pixels drawn, %lu differ%s; %lu triangles, %lu DMA buffers, %lu pipe switches, %lu fills, %lu blits, %lu uploads\n", kName[kind],
+           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.closest), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
            trap ? (" and " + std::to_string(t.edge) + " on outlines").c_str() : "", static_cast<unsigned long>(g_emu.triangles), static_cast<unsigned long>(g_emu.kicks),
            static_cast<unsigned long>(g_emu.switches), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.blits), static_cast<unsigned long>(g_emu.loads));
 }
@@ -710,7 +767,7 @@ int main(int argc, char** argv) {
     test_small_submissions();
     test_env(20);
     test_pattern();
-    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm}) test_2d(k, rounds), test_pictures(k, rounds);
+    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill, kG100}) test_2d(k, rounds), test_pictures(k, rounds);
     g_emu.run();
     printf("MGA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

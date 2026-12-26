@@ -1,0 +1,169 @@
+// vrtl: a virtual machine of the kernel with its memory
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/vm.h"
+#include "abi/vm_x86.h"
+#include "common/ring_client.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <vector>
+
+namespace vrtl {
+
+class Vm {
+public:
+    ~Vm();
+
+    static bool query(abi::VmCaps& caps);
+    // Creates the VM with bytes of RAM from address base; prints why it cannot.
+    bool create(uint64_t bytes, bool user = false, uint64_t base = 0); // user: for a DOS program, by VM86 if the kernel has it
+    bool create_software(uint64_t bytes, bool user = true); // userspace RAM and x86 registers, run by the interpreter and JIT
+    bool software() const { return _software; }
+
+    static constexpr uint64_t kPciHole = 0xC0000000ull, kHighRam = 0x100000000ull;
+
+    abi::IoRing& ring() { return _ring; } // of the process
+    const abi::VmCaps& caps() const { return _caps; }
+    uint64_t ram_size() const { return _ram_size; }
+    uint64_t ram_low_size() const { return _ram_base == 0 && _ram_size > kPciHole ? kPciHole : _ram_size; }
+    uint64_t ram_high_size() const { return _ram_base == 0 && _ram_size > kPciHole ? _ram_size - kPciHole : 0; }
+    uint64_t ram_base() const { return _ram_base; }
+
+    // Memory of a device that the guest can use like RAM
+    struct Memory {
+        uint8_t* host = nullptr;
+        uint64_t bytes = 0;
+        uint32_t shm = 0;
+    };
+    bool create_memory(uint64_t bytes, Memory& m);
+    // Shows a part of it at gpa, instead of what was there, until map() there.
+    bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset);
+
+    // Guest memory at gpa, or nullptr if not all of it is RAM or shown memory.
+    // Seq-lock over fixed-size _shown avoids reallocation races with VirtIO worker threads.
+    uint8_t* at(uint64_t gpa, uint64_t bytes) {
+        if (bytes > 0 && gpa > ~uint64_t{0} - bytes) return nullptr;
+        if (__builtin_expect(__atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&_shown_count, __ATOMIC_RELAXED) == 0, 1)) return ram_at(gpa, bytes);
+        for (;;) {
+            const uint32_t seq0 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            if (seq0 & 1u) continue;
+            const uint32_t count = __atomic_load_n(&_shown_count, __ATOMIC_RELAXED);
+            uint8_t* hit = nullptr;
+            bool straddle = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
+                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
+                uint8_t* const shost = __atomic_load_n(&_shown[i].host, __ATOMIC_RELAXED);
+                if (gpa >= sgpa && gpa - sgpa < sbytes) {
+                    if (bytes <= sbytes - (gpa - sgpa)) hit = shost + (gpa - sgpa);
+                    else straddle = true;
+                    break;
+                }
+                if (bytes > 0 && gpa < sgpa && sgpa - gpa < bytes) {
+                    straddle = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t seq1 = __atomic_load_n(&_shown_seq, __ATOMIC_RELAXED);
+            if (seq0 != seq1) continue;
+            if (straddle) return nullptr;
+            if (hit) return hit;
+            return ram_at(gpa, bytes);
+        }
+    }
+    // Guest main RAM only (excludes device-shown regions such as VBE/EMS windows).
+    // Supports split x86 RAM (> 3 GiB): [0, 3 GiB) and [4 GiB, 4 GiB + (ram_size - 3 GiB)).
+    uint8_t* ram_at(uint64_t gpa, uint64_t bytes) const {
+        if (!_ram) return nullptr;
+        const uint64_t low = ram_low_size();
+        if (gpa >= _ram_base && bytes <= low && gpa - _ram_base <= low - bytes) return _ram + (gpa - _ram_base);
+        const uint64_t high = ram_high_size();
+        if (high && gpa >= kHighRam && bytes <= high && gpa - kHighRam <= high - bytes) return _ram + kPciHole + (gpa - kHighRam);
+        return nullptr;
+    }
+    bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
+        if (bytes == 0) return true;
+        uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memcpy(p, src, static_cast<size_t>(bytes));
+        return true;
+    }
+    bool copy_from(void* dst, uint64_t gpa, uint64_t bytes) {
+        if (bytes == 0) return true;
+        const uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memcpy(dst, p, static_cast<size_t>(bytes));
+        return true;
+    }
+    bool zero(uint64_t gpa, uint64_t bytes) {
+        if (bytes == 0) return true;
+        uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memset(p, 0, static_cast<size_t>(bytes));
+        return true;
+    }
+    uint32_t map_generation() const { return __atomic_load_n(&_map_gen, __ATOMIC_ACQUIRE); }
+    template <class T> bool put(uint64_t gpa, const T& v) {
+        uint8_t* p = at(gpa, sizeof(v));
+        if (p) __builtin_memcpy(p, &v, sizeof(v));
+        return p != nullptr;
+    }
+    template <class T> T get(uint64_t gpa) {
+        T v{};
+        if (const uint8_t* p = at(gpa, sizeof(v))) __builtin_memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    // Maps RAM where it was, or takes it away: accesses exit then.
+    bool map(uint64_t gpa, uint64_t bytes, bool present);
+
+    // Zeroes memory that at() gave, and frees its pages until their next use.
+    void give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes);
+
+    bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
+    bool decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const;
+    bool get_regs(abi::x86::VmRegs& r) {
+        if (_software) return r = _soft_regs, true;
+        return op(abi::kVmGetRegs, &r) == 0;
+    } // of the first vCPU
+    bool set_regs(const abi::x86::VmRegs& r);
+
+    // From any thread, each with its own ring
+    int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);
+    bool add_vcpu();
+    void kick(uint32_t vcpu);
+    // The interrupt controller of the kernel, as the architecture has it, and the level of one of its interrupts
+    bool create_irq_chip(uint64_t a0, uint64_t a1, uint64_t a2) { return call(_ring, abi::kVmCreateIrqChip, nullptr, a0, a1, a2) == 0; }
+    void set_irq(uint32_t irq, bool level, uint32_t vcpu = 0);
+
+private:
+    static constexpr uint32_t kMaxShown = 16;
+    struct alignas(8) Shown {
+        alignas(8) uint64_t gpa;
+        alignas(8) uint64_t bytes;
+        uint8_t* host;
+    };
+    int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }
+    void hide(uint64_t gpa);
+
+    abi::IoRing _ring{};
+    abi::VmCaps _caps{};
+    int32_t _fd = -1;
+    uint32_t _shm = 0;
+    uint8_t* _ram = nullptr;
+    uint64_t _ram_size = 0, _ram_base = 0;
+    Shown _shown[kMaxShown]{};
+    uint32_t _shown_count = 0;
+    uint32_t _shown_seq = 0;
+    uint32_t _map_gen = 0;
+    bool _software = false;
+    abi::x86::VmRegs _soft_regs{};
+    std::vector<uint64_t> _ldt{};
+};
+
+} // namespace vrtl

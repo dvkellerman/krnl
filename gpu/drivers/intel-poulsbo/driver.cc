@@ -9,112 +9,10 @@ namespace fb::poulsbo {
 
 PoulsboDev g_psb{};
 
-// --- Platform Callbacks for Reusable pvr::sgx::Device ---
-uint64_t psb_sgx_now_us(void* ctx) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    return (d && d->ring) ? usr::clock_us(*d->ring) : 0ULL;
-}
-
+// Short delays stay a spin: the polls of the core repeat them until its events come
 void psb_sgx_delay_us(void* ctx, uint32_t us) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (d && d->ring && us >= 1000u) {
-        usr::sleep_ms(*d->ring, us / 1000u);
-        return;
-    }
+    if (us >= 1000u) return usr::sleep_ms(*static_cast<abi::IoRing*>(ctx), us / 1000u);
     spin_delay(us * 64u);
-}
-
-bool psb_sgx_dma_alloc_page(void* ctx, uint32_t& out_pa, uintptr_t& out_va) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring) return false;
-    uint64_t pa = 0;
-    uint64_t va = 0;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, pvr::sgx::kMmuPageBytes, 0, 141);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    sqe.aux[2] = uint64_t{1} << 32; // < 4 GiB physical address for 32-bit SGX MMU
-    if (usr::ring_call(*d->ring, sqe) != 0 || pa == 0 || va == 0 ||
-        pa + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
-        return false;
-    }
-    out_pa = static_cast<uint32_t>(pa);
-    out_va = static_cast<uintptr_t>(va);
-    return true;
-}
-
-void psb_sgx_dma_free_page(void* ctx, uintptr_t va) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || va == 0) return;
-    (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, pvr::sgx::kMmuPageBytes, 0, 142));
-}
-
-bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas,
-                           uintptr_t& out_va, uint32_t& out_handle, bool want_wc) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || pages == 0u || !out_pas) return false;
-    abi::IoRing& ring = *d->ring;
-    const uint64_t bytes = uint64_t{pages} * pvr::sgx::kMmuPageBytes;
-    if (bytes > 0xFFFFFFFFULL) return false;
-
-    abi::Sqe create = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), abi::kShmDmaPages, 143);
-    create.aux[2] = uint64_t{1} << 32; // every page < 4 GiB for 32-bit SGX MMU
-    const int32_t id = usr::ring_call(ring, create);
-    if (id <= 0) return false;
-
-    const uint32_t map_flags = want_wc ? abi::kMapWc : 0u;
-    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), static_cast<uint32_t>(bytes), map_flags);
-    if (va == 0) {
-        usr::shm_unmap(ring, static_cast<uint32_t>(id));
-        return false;
-    }
-
-    uint64_t pas[abi::kDmaAllocMaxPages]{};
-    uint32_t done = 0u;
-    while (done < pages) {
-        uint32_t batch = pages - done;
-        if (batch > abi::kDmaAllocMaxPages) batch = abi::kDmaAllocMaxPages;
-        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0,
-                                     batch * pvr::sgx::kMmuPageBytes, abi::kDmaShmPages, 144);
-        pin.offset = uint64_t{done} * pvr::sgx::kMmuPageBytes;
-        pin.aux[0] = reinterpret_cast<uintptr_t>(pas);
-        pin.aux[2] = uint64_t{1} << 32;
-        if (usr::ring_call(ring, pin) != 0) {
-            usr::shm_unmap(ring, static_cast<uint32_t>(id));
-            return false;
-        }
-        for (uint32_t i = 0; i < batch; ++i) {
-            if (pas[i] == 0 || pas[i] + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
-                usr::shm_unmap(ring, static_cast<uint32_t>(id));
-                return false;
-            }
-            out_pas[done + i] = static_cast<uint32_t>(pas[i]);
-        }
-        done += batch;
-    }
-
-    out_va = va;
-    out_handle = static_cast<uint32_t>(id);
-    return true;
-}
-
-void psb_sgx_dma_free_buf(void* ctx, uint32_t handle, uintptr_t /*va*/, uint32_t /*pages*/) {
-    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
-    if (!d || !d->ring || handle == 0) return;
-    usr::shm_unmap(*d->ring, handle);
-}
-
-void psb_sgx_cache_flush(void*, const void* addr, size_t bytes) {
-    if (!addr || bytes == 0u) return;
-#if defined(__i386__) || defined(__x86_64__)
-    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + bytes;
-    for (uintptr_t p = start; p < end; p += 64u) {
-        asm volatile("clflush (%0)" :: "r"(p) : "memory");
-    }
-    asm volatile("mfence" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
 }
 
 // --- Display / KMS Hooks ---
@@ -132,10 +30,9 @@ namespace fb {
 using namespace poulsbo;
 
 FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    // BAR0 = 512 KiB MMIO (VDC + SGX at +0x40000), BAR2 = 256 MiB GTT aperture, BAR3 = 256 KiB GTT PTE table.
+    // BAR0 = 512 KiB MMIO (VDC + SGX at +0x40000), BAR2 = 256 MiB GTT aperture (unused, see psb_alloc_vram), BAR3 = 256 KiB GTT PTE table.
     const uintptr_t mmio_va = abi::pci_bar_va(pinfo, 0);
-    const uintptr_t aper_va = abi::pci_bar_va(pinfo, 2);
-    if (mmio_va == 0 || aper_va == 0) return nullptr;
+    if (mmio_va == 0) return nullptr;
 
     PoulsboDev& d = g_psb;
     d = PoulsboDev{};
@@ -152,49 +49,14 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         d.gtt_max_entries = static_cast<uint32_t>(pinfo.bar[3].map_size / 4u);
     }
 
-    size_t vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
-    if (vram_bytes > kPsbMaxVramBytes) vram_bytes = kPsbMaxVramBytes;
-    if (d.gtt_enabled && d.gtt_va != 0) {
-        const uint32_t max_pages = static_cast<uint32_t>(vram_bytes >> 12);
-        d.gtt_valid_pages  = intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
-        d.gtt_stolen_pages = d.gtt_valid_pages;
+    const uint32_t stolen = psb_map_stolen(d, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
 
-        // Expand GTT VRAM up to min(BAR2, 32 MiB) so fullscreen double/triple-buffered BOs fit in VRAM
-        // for zero-copy CRTC page flips (and 1:1 SGX MMU direct-to-VRAM rendering).
-        uint32_t target_pages = kPsbTargetVramBytes >> 12;
-        if (target_pages > max_pages) target_pages = max_pages;
-        if (target_pages > d.gtt_max_entries) target_pages = d.gtt_max_entries;
-        uint32_t pas[kPsbGttChunkPages]{};
-        uint32_t chunk_max = kPsbGttChunkPages;
-        while (d.gtt_valid_pages < target_pages && d.gtt_extra_count < kPsbMaxGttChunks && chunk_max >= 16u) {
-            uint32_t want = target_pages - d.gtt_valid_pages;
-            if (want > chunk_max) want = chunk_max;
-            uintptr_t va = 0u;
-            uint32_t handle = 0u;
-            if (!psb_sgx_dma_alloc_buf(&d, want, pas, va, handle, true)) {
-                chunk_max >>= 1;
-                continue;
-            }
-            for (uint32_t i = 0u; i < want; ++i) {
-                mmio_w32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages) * 4u,
-                         (pas[i] & 0xFFFFF000u) | kGttPteValid);
-                ++d.gtt_valid_pages;
-            }
-            d.gtt_extra_handles[d.gtt_extra_count++] = handle;
-        }
-        if (d.gtt_valid_pages > d.gtt_stolen_pages) {
-            (void)mmio_r32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages - 1u) * 4u);
-            usr::KlogLine(ring)
-                .s("[poulsbo] expanded GTT VRAM: stolen=").u(d.gtt_stolen_pages)
-                .s(" total=").u(d.gtt_valid_pages)
-                .s(" pages (").u((d.gtt_valid_pages * 4u) >> 10).s(" MiB)");
-        }
-        if (d.gtt_valid_pages > 0u) {
-            const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
-            if (gtt_bytes < vram_bytes) vram_bytes = gtt_bytes;
-        }
+    if (!stolen && !d.gtt_enabled) return nullptr;
+    if (!psb_alloc_vram(d)) {
+        usr::KlogLine(ring).s("[poulsbo] no memory for the screen");
+        return nullptr;
     }
-    if (vram_bytes < 64u * 1024u) return nullptr;
+    const size_t vram_bytes = d.vram_pas.size() * size_t{4096};
 
     // Detect active outputs and active pipe (Sony VAIO P uses Pipe B for 1600x768 LVDS).
     const uint32_t lvds  = disp_r32(d.mmio, kRegLvds);
@@ -217,11 +79,18 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d.base.name           = "intel-poulsbo";
     d.base.hw_present     = true;
     d.base.hw_info        = "poulsbo-disp";
-    d.base.pixels         = reinterpret_cast<volatile uint32_t*>(aper_va);
+    d.base.pixels         = reinterpret_cast<volatile uint32_t*>(d.vram_va);
     d.base.vram_bytes     = vram_bytes;
-    d.base.hw_set_mode    = psb_hw_set_mode;
-    d.base.hw_set_scanout = psb_hw_set_scanout;
-    d.base.hw_wait_idle   = psb_wait_idle;
+    d.base.hw_set_mode         = psb_hw_set_mode;
+    d.base.hw_set_scanout      = psb_hw_set_scanout;
+    d.base.hw_crtc_count       = psb_crtc_count;
+    d.base.hw_crtc_info        = psb_crtc_info;
+    d.base.hw_crtc_get_modes   = psb_crtc_get_modes;
+    d.base.hw_crtc_get_edid    = psb_crtc_get_edid;
+    d.base.hw_crtc_set_mode    = psb_crtc_set_mode;
+    d.base.hw_crtc_set_scanout = psb_crtc_set_scanout;
+    d.base.hw_crtc_detect      = psb_crtc_detect;
+    d.base.hw_wait_idle        = psb_wait_idle;
     d.base.hw_flush       = psb_flush;
     d.base.hw_stop        = psb_stop;
     d.base.hw_status      = psb_hw_status;
@@ -244,15 +113,24 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         }
     }
 
+    if (d.lvds_active) {
+        psb_find_panel(d);
+        d.base.hw_get_modes = psb_get_modes;
+    }
+    psb_init_sdvo(d);
+
     // Bring up PowerVR SGX535 core (safe fallback to display-only if init fails).
     psb_init_sgx(d);
 
     // 1. Adopt firmware/bootloader 32bpp VBE/GOP mode if provided.
+    PsbIo io{d.mmio, d.ring};
     abi::FbBootInfo binfo{};
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
                                            reinterpret_cast<uintptr_t>(&binfo),
                                            sizeof(binfo), 6, 111)) == 0 &&
-        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u) {
+        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u &&
+        (!d.panel.hdisplay || (binfo.width == d.panel.hdisplay && binfo.height == d.panel.vdisplay && pipe_b.plane_enabled &&
+                               pipe_b.surf_off == 0 && pipe_b.stride == binfo.pitch && panel_running(io, d.panel)))) {
         d.base.width    = binfo.width;
         d.base.height   = binfo.height;
         d.base.pitch    = binfo.pitch;
@@ -266,6 +144,15 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
             .u(binfo.width).s("x").u(binfo.height)
             .s(" pitch=").u(binfo.pitch)
             .s(" pipe=").s(d.active_pipe == Pipe::kB ? "B" : "A");
+        if (d.panel.hdisplay) set_watermarks(io, d.panel.clock), light_panel(io);
+        psb_log_display(d, "running");
+        return &d.base;
+    }
+
+    if (d.panel.hdisplay && psb_hw_set_mode(&d.base, d.panel.hdisplay, d.panel.vdisplay, 32u)) {
+        d.native_w = d.base.width, d.native_h = d.base.height, d.native_pitch = d.base.pitch;
+        usr::KlogLine(ring).s("[poulsbo] panel set to ").u(d.base.width).s("x").u(d.base.height);
+        psb_log_display(d, "running");
         return &d.base;
     }
 

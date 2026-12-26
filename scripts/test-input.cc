@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <cassert>
+#include <initializer_list>
 #include "common/terminal_input.h"
 #include "drivers/ps2/driver.cc"
 #include "drivers/virtio-input/driver.cc"
@@ -58,6 +59,21 @@ void check_set1(hid::HidDev* dev, void (*feed)(hid::HidDev*, uint8_t, const hid:
     check_pair(events, send, 0x2a, 0x36, abi::kModShift);
     check_pair(events, send, 0x1d, 0xe01d, abi::kModCtrl);
     check_pair(events, send, 0x38, 0xe038, abi::kModAlt);
+    for (const unsigned code : {0xe020u, 0xe02eu, 0xe030u}) {
+        send(code, true);
+        assert(events.key.code == code && events.key.value == 1 && !events.key.ascii);
+        send(code, false);
+        assert(events.key.code == code && events.key.value == 0);
+        send(code & 0xff, true);
+        assert(!hid::speaker_key(events.key.code) && events.key.ascii);
+        send(code & 0xff, false);
+    }
+    send(0xe047, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[H"));
+    send(0xe047, false);
+    send(0xe04f, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[F"));
+    send(0xe04f, false);
     const unsigned count = events.keys;
     send(0xe02a, true); // Fake Shift in PrintScreen.
     assert(events.keys == count);
@@ -82,11 +98,42 @@ int main() {
     assert(!__builtin_strcmp(usr::terminal_key_sequence(0x4b), "\x1b[D"));
     assert(!__builtin_strcmp(usr::terminal_key_sequence(106), "\x1b[C"));
     assert(!usr::terminal_key_sequence(0));
+    key.ascii = 'r';
+    assert(usr::terminal_ascii(key) == 18);
+    key.ascii = '\t';
+    key.mods = 0;
+    assert(!usr::terminal_key_sequence(key));
+    key.mods = abi::kModShift;
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(key), "\x1b[Z"));
 
     hid::Ps2Dev ps2{};
     hid::VirtioInputDev virtio{};
     check_set1(&ps2.base, hid::ps2_feed_scancode);
     check_set1(&virtio.base, hid::vinp_feed_scancode);
+
+    // Only the HP panel quirk gives these extended codes a brightness action.
+    char header[] = "DSDT......HPQOEM8417    ";
+    assert(hid::hp_panel_keys(header, 24) && !hid::hp_panel_keys(header, 23));
+    header[19] = '8';
+    assert(!hid::hp_panel_keys(header, 24));
+    {
+        Events panel;
+        const auto input = panel.sink();
+        for (const uint8_t code : {0x12, 0x17}) {
+            for (bool hp : {false, true}) {
+                ps2.keyboard.hp_brightness = hp;
+                for (uint8_t release : {0, 0x80}) {
+                    ps2.keyboard.feed_set1(0xe0, input);
+                    ps2.keyboard.feed_set1(code | release, input);
+                    assert(!panel.key.ascii && panel.key.value == !release);
+                    assert(hid::brightness_direction(panel.key.code) == (hp ? (code == 0x12 ? -1 : 1) : 0));
+                    ps2.keyboard.feed_set1(code | release, input);
+                    assert(panel.key.code == code && panel.key.ascii == (code == 0x12 ? 'e' : 'i'));
+                    assert(!hid::brightness_direction(panel.key.code));
+                }
+            }
+        }
+    }
 
     Events events;
     const auto sink = events.sink();
@@ -106,6 +153,13 @@ int main() {
     assert(events.key.mods == abi::kModShift);
     send(54, false);
     assert(events.key.mods == 0);
+
+    send(102, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[H"));
+    send(102, false);
+    send(107, true);
+    assert(!__builtin_strcmp(usr::terminal_key_sequence(events.key), "\x1b[F"));
+    send(107, false);
 
     // evdev REL_WHEEL is 8. Axis 2 is REL_Z and must not become wheel motion.
     hid::translate_evdev(&virtio, 2, 2, 1, sink);

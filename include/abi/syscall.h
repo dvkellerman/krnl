@@ -8,6 +8,8 @@
 
 namespace abi {
 
+// Returns the completions this entry posted to the CQ, also when it waited, the task was switched or a signal handler
+// ran first; a negative kErr for a ring it cannot use. After kSigReturn: the result of the interrupted call.
 inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
 #if defined(__riscv)
     register uintptr_t a0 asm("a0") = reinterpret_cast<uintptr_t>(ring);
@@ -63,7 +65,7 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "r"(r0), "r"(r4)
                  : "memory", "cr0");
     return static_cast<intptr_t>(r3);
-#elif defined(__mips64)
+#elif defined(__mips__)
     register uintptr_t v0 asm("$2") = static_cast<uintptr_t>(Syscall::kRingEnter);
     register uintptr_t a0 asm("$4") = reinterpret_cast<uintptr_t>(ring);
     register uintptr_t a1 asm("$5") = flags;
@@ -82,6 +84,44 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "r"(r15), "r"(r16), "r"(r17)
                  : "memory");
     return r8;
+#elif defined(__alpha__)
+    register uintptr_t v0 asm("$0") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t a0 asm("$16") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t a1 asm("$17") = flags;
+    asm volatile("call_pal 0x83"
+                 : "+r"(v0)
+                 : "r"(a0), "r"(a1)
+                 : "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8",
+                   "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$27", "$28", "memory");
+    return static_cast<intptr_t>(v0);
+#elif defined(__hppa__)
+    register uintptr_t r20 asm("r20") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t r26 asm("r26") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t r25 asm("r25") = flags;
+    register intptr_t r28 asm("r28");
+    asm volatile("break 0, 8"
+                 : "=r"(r28)
+                 : "r"(r20), "r"(r26), "r"(r25)
+                 : "memory");
+    return r28;
+#elif defined(__m68k__)
+    register uintptr_t d0 asm("d0") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t d1 asm("d1") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t d2 asm("d2") = flags;
+    asm volatile("trap #0"
+                 : "+d"(d0)
+                 : "d"(d1), "d"(d2)
+                 : "memory");
+    return static_cast<intptr_t>(d0);
+#elif defined(__i860__)
+    register uintptr_t r28 asm("r28") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t r16 asm("r16") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t r17 asm("r17") = flags;
+    asm volatile("trap %%r0,%%r0,%%r0"
+                 : "+r"(r16), "+r"(r28)
+                 : "r"(r17)
+                 : "memory");
+    return static_cast<intptr_t>(r16);
 #elif defined(__i386__)
     constexpr uintptr_t kX86VdsoAddr = 0xFF000000u;
     uintptr_t ret = static_cast<uintptr_t>(Syscall::kRingEnter);

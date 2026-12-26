@@ -118,15 +118,13 @@ bool unpack(GLenum ifmt, uint32_t k, uint32_t w, uint32_t h, uint32_t z, GLenum 
 }
 
 // Takes over blocks as the image of (level, face)
-void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt, uint32_t w, uint32_t h, uint32_t d,
+void define(GlTexture& t, uint32_t level, uint32_t face, GLenum ifmt, uint32_t w, uint32_t h, uint32_t d,
             uint8_t* blk) {
     GlContext& g = ctx();
-    flush_tris();
     tex_resolve(t);
     if (level == 0u) {
         t.base_fmt = base_internal_format(static_cast<GLint>(ifmt)), t.ifmt = ifmt;
         if (face < kCubeFaces) t.face_ifmt[face] = ifmt;
-        if (k == kTgt2D && old_3d(g) && !tex_gem_alloc(t, w, h, 0u)) return mem_drop(blk);
     }
     if (face < kCubeFaces) t.face_defined[face] &= ~(1u << level), cube_update(t);
     else t.pipe_defined &= ~(1u << level);
@@ -137,34 +135,12 @@ void define(GlTexture& t, uint32_t k, uint32_t level, uint32_t face, GLenum ifmt
     if (!g.comp_images.resize(n + 1u)) return mem_drop(blk), set_err(GL_OUT_OF_MEMORY);
     g.comp_images[n] = GlCompImage{t.serial, level, face, w, h, d, ifmt, comp_fmt(static_cast<GLint>(ifmt)), blk, 0u, blk};
     glsl_comp_load(t, g.comp_images[n]);
-    if (level == 0u) t.pipe_stale = 0u;
 }
 
-// Biased signed texels to unsigned ones, negative values become 0
-void comp_clamp(DynArray<uint32_t>& px) {
-    auto u8 = [](uint32_t v) { return v > 128u ? ((v - 128u) * 510u + 127u) / 254u : 0u; };
-    for (size_t i = 0; i < px.count; ++i) {
-        const uint32_t p = px[i];
-        px[i] = (p & 0xff000000u) | u8(p >> 16 & 0xffu) << 16 | u8(p >> 8 & 0xffu) << 8 | u8(p & 0xffu);
-    }
-}
-
-// After images changed: the plain BO of the triangle commands, automatic mipmaps, dependent state
-void changed(GlTexture& t, uint32_t k, uint32_t level, uint32_t face) {
-    GlContext& g = ctx();
+// After images changed: automatic mipmaps, dependent state
+void changed(GlTexture& t, uint32_t level) {
     state_changed(kSgTexObj);
-    if (k == kTgt2D && t.gem_handle) {
-        const GlCompImage* im = comp_find(t, level, face);
-        DynArray<uint32_t> px{};
-        if (im && comp_decode(*im, 0u, 0u, im->w, im->h, px)) {
-            if (gpu::bc::is_signed(im->fmt) && !gpu::bc::is_wide(im->fmt)) comp_clamp(px);
-            with_packed_transfer([&] { tex_gem_write(t, level, 0u, 0u, im->w, im->h, GL_BGRA, GL_UNSIGNED_BYTE, px.data); });
-        }
-        px.release();
-        if (level) t.has_mips = true;
-    }
     if (level == 0u && t.auto_mips) tex_gen_mips(t);
-    g.state_dirty = true;
     tex_changed(t);
 }
 
@@ -220,14 +196,14 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Snorm : PipeFmt::kNone;
     case GL_COMPRESSED_RGBA_BPTC_UNORM: return bptc_ok() ? PipeFmt::kBc7Unorm : PipeFmt::kNone;
-    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_tex_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hSfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hUfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB8_ETC2: case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2:
     case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_RGBA8_ETC2_EAC: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: {
         if (!etc2_ok()) return PipeFmt::kNone;
         const PipeFmt f = static_cast<PipeFmt>(static_cast<uint32_t>(PipeFmt::kEtc2Rgb8Unorm) + (static_cast<GLenum>(ifmt) - GL_COMPRESSED_RGB8_ETC2));
-        return srgb_ok() ? f : gpu::bc::linear_fmt(f);
+        return srgb_tex_ok() ? f : gpu::bc::linear_fmt(f);
     }
     case GL_COMPRESSED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Snorm : PipeFmt::kNone;
@@ -236,9 +212,9 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
-    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return srgb_ok() ? PipeFmt::kBc1Srgb : PipeFmt::kBc1Unorm;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return srgb_ok() ? PipeFmt::kBc2Srgb : PipeFmt::kBc2Unorm;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return srgb_ok() ? PipeFmt::kBc3Srgb : PipeFmt::kBc3Unorm;
+    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return srgb_tex_ok() ? PipeFmt::kBc1Srgb : PipeFmt::kBc1Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return srgb_tex_ok() ? PipeFmt::kBc2Srgb : PipeFmt::kBc2Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return srgb_tex_ok() ? PipeFmt::kBc3Srgb : PipeFmt::kBc3Unorm;
     default: return PipeFmt::kNone;
     }
 }
@@ -398,8 +374,8 @@ void comp_tex_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLe
         encode(one, 0u, 0u, w, h, px.data);
     }
     px.release();
-    define(t, k, level, face, ifmt, w, h, d, im.blocks);
-    changed(t, k, level, face);
+    define(t, level, face, ifmt, w, h, d, im.blocks);
+    changed(t, level);
 }
 
 void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
@@ -409,7 +385,6 @@ void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level,
     const uint32_t ux = static_cast<uint32_t>(x), uy = static_cast<uint32_t>(y);
     const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
     DynArray<uint32_t> px{};
-    flush_tris();
     for (uint32_t i = 0; i < static_cast<uint32_t>(d); ++i) {
         if (!unpack(im->ifmt, k, uw, uh, i, format, type, pixels, px)) break;
         GlCompImage one = comp_layer(*im, static_cast<uint32_t>(z) + i);
@@ -417,7 +392,7 @@ void comp_tex_sub_image(GlTexture& t, uint32_t k, uint32_t face, uint32_t level,
         glsl_comp_upload(t, one, ux, uy, uw, uh);
     }
     px.release();
-    changed(t, k, level, face);
+    changed(t, level);
 }
 
 // The framebuffer rectangle is read back and compressed
@@ -496,11 +471,10 @@ void comp_gen_mips(GlTexture& t) {
                 GlCompImage lay = comp_layer(im, z);
                 encode(lay, 0u, 0u, w, h, px.data + size_t{z} * w * h * n);
             }
-            define(t, k, l, f, ifmt, w, h, d, im.blocks);
+            define(t, l, f, ifmt, w, h, d, im.blocks);
         }
         px.release(), one.release();
     }
-    if (k == kTgt2D) t.gem_stale = false;
 }
 
 } // namespace glint
@@ -560,8 +534,8 @@ void comp_image(bool sliced, GLenum target, GLint level, GLenum ifmt, GLsizei wi
             __builtin_memcpy(blk + (size_t{z} * blocks(h) + r) * row, src + z * st.image + r * st.row, row);
     if (!data) __builtin_memset(blk, 0, static_cast<size_t>(size));
     const uint32_t l = static_cast<uint32_t>(level);
-    define(*t, k, l, face, ifmt, w, h, d, blk);
-    changed(*t, k, l, face);
+    define(*t, l, face, ifmt, w, h, d, blk);
+    changed(*t, l);
 }
 
 void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,
@@ -594,7 +568,6 @@ void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLin
     if (static_cast<uint64_t>(size) != comp_bytes(f, w, h, d)) return set_err(GL_INVALID_VALUE);
     if (!block_store_ok(false, sliced)) return;
     if (!data || !w || !h || !d) return;
-    flush_tris();
     const uint32_t bb = gpu::bc::block_bytes(f), stride = blocks(im->w) * bb, row = blocks(w) * bb;
     const BlockStore st = block_store(false, sliced, f, w, h, d);
     const auto* src = static_cast<const uint8_t*>(data) + st.skip;
@@ -604,7 +577,7 @@ void comp_sub_image(bool sliced, GLenum target, GLint level, GLint xoffset, GLin
             __builtin_memcpy(one.blocks + size_t{y / 4u + r} * stride + size_t{x / 4u} * bb, src + z * st.image + r * st.row, row);
         glsl_comp_upload(*t, one, x, y, w, h);
     }
-    changed(*t, k, l, face);
+    changed(*t, l);
 }
 
 } // namespace

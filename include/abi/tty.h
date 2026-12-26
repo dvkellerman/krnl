@@ -13,6 +13,10 @@ enum class TtyControl : uint32_t {
     kSetAttributesFlush,
     kGetWindow,
     kSetWindow,
+    kSetControlling,
+    kDetachControlling,
+    kSetOwner, // uint32_t uid that may open the pseudo-terminal besides root; only for uid 0
+    kSetForeground, // sqe.offset = child PID, or zero to release the terminal
 };
 
 enum TtyLocalFlags : uint32_t {

@@ -377,7 +377,7 @@ uint32_t vm_stress_unreaped(abi::IoRing& ring, size_t bytes) {
         pids[k] = pid;
         if (k == 0) {
             uint32_t ms = 0;
-            while (parse_meminfo_field(ring, "free_pages=") + pages > free0 && ms < 2000)
+            while (parse_meminfo_field(ring, "free_pages=") + pages > free0 + 64u && ms < 2000) // others free some, too
                 usr::sleep_ms(ring, 10u), ms += 10;
             if (ms >= 2000) return 81;
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 318)) != 0)
@@ -514,7 +514,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             an = usr::p9_read(ring, afd, abuf, sizeof(abuf) - 1);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 1));
         }
-        if (an >= 11 && abuf[0] == 'p' && abuf[1] == 'c' && abuf[2] == 'i' && abuf[3] == '=' &&
+        if (usr::starts_with(abuf, static_cast<size_t>(an), "pci=") && an >= 11 &&
             abuf[6] == ':' && abuf[9] == '.') {
             auto h2 = [](const char* s) -> uint8_t {
                 auto d = [](char c) -> uint8_t {
@@ -597,9 +597,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         uint32_t lost = 0;
         for (uint32_t i = 0; i < 64; ++i) {
             char line[48];
-            size_t pos = usr::append_str(line, 0, "[cons-burst] line ");
-            pos = usr::append_uint(line, pos, i);
-            pos = usr::append_str(line, pos, " of 64\n");
+            const size_t pos = usr::fmt_buf(line, "[cons-burst] line %u of 64\n", i);
             const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
             if (fd < 0) {
                 ++lost;
@@ -817,8 +815,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         while (rc == abi::kErrAgain) {
             rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 56));
         }
-        const bool ok = (n == 7 && rx[0] == 'f' && rx[1] == 'o' && rx[2] == 'r' && rx[3] == 'k' &&
-                         rx[4] == '-' && rx[5] == 'o' && rx[6] == 'k' && rc == 0);
+        const bool ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "fork-ok") && rc == 0);
         usr::queue_exit(ring, ok ? 0u : 5u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -865,7 +862,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         p[7] = 'N';
         p[8] = 'E';
         p[9] = 'W';
-        const bool updated = (p[7] == 'N' && p[8] == 'E' && p[9] == 'W');
+        const bool updated = usr::starts_with(const_cast<const char*>(p + 7), "NEW");
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kCowVa, 4096, 0, 60));
         usr::queue_exit(ring, (rc == 0 && still_orig && updated) ? 0u : 4u);
         abi::sys_ring_enter(&ring, 0);
@@ -943,12 +940,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, static_cast<uint32_t>(bfd),
                                                    kBootVa, kVmPage, abi::kProtRead | abi::kMapFile, 69)) == 0) {
                 const volatile uint8_t* elf = reinterpret_cast<const volatile uint8_t*>(kBootVa);
-                boot_ok = (elf[0] == 0x7Fu && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F');
+                boot_ok = usr::starts_with(const_cast<const uint8_t*>(elf), "\x7F" "ELF");
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(bfd), 0, 0, 0, 70));
         }
 
-        // 3. Service file-backed mmap of /ext2/persist + kProtect RO
+        // 3. Service file-backed mmap of /persist + kProtect RO
         bool fs_ok = false;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, 0, kFsVa, kVmPage,
                                                abi::kProtRead | abi::kProtWrite, 71)) == 0) {
@@ -956,7 +953,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             char* sbuf = sid > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(sid), 4096)) : nullptr;
             if (sbuf) sbuf[0] = '\0';
             int32_t ffd = abi::kErrAgain;
-            while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/ext2/persist", abi::kOpenRead);
+            while (ffd == abi::kErrAgain) ffd = usr::p9_open(ring, "/persist", abi::kOpenRead);
             if (ffd >= 0 && sbuf) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ffd), 0, 64, 0, 74);
                 rd.flags = abi::kSqeFlagShm;
@@ -1015,7 +1012,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 rd.aux[0] = reinterpret_cast<uintptr_t>(&rx_shm);
                 n = usr::ring_call(ring, rd);
             }
-            bool ok = (n == 4 && rx[0] == 'P' && rx[1] == 'I' && rx[2] == 'N' && rx[3] == 'G' && rx_shm != 0);
+            bool ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "PING") && rx_shm != 0);
             if (ok) {
                 if (const uintptr_t cva = usr::shm_map(ring, rx_shm, 4096)) {
                     volatile char* cbuf = reinterpret_cast<volatile char*>(cva);
@@ -1056,7 +1053,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         abi::PollFd pfd{s[0], abi::kPollIn | abi::kPollOut, 0};
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&pfd), 1, 0, 87));
         const bool hup_ok = (pfd.revents & abi::kPollHup) != 0;
-        const bool duplex_ok = (n == 4 && rx[0] == 'P' && rx[1] == 'O' && rx[2] == 'N' && rx[3] == 'G');
+        const bool duplex_ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "PONG"));
         const bool shm_ok = (sbuf[0] == 'P' && sbuf[5] == 'S' && sbuf[7] == 'M');
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 88));
         usr::shm_unmap(ring, static_cast<uint32_t>(sid));
@@ -1300,9 +1297,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             char name[96];
             for (uint32_t step = 0; step < 3; ++step) {
                 for (uint32_t i = 0; i < 60; ++i) {
-                    size_t len = usr::append_str(name, 0, "/my/a-directory-with-a-name-longer-than-thirty-two-characters/");
-                    len = usr::append_uint(name, len, i);
-                    name[len] = '\0';
+                    const size_t len = usr::fmt_buf(name, "/my/a-directory-with-a-name-longer-than-thirty-two-characters/%u", i);
                     b.addr = reinterpret_cast<uintptr_t>(name);
                     b.len = static_cast<uint32_t>(len);
                     if (step == 0 && usr::ring_call(ring, b) != 0) cok = false;
@@ -1372,16 +1367,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
-    size_t pos = 0;
-    pos = usr::append_str(shm_buf, pos, "[user #");
-    pos = usr::append_uint(shm_buf, pos, task_id);
-    pos = usr::append_str(shm_buf, pos, "] Hello via zero-copy SHM! (dev_map=");
-    pos = usr::append_str(shm_buf, pos, (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
-    if (spawned_id >= 0) {
-        pos = usr::append_str(shm_buf, pos, ", spawned=#");
-        pos = usr::append_uint(shm_buf, pos, static_cast<uint64_t>(spawned_id));
-    }
-    pos = usr::append_str(shm_buf, pos, ")\n");
+    size_t pos = usr::fmt_buf(shm_buf, 256, "[user #%llu] Hello via zero-copy SHM! (dev_map=%s",
+                              static_cast<unsigned long long>(task_id), (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
+    if (spawned_id >= 0) pos = usr::fmt_append(shm_buf, 256, pos, ", spawned=#%u", static_cast<unsigned>(spawned_id));
+    pos = usr::fmt_append(shm_buf, 256, pos, ")\n");
 
     abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                 0, static_cast<uint32_t>(pos), 0, 12);
@@ -1395,10 +1384,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::p9_read(ring, ticks_fd, &ticks, sizeof(ticks));
     }
 
-    // /ext2/etc/motd from ext2-srv (backed by blk-srv DMA); a diskless volume has none.
+    // /etc/motd from ext2-srv (backed by blk-srv DMA); a diskless volume has none.
     int32_t motd_fd = abi::kErrNoEnt;
     for (int tries = 0; tries < 100 && motd_fd < 0; ++tries) {
-        motd_fd = usr::p9_open(ring, "/ext2/etc/motd", abi::kOpenRead);
+        motd_fd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
         if (motd_fd < 0) usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 15));
     }
     char* motd_buf = shm_buf + 512;
@@ -1421,19 +1410,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(remote_fd), 0, 0, 0, 19));
     }
 
-    size_t pos2 = 0;
-    pos2 = usr::append_str(shm_buf + 256, pos2, "[user #");
-    pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
-    pos2 = usr::append_str(shm_buf + 256, pos2, "] Done ticks=");
-    pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
-    pos2 = usr::append_str(shm_buf + 256, pos2, " motd=\"");
-    pos2 = usr::append_str(shm_buf + 256, pos2, motd_buf);
-    pos2 = usr::append_str(shm_buf + 256, pos2, "\"");
-    if (remote_fd >= 0) {
-        pos2 = usr::append_str(shm_buf + 256, pos2, " remote_core1=");
-        pos2 = usr::append_uint(shm_buf + 256, pos2, remote_val);
-    }
-    pos2 = usr::append_str(shm_buf + 256, pos2, "\n");
+    size_t pos2 = usr::fmt_buf(shm_buf + 256, 256, "[user #%llu] Done ticks=%llu motd=\"%s\"",
+                               static_cast<unsigned long long>(task_id), static_cast<unsigned long long>(ticks), motd_buf);
+    if (remote_fd >= 0) pos2 = usr::fmt_append(shm_buf + 256, 256, pos2, " remote_core1=%u", remote_val);
+    pos2 = usr::fmt_append(shm_buf + 256, 256, pos2, "\n");
 
     abi::Sqe zc2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                  0, static_cast<uint32_t>(pos2), 0, 20);

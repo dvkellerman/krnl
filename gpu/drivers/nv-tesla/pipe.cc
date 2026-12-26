@@ -172,8 +172,8 @@ bool so_keep(PipeCtx& c, const P::StreamOut& so) {
     return true;
 }
 
-// Pre-NVA0 stream output (Mesa nv50_stream_output_validate): every draw writes from the start of its ranges, and
-// PRIMITIVE_LIMIT stops it at the first primitive that does not fit in all of them.
+// Pre-NVA0 stream output (Mesa nv50_stream_output_validate): move the buffer starts past the vertices
+// already captured. PRIMITIVE_LIMIT stops the draw at the first primitive that does not fit in all of them.
 void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& dr) {
     if (!st.so.nbuf) return so_off(pb, c);
     pb.mthd(k3d, mStrmoutEnable, 0);
@@ -185,9 +185,11 @@ void emit_so(Device& d, Pb& pb, PipeCtx& c, const P::State& st, const P::Draw& d
     uint32_t prims = ~0u;
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
         const P::StreamBuffer& sb = st.so.buf[b];
-        const uint64_t va = va_of(d, sb.mem.vram);
-        const uint32_t stride = st.so.nbuf == 1 ? sb.stride : l.num[b] * 4;
-        const uint32_t size = sb.mem.size < 0xffffffffu ? static_cast<uint32_t>(sb.mem.size) : 0xffffffffu;
+        const uint32_t stride = sb.stride;
+        const uint64_t skip = st.so.append ? uint64_t{st.so.vertices[0]} * stride : 0;
+        const uint64_t va = va_of(d, sb.mem.vram + (skip < sb.mem.size ? skip : 0));
+        const uint64_t left = skip < sb.mem.size ? sb.mem.size - skip : 0;
+        const uint32_t size = left < 0xffffffffu ? static_cast<uint32_t>(left) : 0xffffffffu;
         const uint32_t fit = stride ? size / (stride * vpp) : 0; // stride < 0x800
         if (fit < prims) prims = fit;
         pb.mthd(k3d, mStrmoutAddress + b * 0x10, hi(va), lo(va), l.num[b]);
@@ -391,10 +393,8 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
     if (aa_lines(d, st, dr))
         if (const int r = draw_aa_lines(self, st, dr); r >= 0) return r;
-    batch_flush(d);
     const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
     const Prog* last = progs[2] ? progs[2] : progs[0];
-    if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
     if (!c.valid) {
         __builtin_memset(c.tsc_bound, 0, sizeof(c.tsc_bound)), __builtin_memset(c.tic_bound, 0, sizeof(c.tic_bound));
         c.vtx_known = 0;
@@ -501,7 +501,6 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
         emit_ms(mw, st, t.ms_mode);
         if (!ms_valid || !(mw == c.ms)) pb.words(mw.w, mw.n), c.ms = mw;
     }
-    a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
         Pb pb(d, 8 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
@@ -545,7 +544,7 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
             pb.mthd(k3d, mVbInstanceBase, dr.base_instance);
             c.instance_base = dr.base_instance;
         }
-        const uint32_t restart = dr.indexed && st.ib.restart ? 1u : 0u;
+        const uint32_t restart = dr.indexed && st.ib.restart_fits() ? 1u : 0u; // a wider restart index never matches
         if (!c.valid || restart != c.restart || (restart && st.ib.restart_index != c.restart_index)) {
             pb.mthd(k3d, mPrimRestart, restart, st.ib.restart_index);
             c.restart = restart, c.restart_index = st.ib.restart_index;
@@ -564,7 +563,7 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
             if (!draw_edges(self, st, dr, p)) return false;
             continue;
         }
-        if (strip_adj && dr.indexed && st.ib.restart) {
+        if (strip_adj && dr.indexed && st.ib.restart_fits()) {
             if (!draw_strip_adj(self, st, dr, p)) return false;
             continue;
         }
@@ -635,6 +634,16 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     c.fb_w = t.w, c.fb_h = t.h;
     texel_targets(d, st);
     c.valid = c.busy3d = true;
+    if (st.so.nbuf) {
+        // A geometry shader may emit fewer vertices than its maximum, and the buffers can fill up.
+        // Advance this client's cursor by what STRMOUT actually wrote, including all instances.
+        if (!fence_wait(d, fence_emit(d))) return false;
+        const uint64_t written = nv::q_report_count(d, pq[1][1]) - nv::q_report_count(d, pq[1][0]);
+        const uint32_t start = st.so.append ? st.so.vertices[0] : 0;
+        const uint32_t vpp = so_verts(st, dr.prim);
+        if (!vpp || written > (~0u - start) / vpp) return no(d, "stream output position");
+        st.so.vertices[0] = start + static_cast<uint32_t>(written) * vpp;
+    }
     return true;
 }
 
@@ -658,14 +667,12 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     for (uint32_t i = 0; i < st.ncolor && (cl.mask & abi::kPipeClearColor); ++i)
         if (st.color[i].valid()) cany |= cmask[i] = masks ? st.blend[i].color_mask & 0xfu : 0xfu;
     if (!zs_mode && !cany) return true;
-    batch_flush(d);
     uint32_t x0 = 0, y0 = 0, x1 = 8192, y1 = 8192;
     if (st.scissor_en) {
         x0 = st.scissor.x, y0 = st.scissor.y;
         x1 = st.scissor.x + uint64_t{st.scissor.w} < 8192 ? st.scissor.x + st.scissor.w : 8192;
         y1 = st.scissor.y + uint64_t{st.scissor.h} < 8192 ? st.scissor.y + st.scissor.h : 8192;
     }
-    if (!a.pipe_state) c.fetch_mask |= a.fetch_mask;
     Targets t;
     uint32_t fill_c = 0;
     for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -693,7 +700,6 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     pb.mthd(k3d, mRasterizeEnable, 1); // discarding draws drop clears too
     so_off(pb, c);
     emit_targets(pb, t);
-    a.pipe_state = true;
     c.valid = false; // viewport, colour mask and depth state change outside the draw diff
     pb.mthd(k3d, mVpHoriz, (x1 - x0) << 16 | x0, (y1 - y0) << 16 | y0);
     pb.mthd(k3d, mScissorEnable, 1, 8192u << 16, 8192u << 16);
@@ -752,7 +758,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         for (uint32_t loc = 1; loc < P::kMaxAttribs; ++loc)
             if (c.fetch_mask >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0);
         if (c.inst_mask & 1) pb.mthd(k3d, mVtxPerInstance, 0);
-        c.fetch_mask = a.fetch_mask = 1, c.inst_mask &= ~1u;
+        c.fetch_mask = 1, c.inst_mask &= ~1u;
         const uint64_t va = kVmBase + vb, end = va + 6 * 4 - 1;
         pb.mthd(k3d, mVtxAttrib, kAttrFloat2);
         pb.mthd(k3d, mVtxFetch, 0x20000000u | 8, hi(va), lo(va), 0);
@@ -785,6 +791,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
                  abi::kPipeFeatStreamOut | abi::kPipeFeatTexOffset | abi::kPipeFeatGeometry | abi::kPipeFeatTexMs |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatDualSrc;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex_size = c.max_cube_size = 8192, c.max_tex3d_size = 2048, c.max_layers = 512;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_tex_bindings = kG80UnitBinds;
@@ -792,7 +799,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // cull distances through CLIP_DISTANCE_MODE (Mesa nv50 cull_distance)
     c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2CullDistance;
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nv50: depth_bounds_test, PIPELINE_STATISTICS
-    c.features2 |= abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc)
+    c.features2 |= abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2SrgbRender; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc)
     c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     // r32f image exchange (images in compute only); no vote before G200 (envydis F_SM12) and no helper lane
     // source in G80 fragment programs (Mesa nv50 reads gl_HelperInvocation as false)
@@ -864,9 +871,15 @@ bool time_get(Device& d, const QSlot& s) {
 
 // Report e (0 before, 1 after the draw) of each open primitive interval; the pair joins it with the draw's fence
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e) {
-    return nv::q_prims_report(
-        d, c, st, kQueryGetCounter, 2, pq, e, query_get, next_seq,
-        [](Device& dd, const char* msg) { return no(dd, msg); }, fence_done);
+    if (!nv::q_prims_report(d, c, st, kQueryGetCounter, 2, pq, e, query_get, next_seq,
+                            [](Device& dd, const char* msg) { return no(dd, msg); }, fence_done)) return false;
+    // Reuse the client's written-primitive query when active, otherwise reserve a pair of driver reports.
+    static_assert(kCounterType[1] == abi::PipeQueryType::kPrimsWritten);
+    if (!st.so.nbuf || pq[1][e].vram) return true;
+    QSlot& slot = c.so_count[e];
+    if (!slot.vram && !nv::q_slot_alloc(d, c, slot, fence_done)) return no(d, "stream output report slot");
+    pq[1][e] = slot;
+    return query_get(d, slot, kQueryGetCounter[1]);
 }
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
@@ -884,7 +897,7 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     return nv::q_begin(
-        d, c, q, c.cs_query, fence_done, batch_flush, time_get,
+        d, c, q, c.cs_query, fence_done, [](Device&) {}, time_get,
         [](Device& dd) {
             Pb pb(dd, 2);
             if (!pb.ok()) return false;
@@ -898,7 +911,7 @@ bool query_end(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     return nv::q_end(
-        d, c, q, c.cs_query, fence_done, fence_emit, batch_flush, time_get,
+        d, c, q, c.cs_query, fence_done, fence_emit, [](Device&) {}, time_get,
         [](Device& dd, PipeCtx& cc, const QSlot& open) {
             Pb pb(dd, 7);
             if (!pb.ok()) return false;
@@ -966,7 +979,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
     const P::FmtInfo& fi = P::fmt_info(f);
     const bool tex = nv::g80::tex_fmt(f).size != 0, integer = P::fmt_is_integer(f);
-    if (tex && !integer) c |= abi::kFmtCapFilter;
+    if (tex && !integer) c |= abi::kFmtCapFilter | (P::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (tex && !fi.compressed && fi.kind != P::kDepth) c |= abi::kFmtCapTexBuffer;
     const bool zs = zeta_fmt(f) != kZetaFmtNone, colour = !fi.compressed && fi.kind != P::kDepth && nv::g80::rt_fmt(f);
     if (!zs && !colour) return c;
@@ -1113,34 +1126,12 @@ void pipe_hook(Device& d) {
     b.pipe_tex_views = true;
     b.color_layout = color_layout, b.color_show = color_show;
     b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
-    b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
-}
-
-// Restores what the fixed-function draws expect after the pipe path programmed the 3D object.
-void pipe_leave(Device& d, Pb& pb) {
-    Accel& a = *d.accel;
-    emit_fixed_defaults(pb);
-    pb.mthd(k3d, mDepthRange, fu(0.0f), fu(1.0f));
-    pb.mthd(k3d, mViewVolumeClip, 0x1080);
-    pb.mthd(k3d, mVbElementBase, 0);
-    pb.mthd(k3d, mVertexIdBase, 0);
-    pb.mthd(k3d, mVbInstanceBase, 0);
-    a.fetch_mask = 0;
-    a.pipe_state = false;
-    if (a.pipe) a.pipe->texel_any = true; // fixed-function draws render to targets the pipe does not see
-    pb.mthd(k3d, mRasterizeEnable, 1);
-    pb.mthd(k3d, mFragColorClamp, 0x11111111);
-    pb.mthd(k3d, mMsMode, 0);
-    pb.mthd(k3d, mMsEnable, 0);
-    if (PipeCtx* c = a.pipe) {
-        samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
-        so_off(pb, *c);
-        c->so_nbuf = 0, c->so_decl.clear();
-        // fixed-function constants go to the driver buffers
-        for (uint32_t s = 0; s < kDrvStages; ++s)
-            for (uint32_t b = 0; b < kCbSlots; ++b)
-                if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
+    if (d.chipset == 0xa8) {
+        b.color_queue = color_queue;
+        b.hw_scanout_pending = [](FbDev* self) { return nv::disp_pending(dev(self)); };
+        b.scanout_mailbox = true;
     }
+    b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
 }
 
 } // namespace fb::nvt

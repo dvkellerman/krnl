@@ -19,7 +19,8 @@ inline uint64_t jit_batches = 0;
 
 // Farthest vertices in pixels beyond the edges of the target, whatever the client asks for: 1024 for filled polygons,
 // 1057 for lines (half of pipe::kMaxLineWidth and the shift of their ends more), 2049 for points (half of
-// pipe::kMaxPointSize and rounding). With targets of 2048 pixels, coordinates are within -2049 and 4097.
+// pipe::kMaxPointSize and rounding). With targets of 2048 pixels, coordinates are within -2049 and 4097. A device with
+// a smaller range sets FbDev::tnl_coord_min and tnl_coord_max: all three stay within it.
 constexpr float kGuard = 1024.0f, kLineReach = kGuard + gpu::pipe::kMaxLineWidth * 0.5f + 1.0f,
                 kPointReach = kGuard + gpu::pipe::kMaxPointSize * 0.5f + 1.0f;
 
@@ -47,6 +48,7 @@ struct Batch {
     uint32_t stride = 0; // floats per vertex
     uint32_t verts = 0, units = 0;
     bool fill = true; // of filled polygons, not of points and lines: the polygon stipple applies and kGuard is the reach
+    bool back = false; // outlines or vertices of back faces (unfilled polygon modes): the back's stencil state applies
     const Vertex& vertex(uint32_t i) const { return *reinterpret_cast<const Vertex*>(data + size_t{i} * stride); }
     const float* tex(uint32_t i, uint32_t unit) const {
         return data + size_t{i} * stride + sizeof(Vertex) / sizeof(float) + unit * 4u;
@@ -84,9 +86,11 @@ enum class Result { kDone, kMore, kFailed };
 // Forget state before its storage can be reused by another client.
 void forget(const gpu::pipe::State& st);
 
-// Runs a draw whose Mem ranges for vertices, indices and edge flags are CPU addresses through FbDev::draw_tris, from
-// `at` on. Takes the vertices it processed off `budget` and returns kMore when that is used up before the end.
-Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cursor& at, uint32_t& budget);
+using Tris = bool (*)(FbDev* dev, const gpu::pipe::State& st, const Batch& batch);
+
+// Runs a draw whose Mem ranges for vertices, indices and edge flags are CPU addresses through FbDev::draw_tris (or tris),
+// from `at` on. Takes the vertices it processed off `budget` and returns kMore when that is used up before the end.
+Result draw(FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, Cursor& at, uint32_t& budget, Tris tris = nullptr);
 
 // Units with a texture to sample, as a mask
 uint32_t tex_units(const gpu::pipe::State& st);

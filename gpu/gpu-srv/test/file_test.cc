@@ -1,5 +1,6 @@
 // Host test: each open of /dev/dri/card0 is a client of its own, with its objects and losses; the process keeps the screen,
-// its memory objects and the refusal after three guilty resets
+// its memory objects and the refusal after three guilty resets; the driver hears of the last file's close and of each
+// client's first CPU access
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -21,6 +22,8 @@ std::vector<uint32_t> g_vram(kVram / 4);
 fb::FbDev g_card;
 std::atomic<uint64_t> g_token, g_done;
 fb::GpuWork g_engine; // one engine: each copy is one request
+std::atomic<uint32_t> g_last_clients, g_bos_at_last; // hw_last_client calls, the BOs then
+std::atomic<uint32_t> g_cpu_clients; // hw_cpu_client calls
 
 // One open of the device, by its opener or by a process that inherited it
 struct File {
@@ -64,6 +67,15 @@ struct File {
         return call(r);
     }
     int32_t copy(uint32_t to, uint32_t from) { return submit({to, 0, from, 0, 4}, GpuCmdOp::kPipeCopyBuffer); }
+    // A copy behind the request header, with the losses the client knows (libvk's inline submission)
+    int32_t copy_inline(uint32_t to, uint32_t from, uint32_t losses) {
+        const uint32_t cmd[] = {static_cast<uint32_t>(GpuCmdOp::kPipeCopyBuffer) | 6u << 16, to, 0, from, 0, 4};
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.flags = abi::kCsSubmitLosses, r.handle = losses;
+        r.cs_bytes = sizeof(cmd);
+        memcpy(mem(), &r, sizeof(r)), memcpy(mem() + sizeof(r), cmd, sizeof(cmd));
+        return post(abi::OpCode::kWrite, sizeof(r) + sizeof(cmd));
+    }
     bool holds(uint32_t h, uint32_t value) {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), r.handle = h, r.width = 4, r.cs_shm_id = shm, r.cs_shm_off = 8192;
@@ -79,6 +91,19 @@ struct File {
     int32_t show() {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc), r.handle = abi::kDrmHandleScanout;
+        return call(r);
+    }
+    int32_t fill(uint32_t rgb) { return submit({abi::kDrmHandleScanout, 0, 0, 8, 8, rgb}, GpuCmdOp::kFillRect); }
+    // A dumb buffer in system memory, shown with a page flip
+    uint32_t dumb() {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagShm, r.width = 8, r.height = 8, r.bpp = 32;
+        const abi::DrmResp a = ask(r);
+        return a.status ? 0 : a.handle;
+    }
+    int32_t flip(uint32_t h) {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip), r.handle = h, r.width = 8, r.height = 8;
         return call(r);
     }
     void leave() { mock::g_kernel.close_drm(pid, fid); }
@@ -151,6 +176,10 @@ void guilty() {
     const uint32_t xa = a.buffer(1), xb = b.buffer(2), xc = c.buffer(3);
     idle(), check(a.copy(xa, xa) >= 0, "a"), hang();
     idle(), check(b.copy(xb, xb) >= 0, "b"), hang();
+    check(a.copy_inline(xa, xa, 0) == abi::kErrReset && b.copy_inline(xb, xb, 0) == abi::kErrReset && c.copy_inline(xc, xc, 0) >= 0,
+          "a submission with the losses known before the reset tells of it");
+    check(a.copy_inline(xa, xa, 1) >= 0 && b.copy_inline(xb, xb, 1) >= 0 && c.copy_inline(xc, xc, 1) == abi::kErrReset,
+          "with the current ones it succeeds");
     idle(), check(a.copy(xa, xa) >= 0, "a again"), hang();
     const auto la = a.losses(), lb = b.losses(), lc = c.losses();
     check(la.size() == 4 && la[0] == 2 && la[1] == 0 && la[2] == 0, "each file counts its own guilty resets");
@@ -177,6 +206,51 @@ void screen() {
     n.leave(), o.leave();
 }
 
+// A forked client draws into the screen and is killed with the last descriptor of the file: the kernel's close at its
+// exit (kern finish_exit, close_task_fds) is the last close, the driver hears of it once its objects are gone
+void last_client() {
+    const uint32_t before = g_last_clients;
+    File a(50), o(52);
+    File c(a, 51);
+    const uint32_t x = c.buffer(0x7777);
+    check(x && c.fill(0x00ff00) >= 0 && c.holds(x, 0x7777) && g_vram[0] == 0x00ff00, "the child draws into the screen");
+    o.leave();
+    check(g_last_clients == before, "another file still open: no last client");
+    mock::g_kernel.close_drm(51, a.fid); // the parent closed its descriptor, the child is killed
+    check(g_last_clients == before + 1 && g_bos_at_last == 0, "the last file closed at the exit: hw_last_client once, after its objects");
+    File n(53);
+    n.leave();
+    check(g_last_clients == before + 2, "each time no file is left");
+}
+
+// Writes of the shown buffer through /dev/fb0/data, and flips of a dumb buffer: the driver hears of each client's first
+int32_t fb_data(uint32_t pid, abi::OpCode op, uint32_t len) {
+    const uint32_t shm = 300 + pid;
+    mock::g_kernel.shm[shm].resize(4096);
+    mock::Request r;
+    mock::g_kernel.post(r, pid, op, len ? shm : 0, len, "/dev/fb0/data", 0);
+    return mock::g_kernel.wait(r);
+}
+
+void cpu_clients() {
+    const uint32_t cpu = g_cpu_clients, last = g_last_clients;
+    check(fb_data(60, abi::OpCode::kWrite, 64) == 64 && fb_data(60, abi::OpCode::kWrite, 64) == 64 && g_cpu_clients == cpu + 1,
+          "two writes of /dev/fb0/data: hw_cpu_client once");
+    check(fb_data(61, abi::OpCode::kRead, 64) >= 0 && g_cpu_clients == cpu + 1, "a read is no CPU client");
+    check(fb_data(61, abi::OpCode::kWrite, 64) == 64 && g_cpu_clients == cpu + 2, "another writer: once more");
+    (void)fb_data(60, abi::OpCode::kClose, 0);
+    check(g_last_clients == last, "one writer left: no last client");
+    (void)fb_data(61, abi::OpCode::kClose, 0);
+    check(g_last_clients == last + 1, "the last writer closed: hw_last_client");
+    File a(62), b(63);
+    const uint32_t x = a.dumb(), y = b.dumb();
+    check(x && a.flip(x) >= 0 && a.flip(x) >= 0 && g_cpu_clients == cpu + 3, "flips of a dumb buffer: hw_cpu_client once per file");
+    check(a.show() >= 0 && g_cpu_clients == cpu + 3, "showing the screen buffer is no CPU client");
+    check(y && b.flip(y) >= 0 && g_cpu_clients == cpu + 4, "another file: once more");
+    a.leave(), b.leave();
+    check(g_last_clients == last + 2, "the files closed: hw_last_client");
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -191,6 +265,12 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
         return true;
     };
     d.hw_work = [](fb::FbDev*, uint32_t n, fb::GpuWork& w) { return !n && (w = g_engine, true); };
+    d.hw_last_client = [](fb::FbDev*) {
+        uint32_t n = 0;
+        for (const GemBo& bo : g_gem_bos) n += bo.used;
+        g_bos_at_last = n, ++g_last_clients;
+    };
+    d.hw_cpu_client = [](fb::FbDev*) { ++g_cpu_clients; };
     d.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw&) { return false; };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) {
         memmove(reinterpret_cast<uint8_t*>(g_vram.data()) + to, reinterpret_cast<uint8_t*>(g_vram.data()) + from, n);
@@ -208,6 +288,8 @@ int main() {
     inherited();
     guilty();
     screen();
+    last_client();
+    cpu_clients();
     printf("file_test: %d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
     _Exit(g_failed != 0);

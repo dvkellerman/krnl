@@ -17,7 +17,7 @@ namespace {
 
 uint32_t g_next_id = 1;
 
-constexpr uint16_t kPortConnection = 0, kPortReset = 4, kPortPower = 8; // hub port features
+constexpr uint16_t kPortConnection = 0, kPortEnable = 1, kPortReset = 4, kPortPower = 8; // hub port features
 constexpr uint8_t kMaxDepth = 5;
 constexpr const char* kSpeedNames[] = {"low", "full", "high", "super"};
 
@@ -221,6 +221,9 @@ void hub_port(Device* hub, uint32_t port) {
         const PortReset r = hub_port_reset(hub, port, &speed);
         if (r == PortReset::kGone || (r == PortReset::kReady && attach(hub->host, hub, static_cast<uint8_t>(port - 1u), speed))) return;
     }
+    // A failed device may still answer at address zero when the next port resets.
+    // USB 2.0 hubs let us disable the port without removing power.
+    if (hub->dev.speed != UsbSpeed::kSuper) (void)port_feature(hub, false, kPortEnable, port);
 }
 
 void hub_start(Device* d) {
@@ -312,7 +315,7 @@ bool is_usb_class(const char* line, size_t len) {
     return false;
 }
 
-bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
+bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location, uint32_t pci = 0) {
     Host* h = hcd ? usr::make<Host>() : nullptr;
     if (!h || !h->connected.resize(hcd->num_ports)) {
         if (hcd) hcd->stop(hcd);
@@ -321,16 +324,35 @@ bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
     }
     for (uint8_t& c : h->connected) c = 0u;
     h->hcd = hcd;
+    h->pci = pci;
     if (hcd->irq_enable && irq) (void)hcd->irq_enable(hcd, irq);
     Host** end = &g_hosts;
-    while (*end) ++h->number, end = &(*end)->next;
+    while (*end) {
+        h->number = (*end)->number + 1u;
+        end = &(*end)->next;
+    }
     *end = h;
     usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at ").s(location)
         .s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(irq);
     return true;
 }
 
-void add_host(uint32_t bdf, uint32_t pid) {
+// Lynx Point-LP can leave full-speed devices behind the EHCI rate-matching
+// hub. Route only firmware-approved ports, before either host enumerates.
+void route_lynx_point_usb2(uint32_t bdf) {
+    constexpr uint16_t kUsb2Route = 0xd0, kUsb2Mask = 0xd4;
+    uint32_t mask = 0;
+    if (!usr::pci_cfg_read32(g_ring, bdf, kUsb2Mask, &mask) || !mask || mask == 0xffffffffu) return;
+    uint32_t actual = 0;
+    if (!usr::pci_cfg_write_masked(g_ring, bdf, kUsb2Route, mask, mask) ||
+        !usr::pci_cfg_read32(g_ring, bdf, kUsb2Route, &actual) || (actual & mask) != mask) {
+        usr::KlogLine(g_ring).s("usb: failed to route Lynx Point-LP USB2 ports to xHCI");
+        return;
+    }
+    usr::KlogLine(g_ring).s("usb: Lynx Point-LP USB2 ports routed to xHCI: ").x(mask);
+}
+
+void add_host(uint32_t bdf, uint32_t pid, bool added = false) {
     abi::PciDevInfo info{};
     if (usr::pci_map(g_ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return;
     char row[8];
@@ -340,14 +362,21 @@ void add_host(uint32_t bdf, uint32_t pid) {
                 : info.prog_if == kProgIfEhci ? probe_ehci_pci(g_ring, info)
                 : info.prog_if == kProgIfOhci ? probe_ohci_pci(g_ring, info)
                 : info.prog_if == kProgIfUhci ? probe_uhci_pci(g_ring, info) : nullptr;
-    if (!add_controller(hcd, info.irq, row)) (void)usr::pci_unbind(g_ring, row);
+    const bool removable = added || (info.vendor == 0x8086 && info.device == 0x15d4);
+    if (!add_controller(hcd, info.irq, row, removable ? bdf + 1u : 0u)) {
+        (void)usr::pci_unbind(g_ring, row);
+        return;
+    }
+    if (!added && info.vendor == 0x8086 && info.device == 0x9c31 && info.prog_if == kProgIfXhci)
+        route_lynx_point_usb2(bdf);
 }
 
 void platform_hosts(uint32_t kind) {
     usr::for_each_platform_dev(g_ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
-        UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size)
-                    : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info.mmio_va)
-                                                 : probe_ohci_mmio(g_ring, info.mmio_va);
+        const bool ingenic = usr::dt_compat_is(info, "ingenic,jz4780-ehci") || usr::dt_compat_is(info, "ingenic,jz4780-ohci");
+        UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size, nullptr, ingenic)
+                    : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info)
+                                                 : probe_ohci_mmio(g_ring, info.mmio_va, nullptr, ingenic);
         (void)add_controller(hcd, info.irq, "platform MMIO");
         return true;
     }, kind);
@@ -372,6 +401,34 @@ void hosts_init(uint32_t pid) {
         }
     }
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered
+}
+
+// The USB-C xHCI can disappear with the last cable. Retire its USB
+// devices before releasing the controller and allow the same BDF to return.
+bool hosts_rescan(uint32_t pid) {
+    for (Host** at = &g_hosts; *at;) {
+        Host* h = *at;
+        if (!h->pci || !h->hcd->gone || !h->hcd->gone(h->hcd)) {
+            at = &h->next;
+            continue;
+        }
+        char row[8];
+        usr::pci_format_bdf(row, h->pci - 1u);
+        usr::KlogLine(g_ring).s("usb controller removed at ").s(row);
+        *at = h->next;
+        for (uint32_t p = 0; p < h->hcd->num_ports; ++p) {
+            if (Device* d = child(h, nullptr, static_cast<uint8_t>(p))) remove(d);
+        }
+        h->hcd->stop(h->hcd);
+        (void)usr::pci_unbind(g_ring, row);
+        usr::destroy(h);
+    }
+    const int32_t result = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciUsbScan, 120));
+    if (result > 0) {
+        add_host(static_cast<uint32_t>(result - 1), pid, true);
+        usb_sleep_ms(g_ring, 100u); // same power-good delay as at boot
+    }
+    return result >= 0;
 }
 
 // Whether a hub or a root port has something to report

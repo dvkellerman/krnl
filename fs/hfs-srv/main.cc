@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/fs_space.h"
+#include "common/lru_cache.h"
+#include "common/blk_link.h"
 #include "common/mount_args.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "abi/utf8.h"
+#include "fs/compose.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/ring_client.h"
 
 // Read-only HFS+ / HFSX (Mac OS Extended) filesystem server mounted at /hfs.
@@ -32,20 +37,21 @@ struct HfsState {
     int32_t   blk_fd = -1;
     uint32_t  blk_shm_id = 0;
     uint8_t*  blk_shm = nullptr;
+    usr::BlkLink link;
     bool      mounted = false;
     uint32_t  block_size = 4096u;
     uint32_t  total_blocks = 0u;
     uint32_t  free_blocks = 0u;
     HfsExtent cat_extents[8]{};
     uint64_t  cat_size = 0u;
-    uint32_t  cat_first_leaf = 0u;
+    uint32_t  cat_root = 0u;
     uint16_t  cat_node_size = 4096u;
 };
 
 HfsState g_hfs{};
-uint8_t  g_node_buf[8192]; // Catalog B-Tree node buffer (up to 8 KiB)
+usr::BlockLruCache g_nodes; // of the catalog
 
-bool blk_read_sectors(abi::IoRing& ring, uint32_t lba, uint32_t count, uint8_t* out) {
+bool blk_read_sectors(abi::IoRing&, uint32_t lba, uint32_t count, uint8_t* out) {
     if (g_hfs.blk_fd < 0 || !g_hfs.blk_shm) return false;
     uint32_t done = 0;
     while (done < count) {
@@ -57,8 +63,7 @@ bool blk_read_sectors(abi::IoRing& ring, uint32_t lba, uint32_t count, uint8_t* 
         sqe.offset = 0; // shm_offset
         sqe.aux[0] = g_hfs.blk_shm_id;
         sqe.aux[1] = static_cast<uint64_t>(lba + done) << 9; // byte offset
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(ring, sqe);
+        const int32_t r = g_hfs.link.io(sqe, nullptr);
         if (r < 0) return false;
         for (uint32_t i = 0; i < chunk * 512u; ++i) out[done * 512u + i] = g_hfs.blk_shm[i];
         done += chunk;
@@ -81,24 +86,29 @@ bool read_fork_bytes(abi::IoRing& ring, const HfsExtent extents[8], uint64_t for
         const uint32_t log_blk = static_cast<uint32_t>(cur >> blk_shift);
         const uint32_t blk_off = static_cast<uint32_t>(cur & (bsz - 1u));
         // Map logical block through the 8 inline HFS+ extents.
-        uint32_t acc = 0;
-        uint32_t phys_blk = 0xFFFFFFFFu;
-        for (int e = 0; e < 8; ++e) {
-            if (extents[e].block_count == 0) break;
+        uint32_t acc = 0, phys_blk = 0;
+        uint64_t run = 0; // bytes from cur to the end of its extent
+        for (int e = 0; e < 8 && extents[e].block_count != 0; ++e) {
             if (log_blk < acc + extents[e].block_count) {
                 phys_blk = extents[e].start_block + (log_blk - acc);
+                run = (static_cast<uint64_t>(acc + extents[e].block_count) << blk_shift) - cur;
                 break;
             }
             acc += extents[e].block_count;
         }
-        if (phys_blk == 0xFFFFFFFFu) break;
-        const uint32_t sec_in_blk = blk_off / 512u;
+        if (run == 0) break;
+        const uint32_t lba = phys_blk * spb + blk_off / 512u;
         const uint32_t sec_off = blk_off % 512u;
-        uint8_t sec[512];
-        if (!blk_read_sectors(ring, phys_blk * spb + sec_in_blk, 1u, sec)) return false;
-        size_t take = 512u - sec_off;
-        if (take > want - pos) take = want - pos;
-        for (size_t i = 0; i < take; ++i) out[pos + i] = sec[sec_off + i];
+        size_t take = want - pos < run ? want - pos : static_cast<size_t>(run);
+        if (sec_off == 0 && take >= 512u) {
+            take &= ~size_t{511};
+            if (!blk_read_sectors(ring, lba, static_cast<uint32_t>(take / 512u), out + pos)) return false;
+        } else {
+            uint8_t sec[512];
+            if (!blk_read_sectors(ring, lba, 1u, sec)) return false;
+            if (take > 512u - sec_off) take = 512u - sec_off;
+            __builtin_memcpy(out + pos, sec + sec_off, take);
+        }
         pos += take;
     }
     *got_out = pos;
@@ -110,6 +120,17 @@ bool read_cat_node(abi::IoRing& ring, uint32_t node_idx, uint8_t* out) {
     const uint64_t off = static_cast<uint64_t>(node_idx) * g_hfs.cat_node_size;
     return read_fork_bytes(ring, g_hfs.cat_extents, g_hfs.cat_size, off, out, g_hfs.cat_node_size, &got) &&
            got == g_hfs.cat_node_size;
+}
+
+// A node of the catalog, valid until the next call
+const uint8_t* cat_node(abi::IoRing& ring, uint32_t idx) {
+    const uint32_t known = g_nodes.lookup(idx);
+    if (known != usr::kCacheNil) return g_nodes.slot_data(known);
+    const uint32_t slot = g_nodes.insert_or_acquire(idx, [](uint64_t, uint8_t*) { return true; });
+    if (slot == usr::kCacheNil) return nullptr;
+    if (read_cat_node(ring, idx, g_nodes.slot_data(slot))) return g_nodes.slot_data(slot);
+    g_nodes.invalidate(idx);
+    return nullptr;
 }
 
 bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
@@ -158,9 +179,10 @@ bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
         g_hfs.blk_fd = -1;
         return false;
     }
-    g_hfs.cat_first_leaf = abi::rd_be32(hdr + 14 + 10);
+    g_hfs.cat_root = abi::rd_be32(hdr + 14 + 2);
     g_hfs.cat_node_size  = abi::rd_be16(hdr + 14 + 18);
-    if (g_hfs.cat_node_size < 512u || g_hfs.cat_node_size > sizeof(g_node_buf)) {
+    if (g_hfs.cat_node_size < 512u || g_hfs.cat_node_size > 32768u ||
+        !g_nodes.init_scaled(ring, g_hfs.cat_node_size, 1, 128u << 10, 4u << 20)) {
         close_fd(fd);
         g_hfs.blk_fd = -1;
         return false;
@@ -169,129 +191,149 @@ bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
     return true;
 }
 
-bool eq_utf16_ascii(const uint8_t* u16be, uint16_t ulen, const char* name, size_t nlen) {
-    if (ulen != nlen) return false;
-    for (size_t i = 0; i < nlen; ++i) {
-        const uint16_t ch = abi::rd_be16(u16be + i * 2u);
-        if (ch > 0x7Fu || static_cast<char>(ch) != name[i]) return false;
-    }
-    return true;
+// A name in UTF-8, composed as it is typed: letters and marks are stored apart
+void name_text(const uint8_t* key, uint32_t chars, usr::Vec<char>& out) {
+    out.clear();
+    utf8::Composer text([&](uint32_t c) {
+        char b[utf8::kMostBytes];
+        (void)out.append(b, utf8::encode(c == '/' ? ':' : c, b)); // the Finder shows the ":" of paths as "/", and stores that
+    });
+    utf8::from_utf16(chars, [&](size_t i) { return uint32_t{abi::rd_be16(key + i * 2u)}; }, [&](uint32_t c) { text.feed(c); });
+    text.flush();
 }
 
 struct HfsNode {
     bool      valid = false;
     bool      is_dir = false;
+    bool      is_link = false;
     uint32_t  cnid = 0;
+    uint32_t  atime = 0, mtime = 0, ctime = 0;
     uint64_t  size = 0;
-    uint16_t  mode = 0;
+    usr::Owner owner{}; // the default without a mode, as from Mac OS 9
     HfsExtent extents[8]{};
 };
 
-bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, size_t nlen, HfsNode* out) {
-    uint32_t node = g_hfs.cat_first_leaf;
-    for (uint32_t hops = 0; hops < 256u && node != 0u; ++hops) {
-        if (!read_cat_node(ring, node, g_node_buf)) return false;
-        const int8_t kind = static_cast<int8_t>(g_node_buf[8]);
-        const uint16_t nrecs = abi::rd_be16(g_node_buf + 10);
-        const uint32_t next = abi::rd_be32(g_node_buf);
-        if (kind != -1) { node = next; continue; } // kBTLeafNode == -1
-        for (uint16_t r = 0; r < nrecs; ++r) {
-            const uint16_t off = abi::rd_be16(g_node_buf + g_hfs.cat_node_size - 2u * (r + 1u));
-            if (off + 8u >= g_hfs.cat_node_size) continue;
-            const uint16_t klen = abi::rd_be16(g_node_buf + off);
-            const uint32_t pid  = abi::rd_be32(g_node_buf + off + 2);
-            const uint16_t ulen = abi::rd_be16(g_node_buf + off + 6);
-            if (pid != parent_cnid) continue;
-            if (off + 8u + ulen * 2u > g_hfs.cat_node_size) continue;
-            if (!eq_utf16_ascii(g_node_buf + off + 8u, ulen, name, nlen)) continue;
-            const uint32_t doff = off + 2u + klen;
-            if (doff + 12u > g_hfs.cat_node_size) continue;
-            const uint16_t rtype = abi::rd_be16(g_node_buf + doff);
-            if (rtype == 0x0001u) { // Folder
-                *out = HfsNode{};
-                out->valid = true;
-                out->is_dir = true;
-                out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                out->mode = (doff + 48u <= g_hfs.cat_node_size) ? abi::rd_be16(g_node_buf + doff + 46) : 0040755u;
-                return true;
-            } else if (rtype == 0x0002u && doff + 168u <= g_hfs.cat_node_size) { // File
-                *out = HfsNode{};
-                out->valid = true;
-                out->is_dir = false;
-                out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                out->mode = abi::rd_be16(g_node_buf + doff + 46);
-                out->size = abi::rd_be64(g_node_buf + doff + 88);
-                for (int e = 0; e < 8; ++e) {
-                    out->extents[e].start_block = abi::rd_be32(g_node_buf + doff + 104 + e * 8);
-                    out->extents[e].block_count = abi::rd_be32(g_node_buf + doff + 104 + e * 8 + 4);
-                }
-                return true;
-            }
-        }
-        node = next;
-    }
-    return false;
+// Seconds since 1904
+uint32_t read_time(const uint8_t* p) {
+    constexpr uint32_t k1970 = 2082844800u;
+    const uint32_t t = abi::rd_be32(p);
+    return t > k1970 ? t - k1970 : 0u;
 }
 
-bool resolve_path(abi::IoRing& ring, const char* path, size_t plen, HfsNode* out) {
-    *out = HfsNode{};
-    out->valid = true;
-    out->is_dir = true;
-    out->cnid = kHfsRootCnid;
-    out->mode = 0040755u;
+// What HFSPlusCatalogFolder and HFSPlusCatalogFile have in common: dates and HFSPlusBSDInfo
+void read_attributes(const uint8_t* p, HfsNode& out) {
+    out.mtime = read_time(p + 16);
+    out.ctime = read_time(p + 20);
+    out.atime = read_time(p + 24);
+    const uint16_t mode = abi::rd_be16(p + 42);
+    if (mode != 0) out.owner = {abi::rd_be32(p + 32), abi::rd_be32(p + 36), static_cast<uint16_t>(mode & 07777u)};
+    out.is_link = !out.is_dir && (mode & 0170000u) == 0120000u;
+}
 
-    size_t i = 0;
-    while (i < plen && path[i] == '/') ++i;
-    while (i < plen) {
-        if (!out->is_dir) return false;
-        size_t s = i;
-        while (i < plen && path[i] != '/') ++i;
-        const size_t clen = i - s;
-        while (i < plen && path[i] == '/') ++i;
-        if (clen == 0 || (clen == 1 && path[s] == '.')) continue;
-        HfsNode child{};
-        if (!lookup_child(ring, out->cnid, path + s, clen, &child)) return false;
-        *out = child;
+// Calls visit(key, key length in characters, data, size of the data, type) for each folder and file in a folder until it returns
+// true. The catalog is sorted by the ID of the parent. Returns false if it cannot be read.
+template <class Visit> bool each_child(abi::IoRing& ring, uint32_t parent, Visit&& visit) {
+    const uint32_t size = g_hfs.cat_node_size;
+    uint32_t left = static_cast<uint32_t>(g_hfs.cat_size / size) + 1u; // a damaged catalog may have loops
+    for (uint32_t node = g_hfs.cat_root; node != 0u; --left) {
+        if (left == 0u) return false;
+        const uint8_t* const at = cat_node(ring, node);
+        if (!at) return false;
+        const int8_t kind = static_cast<int8_t>(at[8]);
+        const uint32_t nrecs = abi::rd_be16(at + 10);
+        if ((kind != 0 && kind != -1) || 14u + 2u * nrecs > size) return false; // index and leaf nodes
+        uint32_t down = 0;
+        node = abi::rd_be32(at);
+        for (uint32_t r = 0; r < nrecs; ++r) {
+            const uint32_t off = abi::rd_be16(at + size - 2u * (r + 1u));
+            if (off + 8u > size) return false;
+            const uint8_t* const key = at + off;
+            const uint32_t id = abi::rd_be32(key + 2), chars = abi::rd_be16(key + 6), data = off + 2u + abi::rd_be16(key);
+            if (off + 8u + chars * 2u > size || data + 4u > size) return false;
+            if (kind == 0) { // the last child that starts before the folder has its first record
+                if (r == 0 || id < parent) down = abi::rd_be32(at + data);
+                continue;
+            }
+            if (id > parent) return true;
+            const uint16_t type = abi::rd_be16(at + data);
+            if (id == parent && chars != 0 && (type == 1u || type == 2u) && visit(key + 8, chars, at + data, size - data, type)) return true;
+        }
+        if (kind == 0) node = down;
     }
     return true;
 }
 
-size_t list_dir(abi::IoRing& ring, uint32_t dir_cnid, char* dst, size_t cap) {
-    size_t pos = 0;
-    uint32_t node = g_hfs.cat_first_leaf;
-    for (uint32_t hops = 0; hops < 256u && node != 0u; ++hops) {
-        if (!read_cat_node(ring, node, g_node_buf)) break;
-        const int8_t kind = static_cast<int8_t>(g_node_buf[8]);
-        const uint16_t nrecs = abi::rd_be16(g_node_buf + 10);
-        const uint32_t next = abi::rd_be32(g_node_buf);
-        if (kind != -1) { node = next; continue; }
-        for (uint16_t r = 0; r < nrecs; ++r) {
-            const uint16_t off = abi::rd_be16(g_node_buf + g_hfs.cat_node_size - 2u * (r + 1u));
-            if (off + 8u >= g_hfs.cat_node_size) continue;
-            const uint16_t klen = abi::rd_be16(g_node_buf + off);
-            const uint32_t pid  = abi::rd_be32(g_node_buf + off + 2);
-            const uint16_t ulen = abi::rd_be16(g_node_buf + off + 6);
-            if (pid != dir_cnid || ulen == 0) continue;
-            if (off + 8u + ulen * 2u > g_hfs.cat_node_size) continue;
-            const uint32_t doff = off + 2u + klen;
-            if (doff + 2u > g_hfs.cat_node_size) continue;
-            const uint16_t rtype = abi::rd_be16(g_node_buf + doff);
-            if (rtype != 0x0001u && rtype != 0x0002u) continue;
-            if (pos + ulen + 2u >= cap) return pos;
-            for (uint16_t k = 0; k < ulen; ++k) {
-                const uint16_t ch = abi::rd_be16(g_node_buf + off + 8u + k * 2u);
-                dst[pos++] = (ch < 0x80u) ? static_cast<char>(ch) : '?';
-            }
-            if (rtype == 0x0001u) dst[pos++] = '/';
-            dst[pos++] = '\n';
-        }
-        node = next;
+int32_t lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, size_t nlen, HfsNode* out) {
+    bool bad = false;
+    usr::Vec<char> text, wanted;
+    utf8::Composer composed([&](uint32_t c) {
+        char b[utf8::kMostBytes];
+        (void)wanted.append(b, utf8::encode(c, b));
+    });
+    utf8::decode(name, nlen, [&](uint32_t c) { composed.feed(c); });
+    composed.flush();
+    const bool ok = each_child(ring, parent_cnid, [&](const uint8_t* key, uint32_t chars, const uint8_t* data, uint32_t room, uint16_t type) {
+        name_text(key, chars, text);
+        if (text.size() != wanted.size() || __builtin_memcmp(text.data(), wanted.data(), wanted.size()) != 0) return false;
+        const bool is_dir = type == 1u;
+        bad = room < (is_dir ? 48u : 168u);
+        if (bad) return true;
+        *out = HfsNode{};
+        out->valid = true;
+        out->is_dir = is_dir;
+        out->cnid = abi::rd_be32(data + 8);
+        read_attributes(data, *out);
+        if (is_dir) return true;
+        out->size = abi::rd_be64(data + 88);
+        for (int e = 0; e < 8; ++e) out->extents[e] = {abi::rd_be32(data + 104 + e * 8), abi::rd_be32(data + 104 + e * 8 + 4)};
+        return true;
+    });
+    if (!ok || bad) return abi::kErrIo;
+    return out->valid ? abi::kErrOk : abi::kErrNoEnt;
+}
+
+// The file system as usr::walk() sees it
+struct Tree {
+    using Node = HfsNode;
+    abi::IoRing& ring;
+
+    Node root() const {
+        Node n;
+        n.valid = n.is_dir = true;
+        n.cnid = kHfsRootCnid;
+        return n;
     }
-    return pos;
+    static bool same(const Node& a, const Node& b) { return a.cnid == b.cnid; }
+    static bool is_dir(const Node& n) { return n.is_dir; }
+    static usr::Owner owner(const Node& n) { return n.owner; }
+    int32_t lookup(const Node& dir, const char* name, size_t len, Node& out) const {
+        return lookup_child(ring, dir.cnid, name, len, &out);
+    }
+    static bool is_link(const Node& n) { return n.is_link; }
+    bool read_link(const Node& n, usr::Vec<char>& out) const {
+        size_t got = 0;
+        return n.size < abi::kPathMax && out.resize(static_cast<size_t>(n.size)) &&
+               read_fork_bytes(ring, n.extents, n.size, 0, reinterpret_cast<uint8_t*>(out.data()), out.size(), &got) && got == out.size();
+    }
+    static void attributes(const Node& n, abi::FileAttributes& a) {
+        const uint32_t size = static_cast<uint32_t>(n.size > UINT32_MAX ? UINT32_MAX : n.size);
+        a = {.inode = n.cnid, .mode = n.is_dir ? 0040000u : n.is_link ? 0120000u : 0100000u, .size = size,
+             .blocks = size / 512u + (size % 512u != 0), .block_size = g_hfs.block_size, .links = 1, .uid = 0, .gid = 0,
+             .atime = n.atime, .mtime = n.mtime, .ctime = n.ctime};
+    }
+};
+
+bool list_dir(abi::IoRing& ring, uint32_t dir_cnid, usr::DirText& out) {
+    usr::Vec<char> name;
+    return each_child(ring, dir_cnid, [&](const uint8_t* key, uint32_t chars, const uint8_t*, uint32_t, uint16_t type) {
+        name_text(key, chars, name);
+        out.add(name.data(), name.size(), type == 1u);
+        return false;
+    });
 }
 
 void skip_mount(const char*& sub, size_t& len) {
-    if (len >= 4 && sub[0] == '/' && sub[1] == 'h' && sub[2] == 'f' && sub[3] == 's') {
+    if (usr::starts_with(sub, len, "/hfs")) {
         sub += 4;
         len -= 4;
     }
@@ -305,6 +347,15 @@ struct OpenFid {
 };
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
+
+int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const OpenFid* const file = msg.fid && g_fids.open(msg.fid) ? &g_fids[msg.fid - 1u] : nullptr;
+    if (msg.fid && !file) return abi::kErrBadFd;
+    if (file && file->is_ctl) return abi::kErrNotImpl;
+    char* const page = map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0, 4096);
+    Tree tree{ring};
+    return usr::read_only_control(tree, ring, msg, file ? &file->node : nullptr, page);
+}
 
 } // namespace
 
@@ -324,22 +375,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/hfs";
-    if (!probe_hfs_dev(ring, args.open(ring))) usr::exit(ring, 1);
+    char dev_path[usr::kDevicePath]{};
+    const int32_t dev = args.open(ring, &dev_path);
+    if (dev < 0 || !g_hfs.link.init(ring, dev_path, args.open_flags(), dev) || !probe_hfs_dev(ring, dev)) usr::exit(ring, 1);
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | abi::kServeReadOnly, 20);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kHfsPlus);
+        abi::kServeFsSpace | abi::kServeFileControl | abi::kServeReadOnly, 20);
+    usr::set_serve_fstype(serve, "hfsplus");
     const int32_t ep = usr::ring_call(ring, serve);
     (void)ep;
 
     abi::IpcMsg msg{};
+    abi::Sqe reply{};
     bool has_reply = false;
-    uint32_t reply_req_id = 0;
-    uint32_t reply_status = 0;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
-                                                  has_reply, reply_req_id, reply_status);
+        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg, has_reply ? &reply : nullptr);
         has_reply = false;
         if (r <= 0) continue;
 
@@ -366,19 +417,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const int32_t slot = g_fids.free_slot();
             if (slot < 0) {
                 rc = abi::kErrNoMem;
-            } else if (slen == 4 && sub[0] == '.' && sub[1] == 'c' && sub[2] == 't' && sub[3] == 'l') {
+            } else if (usr::str_eq(sub, slen, ".ctl")) {
                 g_fids[slot] = OpenFid{true, true, HfsNode{}};
                 rc = slot + 1;
             } else if (!g_hfs.mounted) {
                 rc = abi::kErrNoEnt;
             } else {
                 HfsNode node{};
-                if (resolve_path(ring, sub, slen, &node)) {
-                    if (abi::must_create(msg.file_offset)) rc = abi::kErrExists;
-                    else g_fids[slot] = OpenFid{true, false, node}, rc = slot + 1;
-                } else {
-                    rc = abi::kErrNoEnt;
-                }
+                Tree tree{ring};
+                rc = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, msg.file_offset, node);
+                if (rc == abi::kErrOk) g_fids[slot] = OpenFid{true, false, node}, rc = slot + 1;
             }
             }
             if (is_link) {
@@ -402,23 +450,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!dst) {
                     rc = abi::kErrInval;
                 } else if (g_fids[fid - 1].is_ctl) {
-                    char info[96]{};
-                    size_t p = usr::append_str(info, 0, "hfs+ bsz=");
-                    p = usr::append_uint(info, p, g_hfs.block_size);
-                    p = usr::append_str(info, p, " blocks=");
-                    p = usr::append_uint(info, p, g_hfs.total_blocks);
-                    info[p++] = '\n';
+                    char info[96];
+                    const size_t p = usr::fmt_buf(info, "hfs+ bsz=%u blocks=%u\n",
+                                                  g_hfs.block_size, g_hfs.total_blocks);
                     size_t n = (msg.file_offset < p) ? (p - msg.file_offset) : 0u;
                     if (n > msg.len) n = msg.len;
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[msg.file_offset + i];
                     rc = static_cast<int32_t>(n);
                 } else if (g_fids[fid - 1].node.is_dir) {
-                    static char dbuf[2048];
-                    const size_t dlen = list_dir(ring, g_fids[fid - 1].node.cnid, dbuf, sizeof(dbuf));
-                    size_t n = (msg.file_offset < dlen) ? (dlen - msg.file_offset) : 0u;
-                    if (n > msg.len) n = msg.len;
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = dbuf[msg.file_offset + i];
-                    rc = static_cast<int32_t>(n);
+                    rc = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                        return list_dir(ring, g_fids[fid - 1].node.cnid, out) ? abi::kErrOk : abi::kErrIo;
+                    });
                 } else {
                     size_t got = 0;
                     if (read_fork_bytes(ring, g_fids[fid - 1].node.extents, g_fids[fid - 1].node.size,
@@ -441,20 +483,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* sub = pv.data();
                 size_t slen = pv.len();
                 skip_mount(sub, slen);
-                found = resolve_path(ring, sub, slen, &node);
+                Tree tree{ring};
+                usr::Walked<HfsNode> w;
+                rc = usr::walk(tree, usr::Client(ring, msg), sub, slen, !(msg.file_offset & abi::kStatNoFollow), w);
+                node = w.node;
+                found = rc == abi::kErrOk;
             }
             const uint32_t size = node.is_dir ? 0u : static_cast<uint32_t>(node.size) & 0x0FFFFFFFu;
-            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : 1u) << 28 | size) : abi::kErrNoEnt;
+            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u) << 28 | size) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
             if (!is_link) { ch.fid = 0; ch.err = 0; }
             rc = abi::kErrOk;
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            rc = file_control(ring, msg);
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) || msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
+                   msg.op == static_cast<uint32_t>(abi::OpCode::kRename) || msg.op == static_cast<uint32_t>(abi::OpCode::kLink)) {
+            Tree tree{ring};
+            rc = usr::refuse_change<HfsNode>(tree, ring, msg);
         } else {
             rc = abi::kErrPerm; // Read-only HFS+ server
         }
 
         has_reply = true;
-        reply_req_id = msg.req_id;
-        reply_status = static_cast<uint32_t>(rc);
+        reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 240);
+        usr::reply_link(reply);
     }
 }

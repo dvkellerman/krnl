@@ -10,7 +10,7 @@
 // A Machine holds the mutable per-thread state (SoA register file, constants, CF stack) and runs up to
 // kGroups 4-lane groups at a time: 2x2 fragment quads (lane = x + 2 y, Ddx/Ddy use the quad) or vertices.
 // Lane masks have bit 4 * group + lane. Callbacks get one group each. Untrusted shaders are bounded by
-// kBudget executed instructions per run: lanes still running when a loop back-edge exceeds it are
+// kBudget executed instructions per group: lanes still running when a loop back-edge would exceed it are
 // terminated and reported as not completed (vertex: clipped, fragment: killed).
 namespace gpu::shader::interp {
 
@@ -53,6 +53,7 @@ struct MemReq {
 };
 using MemFn = void (*)(void* user, const MemReq& req);
 // Geometry shaders: EmitVertex (the outputs hold the vertex) or, with end set, EndPrimitive of a stream in the given lanes
+// (bit 4 * group + lane, group() names the group whose outputs hold the vertex)
 using EmitFn = void (*)(void* user, uint32_t lanes, bool end, uint32_t stream);
 
 // Interpolation op: all components of an input at the centroid (at null), a sample (.x i32) or an offset (.xy f32)
@@ -127,11 +128,8 @@ public:
     bool resume();
 
 private:
-    struct Frame {
-        uint32_t saved, alt, cont, loop;
-    };
     struct State {
-        uint32_t lanes = 0, exec = 0, done = 0, killed = 0, sp = 0, loop = 0, n = 0, pc = 0, ng = 1;
+        uint32_t lanes = 0, exec = 0, killed = 0, pc = 0, ng = 1;
         bool quad = false, barriers = false;
     };
 
@@ -140,13 +138,13 @@ public:
     struct Context {
         State s;
         Vec<Reg> file;
-        Vec<Frame> stack;
     };
     bool fork(Context& c) const; // a copy of the current registers
     void swap(Context& c);
     bool clone_from(const Machine& src); // independent worker copy for SMP rasterization
+    void sync_inputs_from(const Machine& src); // fast per-triangle sync when program & uniforms are unchanged
 
-    // Executed instruction count of the last run (for tests and statistics).
+    // Instructions the group that ran most executed in the last run, at most: loop iterations count their whole body
     uint32_t executed() const { return executed_; }
 
 private:
@@ -160,7 +158,6 @@ private:
     const Program* p_ = nullptr;
     Vec<Reg> file_;     // temps | inputs | outputs, kGroups each
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
-    Vec<Frame> stack_;
     uint32_t in_base_ = 0, out_base_ = 0, executed_ = 0, group_ = 0, inputs_ = 0;
     uint32_t* patch_ = nullptr;
     uint32_t patch_vtx_[kRunLanes] = {};

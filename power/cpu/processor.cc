@@ -4,7 +4,6 @@
 
 #include "power/cpu/processor.h"
 #include "abi/endian.h"
-#include "abi/hwreg.h"
 #include "acpi/core/device.h"
 #include "user/common/read_all.h"
 
@@ -66,10 +65,11 @@ bool uid_of(const char* line, const char* end, uint32_t& uid) {
 } // namespace
 
 bool Processors::load(abi::IoRing& ring, acpi::Client& acpi) {
-    usr::Vec<char> devices, madt, topo;
+    usr::Vec<char> devices, madt;
     if (!acpi.list(devices)) return false;
-    (void)usr::read_all(ring, "/acpi/tables/APIC", madt);
-    (void)usr::read_all(ring, "/proc/cputopo", topo);
+    (void)usr::read_all(ring, "/dev/acpi/tables/APIC", madt);
+    usr::Vec<abi::CpuTopo> topo;
+    if (!read_topology(topo, [&](const char* path, usr::Vec<char>& one) { return usr::read_all(ring, path, one); })) return false;
     const auto each_line = [](const usr::Vec<char>& text, const auto& fn) {
         for (const char* line = text.data(); line && *line;) {
             const char* end = line;
@@ -87,10 +87,10 @@ bool Processors::load(abi::IoRing& ring, acpi::Client& acpi) {
         p.path = static_cast<uint32_t>(names.size());
         if (!names.append(line, static_cast<size_t>(tab - line)) || !names.push('\0')) return;
         if (uid_of(line, end, uid) && apic_of(madt, uid, apic)) {
-            each_line(topo, [&](const char* l, const char* e) {
-                abi::CpuTopo t;
-                if (abi::parse_cpu_topo(l, static_cast<size_t>(e - l), &t) && t.hw_id == apic) p.cpu = t.cpu, p.package = t.package;
-            });
+            for (const auto& t : topo) if (t.hw_id == apic) {
+                p.cpu = t.cpu, p.package = t.package;
+                break;
+            }
         }
         list.push(p);
     });

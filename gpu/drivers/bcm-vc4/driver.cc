@@ -1,11 +1,14 @@
-// Raspberry Pi 4B (BCM2711) VideoCore Property Mailbox display & modeset driver
+// Raspberry Pi display through the VideoCore's property mailbox, 3D on the V3D of the VideoCore IV (BCM2835 - BCM2837)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/acpi.h"
 #include "abi/platform.h"
 #include "hal/bcm_mbox.h"
 #include "common/hwio.h"
 #include "common/klog.h"
+#include "common/pci_client.h"
+#include "drivers/bcm-vc4/pipe.h"
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 
@@ -23,6 +26,7 @@ struct BcmVc4Dev {
     uintptr_t mbox_va = 0;
     volatile uint32_t* mbox_buf = nullptr;
     uint64_t mbox_pa = 0;
+    uint32_t alias = kVcBusAliasUncached; // of RAM on the bus
     uint32_t* cursor_buf = nullptr;
     uint64_t cursor_pa = 0;
     uint64_t fb_phys = 0;
@@ -40,7 +44,7 @@ inline BcmVc4Dev& dev_of(FbDev* self) {
 
 bool mbox_call(BcmVc4Dev& d) {
     return hal::bcm::mbox_call(
-        d.mbox_va, d.mbox_buf, d.mbox_pa, kVcBusAliasUncached, kMboxPropCh,
+        d.mbox_va, d.mbox_buf, d.mbox_pa, d.alias, kMboxPropCh,
         usr::mmio_le_r32, usr::mmio_le_w32, usr::io_mb, usr::io_mb);
 }
 
@@ -84,7 +88,20 @@ void probe_edid(BcmVc4Dev& d) {
     }
 }
 
-bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+// pixels[0] at the frame's memory after the firmware placed it at bus address phys
+bool follow_buffer(BcmVc4Dev& d, uint64_t phys) {
+    uint64_t va = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&va), sizeof(va), abi::kDevMapPhys, 112);
+    q.aux[0] = phys, q.aux[1] = d.base.vram_bytes;
+    if (usr::ring_call(*d.ring, q) != 0 || !va) {
+        usr::KlogLine(*d.ring).s("bcm-vc4: cannot map the frame at ").x(phys);
+        return false;
+    }
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+    return true;
+}
+
+bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) { // depth 16 or 32
     BcmVc4Dev& d = dev_of(self);
     if (width < 320u || height < 200u || width > 4096u || height > 2160u) return false;
     if (bpp != 32u && bpp != 16u) return false;
@@ -100,11 +117,14 @@ bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     }
     if (d.fb_phys && got.phys != d.fb_phys) return false;
     if (static_cast<uint64_t>(got.pitch) * got.height > self->vram_bytes) return false;
+    // The firmware may put the frame elsewhere: the CPU mapping follows it, peers read vram_bus at each use
+    if (got.phys != self->vram_bus && !follow_buffer(d, got.phys)) return false;
+    self->vram_bus = got.phys;
 
     self->width    = got.width;
     self->height   = got.height;
     self->pitch    = got.pitch;
-    self->bpp      = got.bpp;
+    (void)self->set_depth(got.bpp);
     self->fb_bytes = static_cast<size_t>(got.pitch) * got.height;
     d.virt_height  = got.virt_height;
     return true;
@@ -211,14 +231,56 @@ bool vc4_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint
     b[5]  = 64u;
     b[6]  = 64u;
     b[7]  = 0u;
-    b[8]  = static_cast<uint32_t>(d.cursor_pa) | kVcBusAliasUncached;
+    b[8]  = static_cast<uint32_t>(d.cursor_pa) | d.alias;
     b[9]  = hot_x & 63u;
     b[10] = hot_y & 63u;
     b[11] = 0u;
     return mbox_call(d) && b[5] == 0u;
 }
 
+bool v3d_firmware(void* ctx, uint32_t tag, uint32_t* values, uint32_t words) {
+    BcmVc4Dev& d = *static_cast<BcmVc4Dev*>(ctx);
+    return hal::bcm::mbox_tag(d.mbox_buf, tag, values, words, [&] { return mbox_call(d); });
+}
+
+vc4::Device g_v3d;
+
+// Silent without a V3D that answers: the display works without one
+bool v3d_bring_up(abi::IoRing& ring, FbDev& display, vc4::Device& d) {
+    abi::PlatformDevInfo gpu{};
+    if (&display != &g_vc4.base || !usr::find_platform_dev(ring, abi::kPlatformBcmV3d, gpu)) return false;
+    if (!usr::dt_compat_is(gpu, "brcm,bcm2835-v3d") || !gpu.mmio_va || gpu.mmio_size < vc4::reg::kWindow) return false;
+    d.ring = &ring, d.display = &display;
+    d.win = static_cast<uintptr_t>(gpu.mmio_va), d.irq = gpu.irq;
+    d.alias = g_vc4.alias, d.firmware = v3d_firmware, d.firmware_ctx = &g_vc4;
+    if (!vc4::power(d, true) || !vc4::read_ident(d)) return (void)vc4::power(d, false), false;
+    vc4::quiesce(d);
+    d.irq_claimed = d.irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, d.irq, 0, 0, 0, 0x3e4)) == 0;
+    vc4::hw_init(d);
+    vc4::log_ident(d);
+    return true;
+}
+
 } // namespace
+
+void attach_bcm_vc4_v3d(abi::IoRing& ring, FbDev& display) {
+    vc4::Device& d = g_v3d;
+    d.ready = v3d_bring_up(ring, display, d);
+    // No 3D unless binner, renderer and interrupt path work
+    if (d.ready && !vc4::selftest(d, vc4::g_pipe.queue)) {
+        d.ready = false;
+        vc4::quiesce(d), (void)vc4::power(d, false);
+        vc4::bin_free(d, vc4::g_pipe.queue.offered);
+    }
+    if (!d.ready) return;
+    vc4::attach_memory(display, d);
+    vc4::attach_draw(display);
+    vc4::attach_queries(display);
+    display.hw_3d_accel = display.hw_stencil = true;
+    display.pipe_tex_vram = true;    // server memory is not contiguous
+    display.pipe_native_only = true; // what the driver refuses is not drawn in software
+    display.hw_info = "bcm-vc4 V3D 2.1";
+}
 
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (dev.kind != abi::kPlatformBcmVc4Disp || !dev.mmio_va || dev.mmio_size < 0x40u) return nullptr;
@@ -249,6 +311,7 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     g_vc4.mbox_va    = static_cast<uintptr_t>(dev.mmio_va);
     g_vc4.mbox_buf   = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dma_va));
     g_vc4.mbox_pa    = dma_pa;
+    g_vc4.alias      = vc_ram_alias(dev.mmio_phys);
     g_vc4.cursor_buf = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dma_va) + kCursorOffBytes);
     g_vc4.cursor_pa  = dma_pa + kCursorOffBytes;
     g_vc4.fb_phys    = info.fb_dma;
@@ -257,14 +320,16 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     FbDev& fb = g_vc4.base;
     fb.name           = "bcm-vc4";
     fb.hw_present     = true;
-    fb.hw_info        = "BCM2711 VideoCore Property Mailbox KMS";
+    fb.hw_info        = "VideoCore Property Mailbox KMS";
     fb.width          = info.width;
     fb.height         = info.height;
     fb.pitch          = info.pitch;
-    fb.bpp            = info.bpp;
+    (void)fb.set_depth(info.bpp);
+    fb.depths         = kDepth16 | kDepth32; // the firmware's 16 bpp is RGB565
     fb.pixels         = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.fb_va));
     fb.fb_bytes       = static_cast<size_t>(info.pitch) * info.height;
     fb.fb_dma         = info.fb_dma;
+    fb.vram_bus       = info.fb_dma; // else known after the first mode set
     fb.vram_bytes     = info.mapped_bytes;
     fb.scanout_align  = 4096u;
     fb.hw_set_mode    = vc4_set_mode;

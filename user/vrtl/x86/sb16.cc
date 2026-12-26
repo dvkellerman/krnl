@@ -1,0 +1,580 @@
+// vrtl: a Sound Blaster 16 with DSP 4.05
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "sb16.h"
+#include "machine.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+constexpr uint64_t kNsPerSecond = 1'000'000'000;
+
+Sb16::Sb16(Vm& vm, Dma& dma, const Pit* pit, Gus* gus, Firmware* fw) : _dma(dma), _pit(pit), _gus(gus), _fw(fw), _out(vm.ring()) {
+    _mixer[kSbMixerIrq] = 0x02, _mixer[kSbMixerDma] = 0x22; // interrupt 5, channels 1 and 5
+    mixer_defaults();
+}
+
+void Sb16::notify_extra(uint64_t now) {
+    _now = now;
+    if (!_active) activate(_rate ? _rate : 44100u);
+    _last_sound = now;
+}
+
+void Sb16::covox_write(uint8_t v, uint64_t now) {
+    _now = now;
+    _covox_level = (static_cast<int32_t>(v) - 128) * 192;
+    _covox_until = now + kNsPerSecond / 4;
+    if (!_active) activate(_rate ? _rate : 22050u);
+    _last_sound = now;
+}
+
+void Sb16::notify_speaker(uint64_t now) {
+    _now = now;
+    if (_pit && _pit->speaker_on()) {
+        if (!_active) activate(_rate ? _rate : 22050u);
+        _last_sound = now;
+    }
+}
+
+// --- Ports ---
+
+void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
+    if (port >= kAdLibBase) {
+        _opl.io(port - kAdLibBase, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
+    if (Mpu401::has(port)) {
+        _mpu.io(port, in, v, now);
+        if (!in && !_active && _midi.active()) notify_extra(now);
+        return;
+    }
+    const uint32_t reg = port - kBase;
+    if (reg < kOplPorts) {
+        _opl.io(reg, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
+    if (reg >= 8u && reg < 10u) {
+        _opl.io(reg - 8u, in, v, now);
+        if (!in && !_active && _opl.active()) notify_extra(now);
+        return;
+    }
+    run(now);
+    if (in) v = 0xFF;
+    switch (reg) {
+    case kSbMixerAddr:
+        if (in) v = _mixer_index;
+        else _mixer_index = v;
+        break;
+    case kSbMixerData:
+        if (!in) mixer_write(v);
+        else v = _mixer_index == kSbMixerIrqStatus ? _interrupts | (_mpu_irq ? kSbIrqMpu : 0) : _mixer[_mixer_index];
+        break;
+    case kSbDspReset:
+        if (in) break;
+        if (!(v & 1u) && _resetting) reset(), answer(kSbDspReady);
+        _resetting = v & 1u;
+        break;
+    case kSbDspRead:
+        if (!in) break;
+        if (_answers.size()) _last_answer = *_answers.data(), _answers.consume(1);
+        v = _last_answer;
+        break;
+    case kSbDspWrite:
+        if (in) v = 0x7F; // ready
+        else command(v);
+        break;
+    case kSbDspStat:
+        if (in) v = _answers.size() ? 0xFF : 0x7F, _interrupts &= static_cast<uint8_t>(~kSbIrq8);
+        break;
+    case kSbDspAck16:
+        if (in) _interrupts &= static_cast<uint8_t>(~kSbIrq16);
+        break;
+    default: break;
+    }
+}
+
+// --- Mixer ---
+
+void Sb16::mixer_defaults() {
+    _mixer[kSbMixerOutput] = 0;
+    constexpr uint8_t kLevel = 24u << 3;
+    for (const uint8_t reg : {kSbMixerMasterLeft, kSbMixerVoiceLeft, kSbMixerFmLeft}) _mixer[reg] = _mixer[reg + 1] = kLevel;
+    _mixer[kSbMixerMaster] = _mixer[kSbMixerVoice] = _mixer[kSbMixerFm] = 0xCC;
+    _mixer[kSbMixerGainLeft] = _mixer[kSbMixerGainLeft + 1] = 0;
+    set_gains();
+}
+
+void Sb16::mixer_write(uint8_t v) {
+    const uint8_t reg = _mixer_index;
+    if (reg == kSbMixerReset) return mixer_defaults();
+    if (reg == kSbMixerIrqStatus) return;
+    _mixer[reg] = v;
+    if (reg == kSbMixerOutput) _right = false;
+    // The registers of the Sound Blaster Pro and the new ones set the same levels.
+    constexpr uint8_t kPairs[][2] = {{kSbMixerMaster, kSbMixerMasterLeft}, {kSbMixerVoice, kSbMixerVoiceLeft}, {kSbMixerFm, kSbMixerFmLeft}};
+    for (const auto& [both, left] : kPairs) {
+        if (reg == both) _mixer[left] = static_cast<uint8_t>((v & 0xF0u) | (v >> 1 & 8u)), _mixer[left + 1] = static_cast<uint8_t>(v << 4 | (v & 8u));
+        if (reg == left) _mixer[both] = static_cast<uint8_t>((_mixer[both] & 0x0Fu) | (v & 0xF0u));
+        if (reg == left + 1) _mixer[both] = static_cast<uint8_t>((_mixer[both] & 0xF0u) | v >> 4);
+    }
+    if (reg == kSbMixerIrq)
+        for (uint32_t i = 0; i < sizeof(kSbIrqs); ++i)
+            if (v >> i & 1u) _irq_line = kSbIrqs[i];
+    set_gains();
+}
+
+// The levels at reset are the full volume of the host here: the card has an amplifier behind them.
+int32_t Sb16::gain(uint32_t source, uint32_t side) const {
+    constexpr int32_t kUnit = 65536, kNormal = 24, kGainSteps = 3; // of 2 dB
+    const int32_t master = _mixer[kSbMixerMasterLeft + side] >> 3, level = _mixer[source + side] >> 3, more = (_mixer[kSbMixerGainLeft + side] >> 6) * kGainSteps;
+    if (!master || !level) return 0;
+    int32_t v = kUnit;
+    for (int32_t steps = 2 * kNormal - master - level - more; steps > 0; --steps) v = v * 794 / 1000; // -2 dB
+    return v;
+}
+
+void Sb16::set_gains() {
+    uint8_t fm[2];
+    for (uint32_t side = 0; side < 2; ++side) _gain[side] = gain(kSbMixerVoiceLeft, side), fm[side] = static_cast<uint8_t>(gain(kSbMixerFmLeft, side) * 255 / 65536);
+    _opl.set_level(fm[0], fm[1], _now);
+}
+
+uint32_t Sb16::channel(bool wide) const {
+    const uint32_t set = _mixer[kSbMixerDma], high = set & 0xE0u, low = set & 0x0Bu;
+    const uint32_t from = wide && high ? high : low;
+    return from ? static_cast<uint32_t>(__builtin_ctz(from)) : 1u;
+}
+
+// --- DSP ---
+
+void Sb16::reset() {
+    _answers.consume(_answers.size());
+    _missing = 0, _transfer = {}, _interrupts = 0, _end_grace_until = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
+    _e2_value = 0xAA, _e2_count = 0;
+}
+
+uint32_t Sb16::arguments(uint8_t c) const {
+    if (c >= kSbDma16 && c < kSbPause8) return 3;
+    switch (c) {
+    case kSbDirectOut:
+    case kSbMidiOut:
+    case kSbTimeConstant:
+    case kSbIdentify:
+    case kSbDmaId:
+    case kSbWriteTest: return 1;
+    case kSbPlay8:
+    case kSbPlay8 + 1:
+    case kSbPlayAdpcm2:
+    case kSbPlayAdpcm2 + 1:
+    case kSbRecord8:
+    case kSbPlayRate:
+    case kSbRecordRate:
+    case kSbBlockSize:
+    case kSbPlayAdpcm4:
+    case kSbPlayAdpcm4 + 1:
+    case kSbPlayAdpcm3:
+    case kSbPlayAdpcm3 + 1:
+    case kSbSilence: return 2;
+    default: return 0;
+    }
+}
+
+void Sb16::command(uint8_t v) {
+    if (_midi_uart) {
+        _midi.put(v, _now);
+        if (!_active && _midi.active()) notify_extra(_now);
+        return;
+    }
+    if (_missing) {
+        _args[_arg_count++] = v;
+        if (--_missing) return;
+    } else {
+        _command = v, _arg_count = 0, _missing = arguments(v);
+        if (_missing) return;
+    }
+    carry_out(_now);
+}
+
+void Sb16::carry_out(uint64_t now) {
+    static constexpr char kOwner[] = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
+    const uint32_t size = (_args[0] | static_cast<uint32_t>(_args[1]) << 8) + 1u;
+    const auto play = [&](bool automatic, bool record, uint32_t units) {
+        // A Sound Blaster 16 has no such switch, but programs that set it send both sides.
+        const bool stereo = _mixer[kSbMixerOutput] & kSbProStereo;
+        begin({.record = record, .automatic = automatic, .stereo = stereo}, units, stereo ? _sample_rate / 2u : _sample_rate);
+    };
+    const auto unpack = [&](uint32_t packed, bool automatic) { // by commands that have the reference byte in bit 0
+        _adpcm.start(packed, _command & 1u);
+        begin({.automatic = automatic, .packed = packed}, automatic ? _block : size, _sample_rate);
+    };
+    if (_command >= kSbDma16 && _command < kSbPause8) {
+        const uint32_t units = (_args[1] | static_cast<uint32_t>(_args[2]) << 8) + 1u;
+        Transfer t{};
+        t.wide = _command < kSbDma8, t.automatic = _command & kSbDmaAuto, t.record = _command & kSbDmaRecord;
+        t.is_signed = _args[0] & kSbFormatSigned, t.stereo = _args[0] & kSbFormatStereo;
+        return begin(t, units, _by_constant && t.stereo ? _sample_rate / 2u : _sample_rate);
+    }
+    switch (_command) {
+    case kSbDirectOut:
+        _level[0] = _level[1] = (_args[0] - 128) * 256;
+        if (!_active) activate(_rate ? _rate : 22050u);
+        _last_sound = now;
+        break;
+    case kSbDirectIn: answer(0x80); break;
+    case kSbPlay8:
+    case kSbPlay8 + 1: play(false, false, size); break;
+    case kSbPlay8Auto: play(true, false, _block); break;
+    case kSbPlay8FastAuto: play(true, false, _block); break;
+    case kSbPlay8Fast: play(false, false, _block); break;
+    case kSbRecord8: play(false, true, size); break;
+    case kSbRecord8Auto:
+    case kSbRecord8FastAuto: play(true, true, _block); break;
+    case kSbRecord8Fast: play(false, true, _block); break;
+    case kSbPlayAdpcm2:
+    case kSbPlayAdpcm2 + 1: unpack(4, false); break;
+    case kSbPlayAdpcm2Auto: unpack(4, true); break;
+    case kSbPlayAdpcm3:
+    case kSbPlayAdpcm3 + 1: unpack(3, false); break;
+    case kSbPlayAdpcm3Auto: unpack(3, true); break;
+    case kSbPlayAdpcm4:
+    case kSbPlayAdpcm4 + 1: unpack(2, false); break;
+    case kSbPlayAdpcm4Auto: unpack(2, true); break;
+    case kSbMidiIn:
+    case kSbMidiIn + 1:
+        _midi_reads = _command == kSbMidiIn || !_midi_interrupts, _midi_interrupts = _midi_reads && _command != kSbMidiIn;
+        _midi.listen();
+        break;
+    case kSbMidiUart:
+    case kSbMidiUart + 1:
+    case kSbMidiUart + 2:
+    case kSbMidiUart + 3:
+        _midi_uart = _midi_reads = true, _midi_interrupts = _command & 1u, _midi_stamps = _command & 2u, _midi_since = now;
+        _midi.listen();
+        break;
+    case kSbMidiOut:
+        _midi.put(_args[0], now);
+        if (!_active && _midi.active()) notify_extra(now);
+        break;
+    case kSbTimeConstant: {
+        const uint32_t rate = 1'000'000u / (256u - _args[0]);
+        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = true;
+        break;
+    }
+    case kSbPlayRate:
+    case kSbRecordRate: {
+        const uint32_t rate = static_cast<uint32_t>(_args[0]) << 8 | _args[1];
+        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = false;
+        break;
+    }
+    case kSbBlockSize: _block = size; break;
+    case kSbSilence: { // a block without DMA
+        Transfer t{};
+        t.packed = 0;
+        begin(t, size, _sample_rate);
+        break;
+    }
+    case kSbPause8:
+    case kSbPause16: _transfer.paused = true; break;
+    case kSbContinue8:
+    case kSbContinue16:
+        _transfer.paused = false;
+        if (_transfer.on) activate(_rate);
+        break;
+    case kSbSpeakerOn: _speaker = true; break;
+    case kSbSpeakerOff: _speaker = false; break;
+    case kSbSpeaker: answer(_speaker ? 0xFF : 0); break;
+    case kSbEndAuto16:
+    case kSbEndAuto8: _transfer.automatic = false; break;
+    case kSbIdentify: answer(static_cast<uint8_t>(~_args[0])); break;
+    case kSbVersion: answer(4), answer(5); break;
+    case kSbDmaId: {
+        static constexpr uint8_t kTable[4][9] = {
+            {0x01, 0xFE, 0xFC, 0x08, 0xF0, 0x20, 0x40, 0x80, 0x96},
+            {0xFF, 0x02, 0xFC, 0x08, 0x10, 0xE0, 0x40, 0x80, 0xA5},
+            {0xFF, 0x02, 0x04, 0xF8, 0x10, 0x20, 0xC0, 0x80, 0x69},
+            {0x01, 0xFE, 0x04, 0xF8, 0xF0, 0x20, 0xC0, 0x80, 0x5A},
+        };
+        const uint8_t* const row = kTable[_e2_count++ & 3u];
+        for (uint32_t i = 0; i < 8; ++i)
+            if (_args[0] >> i & 1u) _e2_value = static_cast<uint8_t>(_e2_value + row[i]);
+        _e2_value = static_cast<uint8_t>(_e2_value + row[8]);
+        _dma.write(channel(false), &_e2_value, 1);
+        break;
+    }
+    case kSbCopyright:
+        for (const char c : kOwner) answer(static_cast<uint8_t>(c));
+        break;
+    case kSbWriteTest: _test = _args[0]; break;
+    case kSbReadTest: answer(_test); break;
+    case kSbInterrupt8: _interrupts |= kSbIrq8; break;
+    case kSbInterrupt16: _interrupts |= kSbIrq16; break;
+    case 0xF8: answer(0); break;
+    default: break; // MIDI input, and what the card does not have
+    }
+}
+
+// --- Playing ---
+
+void Sb16::activate(uint32_t rate) {
+    if (_active && rate == _rate) return;
+    _rate = rate, _active = true, _time = _last_sound = _now;
+    _out.start(rate);
+}
+
+void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
+    if (rate < abi::kPcmMinRate) rate = abi::kPcmMinRate;
+    _transfer = t;
+    _transfer.on = true, _transfer.paused = false;
+    _end_grace_until = 0;
+    if (t.packed < 2u) _adpcm = {};
+    _transfer.block = _transfer.left = units;
+    // Single-byte single-cycle DMA (used by CT-VOICE/iMUSE/AIL IRQ probes and SB Pro stereo setup):
+    // real DSP fetches the first byte immediately, raising TC/IRQ before tight CPU spinloops time out.
+    if (!t.automatic && !t.record && t.packed == 1u && units == 1u) {
+        const uint32_t dma = channel(t.wide);
+        const uint32_t need = t.wide && dma < kDmaPerController ? 2u : 1u;
+        uint8_t bytes[2] = {};
+        if (_dma.read(dma, bytes, need) == need) {
+            const uint16_t raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
+            const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
+            _level[0] = _level[1] = v;
+            _right = false;
+            _transfer.left = 0;
+            end_block();
+            return;
+        }
+    }
+    activate(rate);
+}
+
+void Sb16::end_block() {
+    _interrupts |= _transfer.wide ? kSbIrq16 : kSbIrq8;
+    if (_transfer.automatic) _transfer.left = _transfer.block;
+    else _transfer.on = false;
+}
+
+void Sb16::frame(int32_t* sides) {
+    Transfer& t = _transfer;
+    const uint32_t dma = channel(t.wide);
+    if (t.record) return sides[0] = sides[1] = 0, record();
+    if (t.packed > 1u) {
+        uint8_t byte = 0;
+        if (_adpcm.empty()) {
+            if (_dma.read(dma, &byte, 1) != 1) return;
+            _adpcm.put(byte);
+            if (--t.left == 0) end_block();
+        }
+        sides[0] = sides[1] = (_adpcm.next() - 128) * 256;
+        return;
+    }
+    for (uint32_t i = t.stereo && _right; i < t.samples(); ++i) {
+        if (!t.on) {
+            _right = t.block > 1; // a single byte is what programs send first to begin with the left side
+            return;
+        }
+        _right = i == 1;
+        uint16_t raw = 0;
+        if (t.packed) {
+            uint8_t bytes[2] = {};
+            // 16 bits by an 8-bit channel take two transfers.
+            const uint32_t need = t.wide && dma < kDmaPerController ? 2 : 1;
+            if (_dma.read(dma, bytes, need) != need) return;
+            raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
+        }
+        if (--t.left == 0) end_block();
+        if (!t.packed) {
+            sides[0] = sides[1] = 0;
+            continue;
+        }
+        const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
+        sides[i] = v;
+        if (!t.stereo) sides[1] = v;
+    }
+    _right = false;
+}
+
+// A frame of what the host records into the program's memory
+void Sb16::record() {
+    Transfer& t = _transfer;
+    const uint32_t dma = channel(t.wide), need = t.wide && dma < kDmaPerController ? 2 : 1;
+    int16_t in[2];
+    _in.frame(_rate, in);
+    for (uint32_t i = 0; i < t.samples() && t.on; ++i) {
+        const int32_t v = t.stereo ? in[i] : (in[0] + in[1]) / 2;
+        const uint16_t raw = t.wide ? static_cast<uint16_t>(t.is_signed ? v : v ^ 0x8000) : static_cast<uint8_t>((v >> 8) ^ (t.is_signed ? 0 : 0x80));
+        const uint8_t bytes[2] = {static_cast<uint8_t>(raw), static_cast<uint8_t>(raw >> 8)};
+        if (_dma.write(dma, bytes, need) != need) return;
+        if (--t.left == 0) end_block();
+    }
+}
+
+// What has come in, as answers of the DSP: with their times in ms where the program asked for them
+void Sb16::take_midi() {
+    _mpu_irq = _mpu.irq(_now);
+    uint8_t byte = 0;
+    while (_midi_reads && _midi.take(byte, _now)) {
+        const uint64_t ms = (_now - _midi_since) / 1'000'000u;
+        for (uint32_t shift = 0; _midi_stamps && shift < 24; shift += 8) answer(static_cast<uint8_t>(ms >> shift));
+        answer(byte);
+        if (_midi_interrupts) _interrupts |= kSbIrq8;
+    }
+}
+
+void Sb16::make(int16_t* to, uint32_t frames) {
+    uint32_t i = 0;
+    while (i < frames) {
+        Transfer& t = _transfer;
+        const uint32_t samples_per_frame = t.samples();
+        if (t.on && !t.paused && !t.record && t.packed == 1u && !_right && t.left >= samples_per_frame) {
+            constexpr uint32_t kBatch = 128;
+            const uint32_t dma = channel(t.wide);
+            const uint32_t sample_units = t.wide && dma < kDmaPerController ? 2u : 1u;
+            const uint32_t max_frames = t.left / samples_per_frame;
+            uint32_t batch = frames - i;
+            if (batch > kBatch) batch = kBatch;
+            if (batch > max_frames) batch = max_frames;
+            uint8_t buf[kBatch * 4];
+            const uint32_t want_units = batch * samples_per_frame * sample_units;
+            const uint32_t got_units = _dma.read(dma, buf, want_units);
+            const uint32_t got_samples = got_units / sample_units;
+            const uint32_t got_frames = got_samples / samples_per_frame;
+            auto decode = [&](const uint8_t* p) -> int32_t {
+                if (t.wide) {
+                    const uint16_t raw = static_cast<uint16_t>(p[0] | static_cast<uint16_t>(p[1]) << 8);
+                    return static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u);
+                }
+                return static_cast<int16_t>((t.is_signed ? p[0] : p[0] ^ 0x80u) << 8);
+            };
+            const uint32_t step = t.wide ? 2u : 1u;
+            const int32_t g0 = _gain[0] >> 1, g1 = _gain[1] >> 1;
+            const uint8_t* p = buf;
+            for (uint32_t k = 0; k < got_frames; ++k) {
+                const int32_t left = decode(p);
+                p += step;
+                _level[0] = left;
+                _level[1] = t.stereo ? decode(p) : left;
+                if (t.stereo) p += step;
+                *to++ = static_cast<int16_t>((_level[0] * g0) >> 15);
+                *to++ = static_cast<int16_t>((_level[1] * g1) >> 15);
+            }
+            const uint32_t consumed_samples = got_frames * samples_per_frame;
+            t.left -= consumed_samples;
+            if (t.left == 0) end_block();
+            i += got_frames;
+            if (got_frames < batch) {
+                if (t.stereo && got_samples > consumed_samples) {
+                    _level[0] = decode(p);
+                    _right = true;
+                    if (--t.left == 0) end_block();
+                    if (!t.on) _right = t.block > 1;
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+                    ++i;
+                    if (!t.on) continue;
+                }
+                for (; i < frames; ++i) {
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+                }
+            }
+            continue;
+        }
+        const bool plays = (_transfer.on || !_adpcm.empty()) && !_transfer.paused;
+        if (plays) frame(_level);
+        for (uint32_t side = 0; side < 2; ++side) {
+            if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
+            *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
+        }
+        ++i;
+    }
+}
+
+void Sb16::run(uint64_t now) {
+    constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
+    _now = now;
+    _opl.run(now), _midi.run(now), _mpu.tick(now);
+    if (_gus) _gus->tick(now);
+    take_midi();
+    const bool mix_gus = _gus && _gus->active();
+    const bool mix_cd = _fw && _fw->audio_active();
+    const bool mix_opl = _opl.active();
+    const bool mix_midi = _midi.active();
+    if (!_active && (mix_gus || mix_cd || mix_opl || mix_midi)) activate(_rate ? _rate : 44100u), _last_sound = now;
+    if (!_active || now <= _time) return;
+    if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
+    if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
+    _end_grace_until = 0;
+    const bool single_active = _transfer.on && !_transfer.paused && !_transfer.automatic && _transfer.packed >= 1u;
+    uint64_t dt = now - _time;
+    uint32_t max_frames = ~0u;
+    bool ending = false;
+    if (single_active) {
+        const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
+        const uint64_t end_dt = (bf * kNsPerSecond + _rate - 1u) / _rate;
+        if (dt >= end_dt) dt = end_dt, ending = true;
+        if (bf < ~0u) max_frames = static_cast<uint32_t>(bf);
+    }
+    // Batch tiny non-ending intervals before advancing _out._rest to avoid frequent small host PCM IPC commits.
+    if (!ending && dt < (64ull * kNsPerSecond) / (_rate ? _rate : 22050u)) return;
+    const uint32_t want = _out.frames_in(dt);
+    const uint32_t todo = want < max_frames ? want : max_frames;
+    const bool mix_spk = _pit && _pit->speaker_on();
+    const bool mix_covox = _covox_until && now < _covox_until;
+    int16_t samples[256 * 2];
+    int32_t accum[256 * 2];
+    constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
+    uint64_t cur_t = _time;
+    const uint32_t cur_rate = _rate ? _rate : 22050u;
+    const uint64_t step_ns = kNsPerSecond / cur_rate;
+    for (uint32_t left = todo; left;) {
+        const uint32_t n = left < kMost ? left : kMost;
+        make(samples, n);
+        if (mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) {
+            for (uint32_t k = 0; k < n * 2u; ++k) accum[k] = samples[k];
+            if (mix_gus) _gus->mix(accum, n, cur_rate);
+            if (mix_cd) _fw->mix_audio(accum, n, cur_rate);
+            if (mix_opl) _opl.mix(accum, n, cur_rate);
+            if (mix_midi) _midi.mix(accum, n, cur_rate);
+            const int32_t cv = mix_covox ? _covox_level : 0;
+            for (uint32_t k = 0; k < n; ++k, cur_t += step_ns) {
+                const int32_t extra = cv + (mix_spk ? _pit->speaker_sample(cur_t) : 0);
+                for (uint32_t s = 0; s < 2; ++s) {
+                    int32_t v = accum[k * 2u + s] + extra;
+                    if (v > 32767) v = 32767;
+                    else if (v < -32768) v = -32768;
+                    samples[k * 2u + s] = static_cast<int16_t>(v);
+                }
+            }
+        }
+        _out.play(samples, n);
+        left -= n;
+    }
+    _time += dt;
+    if (single_active && !_transfer.on) {
+        _end_grace_until = now + kIrqGrace;
+        _last_sound = now;
+        return;
+    }
+    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) _last_sound = now;
+    if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
+}
+
+uint64_t Sb16::due() const {
+    constexpr uint64_t kStep = kNsPerSecond / 100;
+    uint64_t at = _active ? _time + kStep : kNever;
+    if (_active && _transfer.on && !_transfer.paused) {
+        const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / _rate;
+        if (end < at) at = end;
+    } else if (_active && _end_grace_until && _end_grace_until < at) {
+        at = _end_grace_until;
+    }
+    for (const uint64_t due : {_opl.due(), _midi.due(), _mpu.due(), _gus ? _gus->due() : kNever})
+        if (due < at) at = due;
+    return at;
+}
+
+} // namespace vrtl

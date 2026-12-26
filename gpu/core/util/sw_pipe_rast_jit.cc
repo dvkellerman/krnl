@@ -3,22 +3,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_rast_jit.h"
-
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-
 #include "codegen/jit.h"
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_cache.h"
 #include "core/util/jit_vlen.h"
 
-#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 namespace gpu::sw::detail::jit_rop {
 namespace {
+
+// 1/255 as hi + lo, hi of 16 significant bits: i * hi is exact for 8-bit i, so i * hi + i * lo rounds as i / 255
+constexpr float kInv255Hi = 0x1.01p-8f, kInv255Lo = 0x1.010102p-24f;
 
 struct Builder {
     IRFunc* f;
@@ -37,6 +37,9 @@ struct Builder {
     }
     ::Inst* op1(::Op op, u8 ty, ::Inst* a) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a)); }
     ::Inst* op2(::Op op, u8 ty, ::Inst* a, ::Inst* b) { return add(f->newInst(op, ty, bb, IRFunc::zeroLoc, a, b)); }
+    // a < b ? a : b and b < a ? a : b (FMM_ORD; rivr lowers on every target and promotes safe clamps to FMM_NUM)
+    ::Inst* fmin(::Inst* a, ::Inst* b) { return op2(::Op::FMin, IT_F32, a, b); }
+    ::Inst* fmax(::Inst* a, ::Inst* b) { return op2(::Op::FMax, IT_F32, a, b); }
     ::Inst* ptrAdd(::Inst* base, i64 off) { return off == 0 ? base : op2(::Op::Add, IT_W, base, c64(off)); }
     ::Inst* loadRaw(u8 ty, u8 size, ::Inst* addr, bool sign = false) {
         ::Inst* i = f->newInst(::Op::Load, ty, bb, IRFunc::zeroLoc, addr);
@@ -103,19 +106,51 @@ struct Builder {
         i->sign = true;
         return add(i);
     }
+    // NaN gives 0, as fmath::clamp
     ::Inst* clamp01(::Inst* fv) {
-        return op2(::Op::FMax, IT_F32, cf32(0.0f), op2(::Op::FMin, IT_F32, cf32(1.0f), fv));
+        return fmin(fmax(fv, cf32(0.0f)), cf32(1.0f));
     }
-    // unorm8(f) = (int)(clamp01(f) * 255.0f + 0.5f)
-    ::Inst* packUnorm8(::Inst* fv) {
-        ::Inst* scaled = op2(::Op::FAdd, IT_F32, op2(::Op::FMul, IT_F32, clamp01(fv), cf32(255.0f)), cf32(0.5f));
-        return op2(::Op::And, IT_W, f2i(scaled), c64(0xff));
+    // round(c * (2^bits - 1)) of c in [0, 1] as unorm(): c * 2^bits - c with c * 2^bits = xi + xf exact,
+    // so the result is xi, one more when xf - c >= 1/2, one less when xf - c < -1/2 (both compares exact)
+    ::Inst* packUnorm(::Inst* c, int bits) {
+        ::Inst* x = op2(::Op::FMul, IT_F32, c, cf32(static_cast<float>(1u << bits)));
+        ::Inst* xi = f2i(x);
+        ::Inst* xf = op2(::Op::FSub, IT_F32, x, i2f(xi));
+        ::Inst* up = op2(::Op::FLe, IT_W, c, op2(::Op::FSub, IT_F32, xf, cf32(0.5f)));
+        ::Inst* down = op2(::Op::FLt, IT_W, op2(::Op::FAdd, IT_F32, xf, cf32(0.5f)), c);
+        return op2(::Op::Sub, IT_W, op2(::Op::Add, IT_W, xi, up), down);
     }
-    // unpack8(word, shift) = float((word >> shift) & 0xff) * (1.0f / 255.0f)
+    ::Inst* packUnorm8(::Inst* fv) { return packUnorm(clamp01(fv), 8); }
+    // i / 255 correctly rounded as un8()
     ::Inst* unpackUnorm8(::Inst* word, int shift) {
         ::Inst* ch = shift ? op2(::Op::ShrL, IT_W, word, c64(shift)) : word;
-        ch = op2(::Op::And, IT_W, ch, c64(0xff));
-        return op2(::Op::FMul, IT_F32, i2f(ch), cf32(1.0f / 255.0f));
+        ::Inst* fv = i2f(op2(::Op::And, IT_W, ch, c64(0xff)));
+        return op2(::Op::FAdd, IT_F32, op2(::Op::FMul, IT_F32, fv, cf32(kInv255Hi)), op2(::Op::FMul, IT_F32, fv, cf32(kInv255Lo)));
+    }
+    // Vector forms of the above on four IT_VF32 lanes, with splats made once (compare masks are all ones)
+    struct VConv {
+        ::Inst *zero, *one, *half, *hi, *lo, *scale;
+    };
+    VConv vconv(int bits) {
+        auto sp = [&](float v) { return op1(::Op::VSplat, IT_VF32, cf32(v)); };
+        return VConv{sp(0.0f), sp(1.0f), sp(0.5f), sp(kInv255Hi), sp(kInv255Lo), sp(static_cast<float>(1u << bits))};
+    }
+    ::Inst* vclamp01(::Inst* v, const VConv& k) { return op2(::Op::FMin, IT_VF32, op2(::Op::FMax, IT_VF32, v, k.zero), k.one); }
+    ::Inst* vpackUnorm(::Inst* c, const VConv& k) {
+        ::Inst* x = op2(::Op::FMul, IT_VF32, c, k.scale);
+        ::Inst* xi = add(f->newInst(::Op::FToI, IT_V32, bb, IRFunc::zeroLoc, x));
+        xi->sign = true;
+        ::Inst* xif = add(f->newInst(::Op::IToF, IT_VF32, bb, IRFunc::zeroLoc, xi));
+        xif->sign = true;
+        ::Inst* xf = op2(::Op::FSub, IT_VF32, x, xif);
+        ::Inst* up = op2(::Op::FLe, IT_V32, c, op2(::Op::FSub, IT_VF32, xf, k.half));
+        ::Inst* down = op2(::Op::FLt, IT_V32, op2(::Op::FAdd, IT_VF32, xf, k.half), c);
+        return op2(::Op::Add, IT_V32, op2(::Op::Sub, IT_V32, xi, up), down);
+    }
+    ::Inst* vunpackUnorm8(::Inst* ch, const VConv& k) {
+        ::Inst* fv = add(f->newInst(::Op::IToF, IT_VF32, bb, IRFunc::zeroLoc, ch));
+        fv->sign = true;
+        return op2(::Op::FAdd, IT_VF32, op2(::Op::FMul, IT_VF32, fv, k.hi), op2(::Op::FMul, IT_VF32, fv, k.lo));
     }
 };
 
@@ -146,7 +181,7 @@ static ::Inst* emit_blend_factor(Builder& B, PipeBlendFactor bf, int c, ::Inst* 
     case PipeBlendFactor::kConstAlpha: return bc[3];
     case PipeBlendFactor::kOneMinusConstAlpha: return B.op2(::Op::FSub, IT_F32, one, bc[3]);
     case PipeBlendFactor::kSrcAlphaSaturate:
-        return c == 3 ? one : B.op2(::Op::FMin, IT_F32, s[3], B.op2(::Op::FSub, IT_F32, one, d[3]));
+        return c == 3 ? one : B.fmin(s[3], B.op2(::Op::FSub, IT_F32, one, d[3]));
     case PipeBlendFactor::kSrc1Color: return s1[c];
     case PipeBlendFactor::kOneMinusSrc1Color: return B.op2(::Op::FSub, IT_F32, one, s1[c]);
     case PipeBlendFactor::kSrc1Alpha: return s1[3];
@@ -161,8 +196,8 @@ static ::Inst* emit_blend_eq(Builder& B, PipeBlendEq eq, ::Inst* s, ::Inst* sf, 
         return B.op2(::Op::FSub, IT_F32, B.op2(::Op::FMul, IT_F32, s, sf), B.op2(::Op::FMul, IT_F32, d, df));
     case PipeBlendEq::kReverseSubtract:
         return B.op2(::Op::FSub, IT_F32, B.op2(::Op::FMul, IT_F32, d, df), B.op2(::Op::FMul, IT_F32, s, sf));
-    case PipeBlendEq::kMin: return B.op2(::Op::FMin, IT_F32, s, d);
-    case PipeBlendEq::kMax: return B.op2(::Op::FMax, IT_F32, s, d);
+    case PipeBlendEq::kMin: return B.fmin(s, d);
+    case PipeBlendEq::kMax: return B.fmax(s, d);
     default:
         return B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, s, sf), B.op2(::Op::FMul, IT_F32, d, df));
     }
@@ -185,7 +220,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         for (int i = 0; i < 6; ++i) f->paramTy.push(IT_W);
         f->nparams = 6;
         M.funcs.push(f);
-        Block* bEntry = f->newBlock();
+        Block* bEntry = f->newBlock(nullptr);
         Builder B{f, bEntry, false};
         ::Inst* pxBase = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
         pxBase->imm = 1;
@@ -198,17 +233,17 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         ::Inst* pitch = B.op2(::Op::And, IT_W, pitchArg, B.c64(0xffffffffll));
         const int bpp = fmt == PipeFmt::kB5G6R5Unorm ? 2 : 16;
         for (int l = 0; l < 4; ++l) {
-            Block* bLane = f->newBlock();
-            Block* bNext = f->newBlock();
+            Block* bLane = f->newBlock(nullptr);
+            Block* bNext = f->newBlock(nullptr);
             B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
             B.bb = bLane;
             ::Inst* addr = pxBase;
             if (l >> 1) addr = B.op2(::Op::Add, IT_W, addr, pitch);
             if (l & 1) addr = B.ptrAdd(addr, bpp);
             if (fmt == PipeFmt::kB5G6R5Unorm) {
-                ::Inst* r5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
-                ::Inst* g6 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 16 + l * 4))), B.cf32(63.0f)), B.cf32(0.5f))), B.c64(63));
-                ::Inst* b5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 32 + l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
+                ::Inst* r5 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, l * 4))), 5);
+                ::Inst* g6 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 16 + l * 4))), 6);
+                ::Inst* b5 = B.packUnorm(B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 32 + l * 4))), 5);
                 ::Inst* p16 = B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, r5, B.c64(11)),
                                     B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, g6, B.c64(5)), b5));
                 B.storeRaw(2, addr, p16);
@@ -242,7 +277,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
     const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && full && !T.bigEndian;
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -267,8 +302,8 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
 
     // 4-lane IT_VF32 SIMD fast path for full-quad coverage (mask == 0xf) when FT_VEC is available.
     if (useVec) {
-        Block* bSimd = f->newBlock();
-        Block* bScalar = f->newBlock();
+        Block* bSimd = f->newBlock(nullptr);
+        Block* bScalar = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
 
         B.bb = bSimd;
@@ -280,12 +315,11 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         };
         auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
         auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
-        ::Inst* vf0 = vsplatF(B.cf32(0.0f));
-        ::Inst* vf1 = vsplatF(B.cf32(1.0f));
-        ::Inst* vf255 = vsplatF(B.cf32(255.0f));
-        ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
+        const Builder::VConv vk = B.vconv(8);
+        ::Inst* vf0 = vk.zero;
+        ::Inst* vf1 = vk.one;
         ::Inst* viFF = vsplatI(0xff);
-        auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
+        auto vclamp01 = [&](::Inst* v) { return B.vclamp01(v, vk); };
 
         ::Inst* vs[4];
         for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
@@ -298,17 +332,13 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             ::Inst* vDst = B.add(qLd);
             ::Inst* vd[4];
             const int shifts[4] = {rShift, 8, bShift, 24};
-            ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
             for (int c = 0; c < 4; ++c) {
                 if (c == 3 && !hasAlpha) {
                     vd[c] = vf1;
                     continue;
                 }
                 ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
-                ch = B.op2(::Op::And, IT_V32, ch, viFF);
-                ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
-                cv->sign = true;
-                vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
+                vd[c] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, ch, viFF), vk);
             }
             ::Inst* vs1[4] = {};
             if (needSrc1)
@@ -369,10 +399,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             if (c == 3 && !hasAlpha) {
                 chI = viFF;
             } else {
-                ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
-                ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
-                fi->sign = true;
-                chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
+                chI = B.vpackUnorm(vs[c], vk);
             }
             ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
             vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
@@ -389,8 +416,8 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
 
     // Unrolled 4-pixel quad loop (l = 0..3) with per-lane mask check.
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         ::Inst* active = B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l));
         B.condBr(B.op2(::Op::Ne, IT_W, active, B.c64(0)), bLane, bNext);
 
@@ -461,7 +488,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     f->nparams = 6;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* dsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -490,8 +517,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     ::Inst* passSlot = B.slot(4, 4);
     const bool useVec = !isZ16 && (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
     if (useVec) {
-        Block* bSimd = f->newBlock();
-        Block* bScalar = f->newBlock();
+        Block* bSimd = f->newBlock(nullptr);
+        Block* bScalar = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
 
         B.bb = bSimd;
@@ -513,17 +540,10 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* oldV = nullptr;
 
         if (isZ24) {
-            ::Inst* vf0 = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.0f));
-            ::Inst* vf1 = B.op1(::Op::VSplat, IT_VF32, B.cf32(1.0f));
-            ::Inst* vfScale = B.op1(::Op::VSplat, IT_VF32, B.cf32(16777215.0f));
-            ::Inst* vfHalf = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.5f));
-            ::Inst* clamped = B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, zf));
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, clamped, vfScale), vfHalf);
-            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, scaled);
-            fi->sign = true;
+            const Builder::VConv vk = B.vconv(24);
             ::Inst* mask24 = B.op1(::Op::VSplat, IT_V32, B.c64(0xffffff));
             ::Inst* maskSt = B.op1(::Op::VSplat, IT_V32, B.c64(static_cast<i64>(0xff000000u)));
-            ::Inst* zi = B.op2(::Op::And, IT_V32, B.add(fi), mask24);
+            ::Inst* zi = B.vpackUnorm(B.vclamp01(zf, vk), vk);
             oldV = vloadQuad(IT_V32);
             ::Inst* zs = B.op2(::Op::And, IT_V32, oldV, mask24);
             newV = B.op2(::Op::Or, IT_V32, zi, B.op2(::Op::And, IT_V32, oldV, maskSt));
@@ -555,8 +575,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* pass = B.op1(::Op::VMask, IT_W, cmpV);
 
         if (write) {
-            Block* bWrite = f->newBlock();
-            Block* bRet = f->newBlock();
+            Block* bWrite = f->newBlock(nullptr);
+            Block* bRet = f->newBlock(nullptr);
             B.condBr(B.op2(::Op::Ne, IT_W, pass, B.c64(0)), bWrite, bRet);
             B.bb = bWrite;
             ::Inst* merged = B.add(f->newInst(::Op::Select, IT_V32, bWrite, IRFunc::zeroLoc, cmpV, newV, oldV));
@@ -573,8 +593,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     B.storeRaw(4, passSlot, B.c64(0));
 
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         ::Inst* active = B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l));
         B.condBr(B.op2(::Op::Ne, IT_W, active, B.c64(0)), bLane, bNext);
 
@@ -588,8 +608,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* newWord = nullptr;
 
         if (isZ16) {
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(65535.0f)), B.cf32(0.5f));
-            ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffff));
+            ::Inst* zi = B.packUnorm(B.clamp01(zf), 16);
             ::Inst* zs = B.loadRaw(IT_W, 2, addr);
             newWord = zi;
             switch (zfunc) {
@@ -602,8 +621,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             default: ok = B.c64(1); break;
             }
         } else if (isZ24) {
-            ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(16777215.0f)), B.cf32(0.5f));
-            ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffffff));
+            ::Inst* zi = B.packUnorm(B.clamp01(zf), 24);
             ::Inst* oldW = B.loadLE32(addr);
             ::Inst* zs = B.op2(::Op::And, IT_W, oldW, B.c64(0xffffff));
             newWord = B.op2(::Op::Or, IT_W, zi, B.op2(::Op::And, IT_W, oldW, B.c64(0xff000000ll)));
@@ -631,7 +649,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             }
         }
 
-        Block* bPass = f->newBlock();
+        Block* bPass = f->newBlock(nullptr);
         B.condBr(ok, bPass, bNext);
         B.bb = bPass;
         if (write) {
@@ -649,22 +667,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     return true;
 }
 
-constexpr uint32_t kRopCacheCap = 64;
-struct RopEntry {
-    uint64_t key = 0;
-    JitImage img;
-    Obj obj;
-    void* fn = nullptr;
-    bool used = false;
-    bool failed = false;
-};
-static std::atomic_flag gRopLock = ATOMIC_FLAG_INIT;
-static RopEntry gRtCache[kRopCacheCap];
-static RopEntry gRtGroupCache[kRopCacheCap];
-static RopEntry gDsCache[kRopCacheCap];
-static RopEntry gInterpCache[kRopCacheCap];
-static RopEntry gTex2dCache[kRopCacheCap];
-static RopEntry gVFetchCache[kRopCacheCap];
+static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gVFetchCache;
+static JitCache gTex2dCache{true}; // bilinear taps with fused multiply-adds: docs/sw-pipe.md "Conformance"
 
 static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     uint32_t bytes = 0, comps = 0;
@@ -690,13 +694,13 @@ static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bIn = f->newBlock();
-    Block* bOob = f->newBlock();
-    Block* bNext = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bIn = f->newBlock(nullptr);
+    Block* bOob = f->newBlock(nullptr);
+    Block* bNext = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -772,10 +776,10 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -902,7 +906,7 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
@@ -1013,7 +1017,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     const bool blendEn = b.enable;
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, false};
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); rtPtr->imm = 0;
     ::Inst* xsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); xsPtr->imm = 1;
@@ -1028,16 +1032,12 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     ::Inst* pitch = B.loadRaw(IT_W, 4, B.ptrAdd(rtPtr, offsetof(Rt, pitch)));
     ::Inst* bc[4] = {};
     ::Inst* vbc[4] = {};
-    ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c64(4));
-    vl->imm = 4;
-    B.add(vl);
+    ::Inst* vl = jit_vlen4(B, T.vec.partial);
     auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
     auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
-    ::Inst* vf0 = vsplatF(B.cf32(0.0f));
-    ::Inst* vf1 = vsplatF(B.cf32(1.0f));
-    ::Inst* vf255 = vsplatF(B.cf32(255.0f));
-    ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
-    ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
+    const Builder::VConv vk = B.vconv(8);
+    ::Inst* vf0 = vk.zero;
+    ::Inst* vf1 = vk.one;
     ::Inst* viFF = vsplatI(0xff);
     if (blendEn) {
         for (int c = 0; c < 4; ++c) {
@@ -1048,12 +1048,12 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
 
     ::Inst* gSlot = B.slot(4, 4);
     B.storeRaw(4, gSlot, B.c64(0));
-    Block* bLoop = f->newBlock();
-    Block* bCheck = f->newBlock();
-    Block* bSimd = f->newBlock();
-    Block* bScalar = f->newBlock();
-    Block* bStep = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bCheck = f->newBlock(nullptr);
+    Block* bSimd = f->newBlock(nullptr);
+    Block* bScalar = f->newBlock(nullptr);
+    Block* bStep = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
     B.br(bLoop);
 
     B.bb = bLoop;
@@ -1063,7 +1063,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     B.bb = bCheck;
     ::Inst* shift = B.op2(::Op::Shl, IT_W, g, B.c64(2));
     ::Inst* mask = B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, liveArg, shift), B.c64(0xf));
-    Block* bNonZero = f->newBlock();
+    Block* bNonZero = f->newBlock(nullptr);
     B.condBr(B.op2(::Op::Ne, IT_W, mask, B.c64(0)), bNonZero, bStep);
 
     B.bb = bNonZero;
@@ -1083,7 +1083,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         i->size = 4;
         return B.add(i);
     };
-    auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
+    auto vclamp01 = [&](::Inst* v) { return B.vclamp01(v, vk); };
     ::Inst* vs[4];
     for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
     if (blendEn) {
@@ -1096,10 +1096,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         for (int c = 0; c < 4; ++c) {
             if (c == 3 && !hasAlpha) { vd[c] = vf1; continue; }
             ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
-            ch = B.op2(::Op::And, IT_V32, ch, viFF);
-            ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
-            cv->sign = true;
-            vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
+            vd[c] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, ch, viFF), vk);
         }
         ::Inst* vs1[4] = {};
         if (needSrc1)
@@ -1150,12 +1147,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     for (int c = 0; c < 4; ++c) {
         ::Inst* chI = nullptr;
         if (c == 3 && !hasAlpha) chI = viFF;
-        else {
-            ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
-            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
-            fi->sign = true;
-            chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
-        }
+        else chI = B.vpackUnorm(vs[c], vk);
         ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
         vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
     }
@@ -1168,8 +1160,8 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     // Partial-quad scalar path.
     B.bb = bScalar;
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, mask, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
         B.bb = bLane;
         ::Inst* addr = pxBase;
@@ -1222,44 +1214,16 @@ static uint64_t rt_key(PipeFmt fmt, const pipe::Blend& b, bool full) {
     return key;
 }
 
+template <typename Fn, typename Emit> static Fn cached_jit(JitCache& cache, uint64_t key, const char* sym, Emit&& emit) {
+    return reinterpret_cast<Fn>(cache.get(key, sym, emit));
+}
+
 RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full) {
     int rShift = 0, bShift = 0;
     bool hasAlpha = true;
     if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha) || !full) return nullptr;
-    const uint64_t key = rt_key(fmt, b, full);
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gRtGroupCache[i].used && gRtGroupCache[i].key == key)
-            return gRtGroupCache[i].failed ? nullptr : reinterpret_cast<RtGroupFn>(gRtGroupCache[i].fn);
-        if (!gRtGroupCache[i].used && !freeSlot) freeSlot = &gRtGroupCache[i];
-    }
-    if (!freeSlot) return nullptr;
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) { freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr; }
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_rt_group_ir(M, *T, fmt, b, full)) {
-        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
-    }
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
-    }
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_rt_group");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<RtGroupFn>(freeSlot->fn);
+    return cached_jit<RtGroupFn>(gRtGroupCache, rt_key(fmt, b, full), "sw_rt_group",
+                                 [&](IRModule& M, const Target& T) { return emit_rt_group_ir(M, T, fmt, b, full); });
 }
 
 RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
@@ -1267,167 +1231,23 @@ RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
     bool hasAlpha = true;
     const bool extraFmt = (fmt == PipeFmt::kB5G6R5Unorm || fmt == PipeFmt::kR32G32B32A32Float) && !b.enable && full;
     if (!extraFmt && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
-
-    const uint64_t key = rt_key(fmt, b, full);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gRtCache[i].used && gRtCache[i].key == key) return gRtCache[i].failed ? nullptr : reinterpret_cast<RtFn>(gRtCache[i].fn);
-        if (!gRtCache[i].used && !freeSlot) freeSlot = &gRtCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_rt_ir(M, *T, fmt, b, full)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_rt_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<RtFn>(freeSlot->fn);
+    return cached_jit<RtFn>(gRtCache, rt_key(fmt, b, full), "sw_rt_quad",
+                            [&](IRModule& M, const Target& T) { return emit_rt_ir(M, T, fmt, b, full); });
 }
 
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
     if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint && fmt != PipeFmt::kZ16Unorm) return nullptr;
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (static_cast<uint64_t>(zfunc) << 8) |
                          (uint64_t{write ? 1u : 0u} << 16) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gDsCache[i].used && gDsCache[i].key == key) return gDsCache[i].failed ? nullptr : reinterpret_cast<DsFn>(gDsCache[i].fn);
-        if (!gDsCache[i].used && !freeSlot) freeSlot = &gDsCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_ds_ir(M, *T, fmt, zfunc, write)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_ds_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<DsFn>(freeSlot->fn);
+    return cached_jit<DsFn>(gDsCache, key, "sw_ds_quad",
+                            [&](IRModule& M, const Target& T) { return emit_ds_ir(M, T, fmt, zfunc, write); });
 }
 
 InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask) {
     if (!n_varyings || n_varyings > 32) return nullptr;
     const uint64_t key = (uint64_t{n_varyings} << 32) | uint64_t{np_mask} | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gInterpCache[i].used && gInterpCache[i].key == key)
-            return gInterpCache[i].failed ? nullptr : reinterpret_cast<InterpFn>(gInterpCache[i].fn);
-        if (!gInterpCache[i].used && !freeSlot) freeSlot = &gInterpCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_interp_ir(M, *T, n_varyings, np_mask)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_interp_batch");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<InterpFn>(freeSlot->fn);
+    return cached_jit<InterpFn>(gInterpCache, key, "sw_interp_batch",
+                                [&](IRModule& M, const Target& T) { return emit_interp_ir(M, T, n_varyings, np_mask); });
 }
 
 Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect) {
@@ -1437,60 +1257,11 @@ Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap w
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return nullptr;
-
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (uint64_t{linear ? 1u : 0u} << 8) |
                          (static_cast<uint64_t>(ws) << 16) | (static_cast<uint64_t>(wt) << 24) |
                          (uint64_t{rect ? 1u : 0u} << 32) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gTex2dCache[i].used && gTex2dCache[i].key == key)
-            return gTex2dCache[i].failed ? nullptr : reinterpret_cast<Tex2dFn>(gTex2dCache[i].fn);
-        if (!gTex2dCache[i].used && !freeSlot) freeSlot = &gTex2dCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_tex2d_ir(M, *T, fmt, linear, ws, wt, rect)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_tex2d_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<Tex2dFn>(freeSlot->fn);
+    return cached_jit<Tex2dFn>(gTex2dCache, key, "sw_tex2d_quad",
+                               [&](IRModule& M, const Target& T) { return emit_tex2d_ir(M, T, fmt, linear, ws, wt, rect); });
 }
 
 VFetchFn lookup_vfetch(PipeFmt fmt) {
@@ -1504,71 +1275,8 @@ VFetchFn lookup_vfetch(PipeFmt fmt) {
     default: return nullptr;
     }
     const uint64_t key = static_cast<uint64_t>(fmt) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gVFetchCache[i].used && gVFetchCache[i].key == key)
-            return gVFetchCache[i].failed ? nullptr : reinterpret_cast<VFetchFn>(gVFetchCache[i].fn);
-        if (!gVFetchCache[i].used && !freeSlot) freeSlot = &gVFetchCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_vfetch_ir(M, *T, fmt)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_vfetch_batch");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<VFetchFn>(freeSlot->fn);
+    return cached_jit<VFetchFn>(gVFetchCache, key, "sw_vfetch_batch",
+                                [&](IRModule& M, const Target& T) { return emit_vfetch_ir(M, T, fmt); });
 }
 
 } // namespace gpu::sw::detail::jit_rop
-
-#else
-
-namespace gpu::sw::detail::jit_rop {
-
-RtFn lookup_rt(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
-RtGroupFn lookup_rt_group(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
-DsFn lookup_ds(PipeFmt, PipeCompare, bool) { return nullptr; }
-InterpFn lookup_interp(uint32_t, uint32_t) { return nullptr; }
-Tex2dFn lookup_tex2d(PipeFmt, bool, abi::PipeWrap, abi::PipeWrap, bool) { return nullptr; }
-VFetchFn lookup_vfetch(PipeFmt) { return nullptr; }
-
-} // namespace gpu::sw::detail::jit_rop
-
-#endif

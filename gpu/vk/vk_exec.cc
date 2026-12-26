@@ -26,15 +26,20 @@ bool cs_flush(VkDevice_T& d) {
     const uint32_t bytes = static_cast<uint32_t>(w.size() * 4u);
     if (!win.slot || win.payload_bytes() < bytes) return ++d.cs.errors, w.clear(), false;
     uint8_t* dst = win.payload();
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    __builtin_memcpy(dst, w.data(), bytes);
+#else
     for (size_t i = 0; i < w.size(); ++i) abi::wr_le32(dst + i * 4u, w[i]);
+#endif
     w.clear();
     d.cs.idle = false, ++d.cs.sent;
-    if (!win.submit_inline(bytes)) {
-        ++d.cs.errors;
-        d.cs.lost = true;
-        return false;
-    }
-    return true;
+    const int32_t r = win.submit_inline(bytes, d.cs.losses);
+    if (r >= 0) return true;
+    ++d.cs.errors;
+    // kErrReset: lost work, or the server is gone. Other codes refuse this call only, unless the server does not answer.
+    const uint32_t known = d.cs.losses;
+    d.cs.lost |= r == abi::kErrReset || r == abi::kErrTimedOut || !losses_read(d) || d.cs.losses != known;
+    return false;
 }
 
 bool losses_read(VkDevice_T& d) {
@@ -44,7 +49,8 @@ bool losses_read(VkDevice_T& d) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus);
     r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq);
-    if (!win.call(r, nullptr)) return true; // a server that does not count them
+    abi::DrmResp resp{};
+    if (!win.call(r, &resp)) return resp.status && resp.status != abi::kErrReset; // lost: no answer, a file of an earlier server
     s.losses = abi::rd_le32(res + 4) + abi::rd_le32(res + 8) + abi::rd_le32(res + 12);
     return !(abi::rd_le32(res + 16) & abi::kResetGpuDown);
 }
@@ -261,13 +267,20 @@ bool mem_gem(VkDevice_T& d, Memory& m) {
         r.width = static_cast<uint32_t>(m.size);
         m.gem = gem_create(d, r); // zeroed, as known is
         if (!m.gem) return false;
-        if (m.known) m.host_dirty = true;
+        if (m.known && m.dirty_hi == 0 && !m.mapped) m.mark_dirty(0, m.size);
     }
     if (!m.known || (!m.host_dirty && !m.mapped) || m.upload_epoch == d.epoch) return true;
-    m.host_dirty = false, m.upload_epoch = d.epoch;
-    const Changes c{m.host, m.known, static_cast<size_t>(m.size)};
+    uint64_t lo = m.dirty_lo, hi = m.dirty_hi;
+    if (m.mapped) {
+        if (m.map_lo < lo) lo = m.map_lo;
+        if (m.map_hi > hi) hi = m.map_hi;
+    }
+    if (hi > m.size) hi = m.size;
+    m.host_dirty = false, m.dirty_lo = ~uint64_t{0}, m.dirty_hi = 0, m.upload_epoch = d.epoch;
+    if (lo >= hi) return true;
+    const Changes c{m.host, m.known, static_cast<size_t>(hi)};
     size_t parts = 0;
-    for (size_t at = 0, end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
+    for (size_t at = static_cast<size_t>(lo), end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
         if (m.gpu_hi && ++parts > kSplit && !read_back(d)) return false;
         __builtin_memcpy(m.known + at, m.host + at, end - at);
         const uint32_t a[3] = {m.gem, static_cast<uint32_t>(at), static_cast<uint32_t>(end - at)};
@@ -1129,7 +1142,7 @@ struct Exec {
             const bool white = sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
             const uint32_t one = ints ? 1u : f32_bits(1.0f), rgb = white ? one : 0u;
             const uint32_t alpha = white || sc.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK || sc.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK ? one : 0u;
-            const uint32_t sw[19] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 19), stage, t.unit,
+            const uint32_t sw[20] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeSetSampler, 20), stage, t.unit,
                                      static_cast<uint32_t>(sc.addressModeU), static_cast<uint32_t>(sc.addressModeV),
                                      static_cast<uint32_t>(sc.addressModeW), sc.minFilter == VK_FILTER_LINEAR ? 1u : 0u,
                                      sc.magFilter == VK_FILTER_LINEAR ? 1u : 0u,
@@ -1138,7 +1151,7 @@ struct Exec {
                                      sc.anisotropyEnable ? static_cast<uint32_t>(sc.maxAnisotropy) : 1u,
                                      sc.compareEnable ? static_cast<uint32_t>(sc.compareOp) & 7u : abi::kPipeNone,
                                      rgb, rgb, rgb, alpha,
-                                     sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u};
+                                     sc.unnormalizedCoordinates ? abi::kPipeSamplerUnnormalized : 0u, f32_bits(kMaxSamplerLodBias)};
             emit(sw);
         }
     }
@@ -1421,19 +1434,36 @@ struct Exec {
             const int32_t dz0 = d3 ? b.dstOffsets[0].z : 0, dz1 = d3 ? b.dstOffsets[1].z : static_cast<int32_t>(b.dstSubresource.layerCount);
             const int32_t sz0 = s3 ? b.srcOffsets[0].z : 0, sz1 = s3 ? b.srcOffsets[1].z : static_cast<int32_t>(b.srcSubresource.layerCount);
             const int32_t lo = dz0 < dz1 ? dz0 : dz1, hi = dz0 < dz1 ? dz1 : dz0;
+            const bool zlin = s3 && mask == abi::kPipeBlitColor && c.filter == VK_FILTER_LINEAR;
+            const int32_t sdepth = static_cast<int32_t>(mip(s.extent.depth, sl));
             for (int32_t z = lo; z < hi; ++z) {
-                // source slice: nearest along z, unscaled for array layers
-                const int32_t sz = sz0 + (2 * (z - dz0) + 1) * (sz1 - sz0) / (2 * (dz1 - dz0));
+                // source coordinate of the slice centre, sz0 + num / den (Vulkan 1.3 section 20.5)
+                int64_t num = int64_t{2 * (z - dz0) + 1} * (sz1 - sz0), den = 2 * int64_t{dz1 - dz0};
+                if (den < 0) num = -num, den = -den;
+                // nearest: the slice it lies in; linear: the slices around it, half a slice lower, clamped to the edge
+                if (zlin) num = 2 * num - den, den *= 2;
+                const int64_t q = num >= 0 ? num / den : -((-num + den - 1) / den);
+                int32_t sz = sz0 + static_cast<int32_t>(q), sz2 = sz + 1;
+                float zw = zlin ? static_cast<float>(static_cast<double>(num - q * den) / static_cast<double>(den)) : 0.0f;
+                if (zlin) {
+                    sz = sz < 0 ? 0 : sz >= sdepth ? sdepth - 1 : sz, sz2 = sz2 < 0 ? 0 : sz2 >= sdepth ? sdepth - 1 : sz2;
+                    if (sz == sz2) zw = 0.0f;
+                }
                 const uint32_t tl = d3 ? static_cast<uint32_t>(z) : b.dstSubresource.baseArrayLayer + static_cast<uint32_t>(z);
                 const uint32_t sl2 = s3 ? static_cast<uint32_t>(sz) : b.srcSubresource.baseArrayLayer + static_cast<uint32_t>(sz);
-                const uint32_t w[21] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, 21), t.gem, dl, tl, s.gem, sl, sl2,
+                uint32_t zwb;
+                __builtin_memcpy(&zwb, &zw, 4);
+                const uint32_t words = zw > 0.0f ? 25u : 21u;
+                const uint32_t w[25] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeBlitRegion, words), t.gem, dl, tl, s.gem, sl, sl2,
                                         static_cast<uint32_t>(b.dstOffsets[0].x), static_cast<uint32_t>(b.dstOffsets[0].y),
                                         static_cast<uint32_t>(b.dstOffsets[1].x), static_cast<uint32_t>(b.dstOffsets[1].y),
                                         static_cast<uint32_t>(b.srcOffsets[0].x), static_cast<uint32_t>(b.srcOffsets[0].y),
                                         static_cast<uint32_t>(b.srcOffsets[1].x), static_cast<uint32_t>(b.srcOffsets[1].y), 0, 0,
                                         mip(t.extent.width, dl), mip(t.extent.height, dl), mask,
-                                        mask == abi::kPipeBlitColor && c.filter == VK_FILTER_LINEAR ? 1u : 0u};
-                emit(w);
+                                        mask == abi::kPipeBlitColor && c.filter == VK_FILTER_LINEAR ? 1u : 0u,
+                                        static_cast<uint32_t>(abi::PipeFmt::kNone), static_cast<uint32_t>(abi::PipeFmt::kNone),
+                                        static_cast<uint32_t>(sz2), zwb};
+                cs_words(d, w, words);
             }
         }
     }

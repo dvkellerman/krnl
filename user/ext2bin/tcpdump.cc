@@ -27,13 +27,13 @@ constexpr uint32_t kMaxPacket = 262144; // also accept files made with a larger 
 volatile sig_atomic_t stopped = 0;
 void stop(int) { stopped = 1; }
 
-bool number(const char* s, unsigned max, unsigned& result) {
+template <typename T> bool number(const char* s, unsigned long max, T& result) {
     if (*s < '0' || *s > '9') return false;
     char* end;
     errno = 0;
     const unsigned long value = strtoul(s, &end, 10);
     if (errno || *end || value > max) return false;
-    result = static_cast<unsigned>(value);
+    result = static_cast<T>(value);
     return true;
 }
 
@@ -330,11 +330,11 @@ struct Input {
 
     bool start(const char* name, bool promisc) {
         char path[64];
-        if (!*name || strchr(name, '/') || snprintf(path, sizeof(path), "/net/%s/capture", name) >= 64) return false;
+        if (!*name || strchr(name, '/') || snprintf(path, sizeof(path), "/dev/net/%s/capture", name) >= 64) return false;
         fd = open(path, O_RDWR | O_NONBLOCK);
         if (fd < 0) return false;
         live = true;
-        if (!strcmp(name, "lo")) link = CaptureLink::kRawIp;
+        if (!strcmp(name, "lo") || !strncmp(name, "wg", 2)) link = CaptureLink::kRawIp;
         char cmd[32];
         const int len = snprintf(cmd, sizeof(cmd), "snaplen %u", snap);
         if (write(fd, cmd, len) != len) return false;

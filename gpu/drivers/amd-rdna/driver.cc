@@ -1,11 +1,13 @@
 // AMD RDNA. Adopt the firmware's linear scanout and timings.
 // SPDX-License-Identifier: GPL-2.0-only
+#include "common/cmdline.h"
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_gfx11.h"
 #include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/common/wc_read.h"
+#include "drivers/amd-rdna/rdna_vcn_packets.h"
 
 namespace fb {
 namespace rdna {
@@ -169,6 +171,11 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         if (smu_metrics_navi23(d, m)) {
             hex(" gfx_mhz=", m.gfx_mhz);
             hex(" mem_mhz=", m.mem_mhz);
+            hex(" avg_mem_mhz=", m.avg_mem_mhz);
+            hex(" avg_fabric_mhz=", m.avg_fabric_mhz);
+            hex(" soc_mhz=", m.soc_mhz);
+            hex(" fabric_floor=", d.smu.fabric_floor);
+            hex(" soc_floor=", d.smu.soc_floor);
             hex(" gfx_busy=", m.busy_pct);
             hex(" socket_w=", m.socket_w);
             hex(" edge_c=", m.edge_c);
@@ -186,6 +193,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
             hex(" board_lo=", static_cast<uint32_t>(d.smu.board_features));
             hex(" board_hi=", static_cast<uint32_t>(d.smu.board_features >> 32));
             hex(" dpm_step=", d.smu.dpm_step);
+            hex(" mem_target=", d.smu.memory_target);
             hex(" ppt_id=", d.smu.boot.ppt_id);
             hex(" atom_pp=", d.smu.boot.powerplay);
             hex(" atom_dpm=", d.smu.boot.smc_dpm);
@@ -196,6 +204,22 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         }
         hex(" smu_ver=", d.smu.version);
         hex(" mp1_base=", d.ip.base(kHwMp1, 0));
+        if (d.vcn.requested) {
+            hex(" vcn_stage=", d.vcn.stage);
+            hex(" vcn_base=", d.vcn.base);
+            hex(" vcn_ver=", d.ip.version(kHwVcn));
+            hex(" vcn_lost=", d.vcn.lost);
+            hex(" vcn_enc_stage=", d.vcn.enc.stage);
+            hex(" vcn_enc_kib=", d.vcn.enc.bytes >> 10);
+            hex(" jpeg_stage=", d.vcn.jpeg.stage);
+            uint32_t visible = 0, high = 0;
+            for (const auto& s : d.vcn.streams) {
+                visible += s.bytes;
+                if (s.high) high += s.mem.dpb_bytes;
+            }
+            hex(" vcn_session_kib=", visible >> 10);
+            hex(" vcn_high_kib=", high >> 10);
+        }
         hex(" mp1_ver=", d.ip.version(kHwMp1));
         hex(" smu_if=", d.smu.driver_if);
         hex(" smu_scpm=", d.smu.scpm);
@@ -368,6 +392,10 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     // Keep the PSP, its command pages and trusted memory separate from
     // the queue across gpu-srv restarts, regardless of the TOC's size.
     const uint32_t firmware_floor = d.bytes - (32u << 20);
+#if defined(__x86_64__)
+    d.vcn.requested = chip.id == abi::kPciDevAmdNavi23 && visible - front_end >= (64u << 20) + vcn::allocation_bytes &&
+                      usr::cmdline_has(*d.ring, "rdna.vcn=1");
+#endif
     bool fresh = false;
     if (gfx11) {
         // The GC is powered by the SMU GFX IMU feature and accessible after
@@ -406,6 +434,16 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     }
     d.floor = static_cast<uint32_t>(front_end);
     d.bytes = firmware_floor;
+    // Reserve the same region on server restart, even if VCN cannot be reattached.
+    if (d.vcn.requested) {
+        d.vcn.allocation = d.alloc(vcn::allocation_bytes, 65536);
+        if (!d.vcn.allocation) return "VCN allocation";
+        // On server restart a previous instance may still own DMA ranges
+        // in either heap. Do not expose them without a fresh firmware boot.
+        if (!d.vcn.firmware && *reinterpret_cast<volatile uint32_t*>(
+                d.vram + d.vcn.allocation + vcn::live) == vcn::live_magic)
+            return "VCN sessions still live";
+    }
     if (gfx11) {
         if (const char* why = gfx11_init(d, fresh)) return why;
         dcn_init(d, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
@@ -420,9 +458,17 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
         gpu::Vec<uint8_t> bin;
         if (bin.resize(kDiscoveryBytes)) {
             d.vram_read(usable - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
-            if (d.ip.parse(bin.data(), kDiscoveryBytes)) smu_init_navi23(d);
+            if (d.ip.parse(bin.data(), kDiscoveryBytes)) {
+                if (d.smu.memory && !dcn_boot_plane(d)) {
+                    // Allow a pending firmware flip to retire, as for cursor attach.
+                    d.delay(20000);
+                    if (!dcn_boot_plane(d)) d.smu.memory = false;
+                }
+                smu_init_navi23(d);
+            }
         }
     }
+    if (d.vcn.requested) vcn_start(d);
     dcn_attach_cursor(d);
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.
@@ -440,6 +486,10 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     d.ring = &ring;
     d.isa = chip.isa;
 #if defined(__x86_64__)
+    if (chip.id == abi::kPciDevAmdNavi23)
+        smu_clock_policy(d.smu, p.rev, usr::cmdline_has(ring, "rdna.memory=1"),
+                         usr::cmdline_has(ring, "rdna.memory=0"), usr::cmdline_has(ring, "rdna.fabric=1"),
+                         usr::cmdline_has(ring, "rdna.fabric=0"));
     d.gart.supported = chip.id == abi::kPciDevAmdNavi23;
     d.gart.bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
 #endif

@@ -170,9 +170,140 @@ void test_trial() {
     n = offset = 0;
     words[2] = 0; // old packet format
     assert(!io.begin(a, 1) && a.syn.restored && !t.changed);
+
+    // SYN3098 uses a board ID in query 1. Only the requested pointer
+    // mode may use it, and it must remain active past the trial timeout.
+    n = offset = 0;
+    assert(!io.begin(a, 100, true) && !n);
+    a.syn = {"ok", 0x10471A, 0xF00423, 0x12E800, true, true, true};
+    words[1] = a.syn.id;
+    words[2] = 0x80;
+    words[3] = words[4] = 0x123440;
+    assert(!io.begin(a, 100) && !n);
+    assert(io.begin(a, 100, true) && n == 44 && sent[43] == 0xF4);
+    io.expire(a, true, 16000000);
+    assert(t.active && t.pointer);
+
+    struct Output { abi::InputEvent events[10]; unsigned count; } out{};
+    sink.ctx = &out;
+    sink.push_mouse = [](void* ctx, const abi::InputEvent& ev) {
+        auto& o = *static_cast<Output*>(ctx);
+        assert(o.count < 10);
+        o.events[o.count++] = ev;
+    };
+    packet(0x90, 0x77, 50, 0xC0, 20);
+    packet(0x90, 0x77, 50, 0xC0, 22);
+    packet(0x90, 0x77, 50, 0xC0, 25);
+    assert(out.count == 1 && out.events[0].code == 1 && out.events[0].value == -1);
+    packet(0x90, 0x77, 0, 0xC0, 0);
+    packet(0x80, 0x77, 50, 0xC0, 30);
+    packet(0x80, 0x77, 50, 0xC0, 130);
+    assert(out.count == 2 && out.events[1].code == 2 && out.events[1].value == 1);
+    packet(0x80, 0x77, 50, 0xC1, 130);
+    packet(0x90, 0x77, 50, 0xC1, 130);
+    packet(0x90, 0x77, 0, 0xC0, 0);
+    assert(out.count == 4 && out.events[2].type == static_cast<uint16_t>(abi::InputEvType::kBtn));
+    assert(out.events[2].code == 1 && out.events[2].value == 1);
+    assert(out.events[3].code == 1 && out.events[3].value == 0);
+    assert(io.finish(a) && a.syn.restored && !t.active && !t.pending);
+
+    // The HP stick answers the legacy probe. Only the verified pad on
+    // the second mux channel may enter absolute mode, including reload.
+    a.syn = {"ok", 0x014718, 0xD00123, 0x027C00, true, true, true};
+    n = offset = 0;
+    assert(!io.begin(a, 100, true) && !n);
+    a.mux = true;
+    words[1] = a.syn.id;
+    words[2] = 0x01E2B1;
+    words[3] = 0x20CBC5;
+    words[4] = 0x20CB40;
+    assert(io.begin(a, 100, true) && t.mode == 0x40 && t.active);
+    assert(io.finish(a) && a.syn.restored && !t.pending);
+}
+
+void test_mux() {
+    hid::Ps2Dev ps{};
+    auto& a = ps.aux;
+    a.mux = a.trial.active = a.trial.pointer = true;
+    struct Output {
+        abi::InputEvent events[48];
+        unsigned n;
+    } out{};
+    hid::EventSink sink{};
+    sink.ctx = &out;
+    sink.push_mouse = [](void* ctx, const abi::InputEvent& ev) {
+        auto& o = *static_cast<Output*>(ctx);
+        assert(o.n < 48);
+        o.events[o.n++] = ev;
+    };
+    auto stick = [&](uint8_t b) { hid::aux_byte(&ps, 0x61, b, sink); };
+    auto pad = [&](uint8_t b) { hid::aux_byte(&ps, 0xA1, b, sink); };
+    auto packet = [&](unsigned fingers, int x, int y, unsigned btn = 0) {
+        pad((fingers < 2 ? 0x90 : 0x80) | btn);
+        pad(0x77);
+        pad(fingers ? 44 : 0);
+        pad((fingers == 3 ? 0xC4 : 0xC0) | btn);
+        pad(x);
+        pad(y);
+    };
+    auto check = [&](unsigned i, abi::InputEvType type, unsigned code, int value) {
+        assert(i < out.n);
+        const auto& e = out.events[i];
+        assert(e.type == static_cast<uint16_t>(type) && e.code == code && e.value == value);
+    };
+    constexpr auto btn = abi::InputEvType::kBtn, rel = abi::InputEvType::kRel;
+    for (unsigned i = 1; i <= 3; ++i) {
+        packet(i, 0, 0);
+        packet(0, 0, 0);
+        check(2*i-2, btn, i-1, 1);
+        check(2*i-1, btn, i-1, 0);
+        assert(a.taps[i-1] == 1);
+    }
+    out.n = 0;
+    packet(2, 20, 20);
+    stick(8);
+    packet(2, 130, 25);
+    stick(4);
+    packet(2, 130, 200);
+    stick(0);
+    packet(0, 0, 0);
+    check(0, rel, 3, 1);
+    check(1, rel, 0, 4);
+    assert(out.n == 2 && a.stick == 1 && a.horizontal == 1 && !a.scroll);
+    packet(2, 20, 210);
+    packet(2, 20, 10);
+    packet(0, 0, 0);
+    check(2, rel, 2, -2);
+    assert(out.n == 3 && a.scroll == 1);
+    // Hold the same button on both devices, releasing the pad first.
+    packet(1, 0, 0, 1);
+    stick(9); stick(0); stick(0);
+    packet(0, 0, 0);
+    assert(out.n == 4);
+    stick(8); stick(0); stick(0);
+    packet(0, 0, 0, 2);
+    packet(0, 0, 0);
+    check(3, btn, 0, 1);
+    check(4, btn, 0, 0);
+    check(5, btn, 1, 1);
+    check(6, btn, 1, 0);
+    assert(out.n == 7 && a.left == 1 && a.right == 1);
+    // Holds, movement and interrupted packets cannot generate taps.
+    for (int i = 0; i < 40; ++i) packet(1, 0, 0);
+    packet(0, 0, 0);
+    packet(1, 0, 0);
+    packet(1, 200, 0);
+    packet(0, 0, 0);
+    check(7, rel, 0, 40);
+    packet(1, 0, 0);
+    pad(0x90);
+    hid::aux_byte(&ps, 0xA5, 0xFE, sink);
+    packet(0, 0, 0);
+    assert(out.n == 8 && a.errors == 1 && !a.trial.bad && !a.unsynced);
 }
 
 int main() {
+    test_mux();
     test_trial();
     test_synaptics();
     usb::Device dev{};

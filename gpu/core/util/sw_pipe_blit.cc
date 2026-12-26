@@ -14,7 +14,6 @@ namespace {
 
 void fill_rows(uint8_t* base, uint32_t pitch, const Rect32& r, uint32_t bpp, const uint8_t* px, const uint8_t* wm, bool full) {
     const uint32_t w = r.x1 > r.x0 ? uint32_t(r.x1 - r.x0) : 0;
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (full && w >= 16 && (bpp == 1 || bpp == 2 || bpp == 4)) {
         if (const sw2d::jit::FillRowFn fn = sw2d::jit::lookup_fill(static_cast<uint8_t>(bpp))) {
             uint32_t pix = 0;
@@ -23,7 +22,6 @@ void fill_rows(uint8_t* base, uint32_t pitch, const Rect32& r, uint32_t bpp, con
             return;
         }
     }
-#endif
     const uint32_t n = w * bpp, vec = 16 % bpp ? 0 : n & ~15u;
     VU v, keep;
     for (uint32_t i = 0; i < 16; ++i) {
@@ -271,6 +269,13 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
         !blit_span(b.dst[1], b.dst[3], b.clip.y, b.clip.h, dh, y0, y1))
         return true;
+    // the pixels written: within b.cut, sampled as for all of the clip
+    int32_t wx0 = x0, wx1 = x1, wy0 = y0, wy1 = y1;
+    if (b.cut.w) {
+        wx0 = int64_t{b.cut.x} > x0 ? int32_t(b.cut.x) : x0, wy0 = int64_t{b.cut.y} > y0 ? int32_t(b.cut.y) : y0;
+        wx1 = int64_t{b.cut.x} + b.cut.w < x1 ? int32_t(b.cut.x + b.cut.w) : x1, wy1 = int64_t{b.cut.y} + b.cut.h < y1 ? int32_t(b.cut.y + b.cut.h) : y1;
+        if (wx0 >= wx1 || wy0 >= wy1) return true;
+    }
     const BlitAxis ax(b.dst[0], b.dst[2], b.src[0], b.src[2]), ay(b.dst[1], b.dst[3], b.src[1], b.src[3]);
     uint8_t* const db = mem_at(vram, dst.mem.vram);
     const uint8_t* const sb = mem_at(static_cast<const uint8_t*>(vram), src.mem.vram);
@@ -278,16 +283,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                         int64_t{b.dst[2]} - b.dst[0] != int64_t{b.src[0]} - b.src[2];
     const bool scaled_y = int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[3]} - b.src[1] &&
                           int64_t{b.dst[3]} - b.dst[1] != int64_t{b.src[1]} - b.src[3];
-    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y);
+    const bool zlin = color && b.filter == abi::PipeFilter::kLinear && b.src1 && b.zw > 0.0f;
+    if (zlin && (b.src1->fmt != src.fmt || b.src1->pitch != src.pitch || b.src1->samples != 1 || src.samples != 1 ||
+                 b.src1->width != src.width || b.src1->height != src.height))
+        return false;
+    if (int32_t w1, h1; zlin && (!surface_extent(*b.src1, vram_size, sbpp, w1, h1) || w1 != sw || h1 != sh)) return false;
+    const bool linear = color && b.filter == abi::PipeFilter::kLinear && (scaled || scaled_y || zlin);
     const UnpackFn unpack = color ? unpack_fn(src.fmt) : nullptr;
     float probe[4] = {};
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT,
     // and scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
-    if (color && ns == 1 && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
+    if (color && ns == 1 && !zlin && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
         if (raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
             b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
             const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
@@ -296,12 +305,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 const size_t row_bytes = size_t(rw) * dbpp;
                 if (row_bytes >= 64) {
                     if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
-                        const uint8_t* sbase = sb + uint64_t(sy0) * src.pitch + uint64_t(sx0) * sbpp;
-                        uint8_t* dbase = db + uint64_t(y0) * dst.pitch + uint64_t(x0) * dbpp;
+                        const uint8_t* sbase = sb + uint64_t(sy0 + (wy0 - y0)) * src.pitch + uint64_t(sx0 + (wx0 - x0)) * sbpp;
+                        uint8_t* dbase = db + uint64_t(wy0) * dst.pitch + uint64_t(wx0) * dbpp;
                         const bool back = dbase > sbase;
-                        for (int32_t i = 0; i < rh; ++i) {
-                            const int32_t r = back ? rh - 1 - i : i;
-                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, row_bytes);
+                        for (int32_t i = 0; i < wy1 - wy0; ++i) {
+                            const int32_t r = back ? wy1 - wy0 - 1 - i : i;
+                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, size_t(wx1 - wx0) * dbpp);
                         }
                         return true;
                     }
@@ -336,11 +345,11 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 q.x = uint32_t(x0), q.y = uint32_t(y0), q.w = uint32_t(x1 - x0), q.h = uint32_t(y1 - y0);
                 q.s[0] = {fx0, ax.scale, 0, sw};
                 q.s[1] = {fy0, ay.scale, 0, sh};
-                if (sw2d::composite(sD, p, sS, {}, &q, 1)) return true;
+                const sw2d::Box cut{uint32_t(wx0), uint32_t(wy0), uint32_t(wx1), uint32_t(wy1)};
+                if (sw2d::composite(sD, p, sS, {}, &q, 1, b.cut.w ? &cut : nullptr)) return true;
             }
         }
     }
-#endif
     const bool ints = color && pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;
@@ -349,19 +358,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     } else if (zs && dst.fmt == PipeFmt::kZ24UnormS8Uint && !zconv) {
         if (!(b.mask & abi::kPipeBlitDepth)) keep |= 0xffffffu;
         if (!(b.mask & abi::kPipeBlitStencil)) keep |= 0xff000000u;
-    } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth)) {
+    } else if (zs && !zconv && !(b.mask & abi::kPipeBlitDepth) && !(dst.fmt == PipeFmt::kS8Uint && (b.mask & abi::kPipeBlitStencil))) {
         return true;
     }
-    auto texel = [&](int64_t x, int64_t y, float o[4]) {
+    const uint8_t* const sb1 = zlin ? mem_at(static_cast<const uint8_t*>(vram), b.src1->mem.vram) : nullptr;
+    auto texel = [&](const uint8_t* base, int64_t x, int64_t y, float o[4]) {
         x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
-        unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
+        unpack(base + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
     };
-    for (int32_t y = y0; y < y1; ++y) {
+    for (int32_t y = wy0; y < wy1; ++y) {
         const double fy = ay.at(y);
         const int64_t sy = floor_i64(fy);
         if (sy < 0 || sy >= sh) continue;
         uint8_t* row = db + uint64_t(y) * dst.pitch;
-        for (int32_t x = x0; x < x1; ++x) {
+        for (int32_t x = wx0; x < wx1; ++x) {
             const double fx = ax.at(x);
             const int64_t sx = floor_i64(fx);
             if (sx < 0 || sx >= sw) continue;
@@ -397,11 +407,20 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                     const int64_t lx = floor_i64(ux), ly = floor_i64(uy);
                     const float fax = static_cast<float>(ux - static_cast<double>(lx));
                     const float fay = static_cast<float>(uy - static_cast<double>(ly));
-                    float t00[4], t10[4], t01[4], t11[4];
-                    texel(lx, ly, t00), texel(lx + 1, ly, t10), texel(lx, ly + 1, t01), texel(lx + 1, ly + 1, t11);
-                    for (int k = 0; k < 4; ++k) {
-                        const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
-                        c[k] = top + (bot - top) * fay;
+                    auto bilinear = [&](const uint8_t* base, float o[4]) {
+                        float t00[4], t10[4], t01[4], t11[4];
+                        texel(base, lx, ly, t00), texel(base, lx + 1, ly, t10);
+                        texel(base, lx, ly + 1, t01), texel(base, lx + 1, ly + 1, t11);
+                        for (int k = 0; k < 4; ++k) {
+                            const float top = t00[k] + (t10[k] - t00[k]) * fax, bot = t01[k] + (t11[k] - t01[k]) * fax;
+                            o[k] = top + (bot - top) * fay;
+                        }
+                    };
+                    bilinear(sb, c);
+                    if (zlin) {
+                        float c1[4];
+                        bilinear(sb1, c1);
+                        for (int k = 0; k < 4; ++k) c[k] += (c1[k] - c[k]) * b.zw;
                     }
                 } else {
                     unpack(s, c);
@@ -453,7 +472,7 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             if (!surface_extent(s, vram_size, bpp, w, h)) continue;
             uint8_t px[16], wm[16], all[16];
             chan_mask(cl, nomask ? 0xf : st.blend[i].color_mask & 0xf, wm);
-            chan_mask(cl, 0xf, all);
+            for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0; // bits of no channel (X) are kept
             bool full = true, any = false;
             for (int k = 0; k < 16; ++k) full &= wm[k] == all[k], any |= wm[k] != 0;
             const bool ints = pipe::fmt_is_integer(s.fmt);
@@ -465,10 +484,27 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
     }
     auto clear_zs = [&](const pipe::Surface& z, bool cd, uint8_t smask) {
         int32_t w, h;
-        const uint32_t zb = pipe::fmt_info(z.fmt).bytes;
-        if ((!cd && !smask) || !select_ds(z.fmt) || !surface_extent(z, vram_size, zb, w, h)) return;
+        const uint32_t zb = z.codec ? 4u : pipe::fmt_info(z.fmt).bytes;
+        if ((!cd && !smask) || !(z.codec || select_ds(z.fmt)) || !surface_extent(z, vram_size, zb, w, h)) return;
         uint8_t px[8] = {}, wm[8] = {};
-        const float d = fm::clamp(clear.depth, 0.0f, 1.0f);
+        // floating-point buffers take the value as it is (GL 4.6 section 17.4.3)
+        const bool fd = !z.codec && (z.fmt == PipeFmt::kZ32Float || z.fmt == PipeFmt::kZ32FloatS8X24Uint);
+        const float d = fd ? clear.depth : fm::clamp(clear.depth, 0.0f, 1.0f);
+        if (z.codec) {
+            // words in the driver's encoding: its depth bits and stencil field
+            const pipe::DepthCodec& c = *z.codec;
+            const uint32_t smax = c.s_bits ? (1u << c.s_bits) - 1u : 0u;
+            const uint32_t m = (cd ? c.mask : 0u) | (uint32_t{smask} & smax) << c.s_shift;
+            const uint32_t v = ((c.enc(d) & c.mask) | (uint32_t{clear.stencil} & smax) << c.s_shift) & m;
+            const Rect32 r = clear_rect(st, w, h);
+            uint8_t* base = mem_at(vram, z.mem.vram);
+            for (int32_t y = r.y0; m && y < r.y1; ++y)
+                for (int32_t x = r.x0; x < r.x1; ++x) {
+                    uint8_t* p = base + uint64_t(y) * z.pitch + uint64_t(x) * 4u;
+                    st32(p, (ld32(p) & ~m) | v);
+                }
+            return;
+        }
         if (z.fmt == PipeFmt::kZ16Unorm) {
             st16(px, static_cast<uint16_t>(unorm(d, 65535)));
             wm[0] = wm[1] = cd ? 0xff : 0;

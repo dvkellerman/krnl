@@ -27,7 +27,14 @@ struct FmtInfo {
 };
 enum : uint8_t { kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth };
 const FmtInfo& fmt_info(PipeFmt f);
+// The border colour as a texel of the format: components it lacks read 0, alpha 1 (GL 2.1 3.8.8); in may be out
+inline void fmt_border(PipeFmt f, const float in[4], float out[4]) {
+    const FmtInfo& fi = fmt_info(f);
+    const uint32_t n = fi.kind == kDepth ? 1u : fi.comps;
+    for (uint32_t c = 0; c < 4; ++c) out[c] = c < n ? in[c] : c == 3 ? 1.0f : 0.0f;
+}
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
+bool fmt_texture_by_caps(PipeFmt f); // sampled and bound as image only where the pipe reports abi::kFmtCapTexture
 bool fmt_view_ok(PipeFmt image, PipeFmt view); // texels of image can be accessed as those of view
 bool fmt_has_stencil(abi::PipeFmt f);
 bool fmt_is_integer(PipeFmt f); // unnormalized integer components
@@ -36,10 +43,18 @@ bool fmt_is_texel(PipeFmt f);   // texel buffers: textures and three whole 32-bi
 
 constexpr uint32_t kMaxTargets = 8, kMaxVertexBuffers = 16, kMaxAttribs = 16, kMaxCbufs = 16, kMaxUnits = 32;
 constexpr uint32_t kStages = 6, kGfxStages = 2; // vertex, fragment, compute, geometry, control, evaluation
-constexpr uint32_t kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
+constexpr uint32_t kStageFs = 1, kStageCs = 2, kStageGs = 3, kStageTcs = 4, kStageTes = 5;
 constexpr uint32_t kMaxStorageBufs = 32, kMaxImages = 32;
 constexpr uint32_t kMaxGfxStorageBufs = 16, kMaxGfxImages = 16; // per graphics stage (PipeCaps::max_gfx_storage_bufs, max_gfx_images)
+// Slots of one graphics stage
+inline uint32_t gfx_storage_bufs(const abi::PipeCaps& c, bool fragment) {
+    return fragment || !(c.features2 & abi::kPipeFeat2FragmentStorage) ? c.max_gfx_storage_bufs : 0;
+}
+inline uint32_t gfx_images(const abi::PipeCaps& c, bool fragment) {
+    return fragment || !(c.features2 & abi::kPipeFeat2FragmentStorage) ? c.max_gfx_images : 0;
+}
 constexpr uint32_t kMaxSamples = 16;
+constexpr float kMaxLodBias = 16.0f; // highest LOD bias limit of a sampler (kPipeSetSampler)
 // x, y of each sample in the pixel for 1, 2, 4, 8 or 16 samples: the standard locations of Vulkan and Direct3D
 const float (*sample_positions(uint32_t samples))[2];
 // Location of sample i of a samples-count pattern on the device (PipeCaps::sample_pos, else the standard one)
@@ -59,6 +74,16 @@ struct Mem {
 
 // Linear surfaces: mem starts at the level/layer, pitch in bytes. A texture in a driver layout
 // (FbDev::pipe_tex_size) has pitch 0: mem is the whole texture and the other fields locate the level.
+// Depth words in a driver's own encoding, which the software pipe tests and writes in place (FbDev::cpu_tex_view of a
+// driver_zs target): floating depth with a short mantissa, packed stencil
+struct DepthCodec {
+    uint32_t (*enc)(float z) = nullptr;    // the depth bits of a window depth in [0, 1], rounded as the hardware does
+    float (*dec)(uint32_t bits) = nullptr; // the window depth of stored depth bits
+    uint32_t mask = 0;                     // the depth bits of a 32-bit word
+    uint32_t s_shift = 0, s_bits = 0;      // the stencil bits of the word, none for 0
+    bool ordered = true;                   // depth bits compare as unsigned integers, else as dec() values
+};
+
 struct Surface {
     Mem mem;
     uint32_t width = 0, height = 0, pitch = 0;
@@ -67,11 +92,16 @@ struct Surface {
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
+    uint32_t use = 0; // driver layout only: Texture::use, from which the driver may have chosen the layout
     bool driver_zs = false; // depth/stencil in the driver's layout (FbDev::pipe_zs_size): mem is the whole BO
     uint32_t samples = 1;
     uint64_t sample_stride = 0; // linear: bytes from one sample's plane to the next
     uint32_t layers = 1;        // render targets: above 1, the geometry shader selects one from layer on
     uint64_t layer_stride = 0;  // linear: bytes from one of these to the next
+    const DepthCodec* codec = nullptr; // software pipe: linear depth words of a driver's encoding
+    PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
+    // software pipe: the CPU's view of one tile of the target, pitch maybe below a row; the scissor keeps all accesses in it
+    bool tile_view = false;
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 // One sample of a linear surface as a surface of its own
@@ -79,6 +109,9 @@ inline Surface sample_plane(Surface s, uint32_t i) {
     if (s.samples > 1) s.mem = {s.mem.vram + i * s.sample_stride, s.layer_stride * (s.layers - 1) + s.sample_stride}, s.samples = 1;
     return s;
 }
+
+// Texture::storage_target of textures sampled as the target they were created with
+constexpr abi::PipeTexTarget kSameTarget = static_cast<abi::PipeTexTarget>(~0u);
 
 // Texture as allocated by gpu-srv: levels laid out by the driver's tex_layout() (or linear tightly packed).
 struct Texture {
@@ -99,7 +132,12 @@ struct Texture {
     // (0 = all), never for 3D.
     uint32_t first_layer = 0, layers = 0;
     uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
+    PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
+    abi::PipeTexTarget storage_target = kSameTarget; // a view of another target: the target it was created with
 };
+
+// The target a texture was created with, whose layout its levels have (target is the sampled one of a view)
+inline abi::PipeTexTarget stored_target(const Texture& t) { return t.storage_target == kSameTarget ? t.target : t.storage_target; }
 
 inline uint32_t view_layers(const Texture& t) {
     return t.target == abi::PipeTexTarget::k3D ? t.depth : t.layers ? t.layers : t.depth - t.first_layer;
@@ -110,6 +148,7 @@ struct Sampler {
     abi::PipeFilter min = abi::PipeFilter::kNearest, mag = abi::PipeFilter::kLinear;
     abi::PipeMipFilter mip = abi::PipeMipFilter::kLinear;
     float lod_bias = 0.0f, min_lod = -1000.0f, max_lod = 1000.0f;
+    float max_lod_bias = kMaxLodBias; // the sampler's and the shader's bias together are clamped to +-this
     uint32_t max_aniso = 1;
     uint32_t compare = abi::kPipeNone; // PipeCompare for shadow samplers
     float border[4] = {}; // the bits of integers for integer formats and stencil, so any value
@@ -117,9 +156,25 @@ struct Sampler {
     bool cube_faces = false;   // abi::kPipeSamplerCubeFaces
 };
 
+// A level of a texture in a driver layout as the CPU reads it in place, the texels the hardware samples
+// (FbDev::cpu_tex_view). Offsets are in the addressing of the texture's Mem.
+struct TexelView {
+    uint64_t off = 0;   // texel (0, 0) of layer or slice 0
+    uint64_t slice = 0; // bytes between layers or 3D slices
+    uint32_t pitch = 0; // bytes between rows of texels, 0: texels come from texel()
+    uint32_t width = 0, height = 0; // of the level
+    PipeFmt fmt = PipeFmt::kNone;   // as stored, the same for all levels
+    // Texel (x, y) of layer or slice z as RGBA floats, for layouts without rows; ctx is the driver's
+    void (*texel)(const TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) = nullptr;
+    const void* ctx = nullptr;
+    const DepthCodec* codec = nullptr; // a depth target: rows of 32-bit words in this encoding
+    uint32_t depth = 1;                // of the level, for texel() of layouts that interleave its slices
+};
+
 struct TexBinding {
     Texture tex;
     Sampler samp;
+    const TexelView* views = nullptr; // software pipe: one per level of a driver-layout texture
     bool bound() const { return tex.fmt != PipeFmt::kNone; }
 };
 
@@ -237,6 +292,16 @@ struct Raster {
     uint32_t clip_mask = 0; // enabled clip distances
     uint32_t coord_row = abi::kPipeNone; // target row FragCoord.y counts from, kPipeNone: the edge
     uint16_t line_factor = 1, line_pattern = 0xffff; // kPipeSetStipple
+    uint32_t subpixel_bits = 0; // software pipe: polygon, line and point vertices on a card's grid of 2^-bits pixel (1 - 7), 0: 1/256
+    // software pipe, 1: vertices truncated (toward -inf) onto that grid instead of rounded to the nearest point, a
+    // card's convention; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
+    uint32_t snap_floor = 0;
+    // software pipe, 1: aliased line inputs and depth by the major axis coordinate, a card's convention instead of
+    // GL 4.6 equation 14.5; a rig-only knob, libGL, libvk and gpu-srv never set it (docs/sw-pipe.md)
+    uint32_t line_major = 0;
+    // software pipe, 1: aliased lines with both ends 1/256 pixel back along the major axis and the top-left rule on
+    // every edge, the convention of drivers drawing them as triangles of a top-left rasterizer; a rig-only knob
+    uint32_t line_back = 0;
     uint32_t poly_stipple[32] = {};
 };
 
@@ -281,8 +346,13 @@ struct View {
 struct Blit {
     int32_t dst[4] = {}, src[4] = {}; // x0, y0, x1, y1
     Rect clip;
+    Rect cut; // software, w 0: all of clip; else only the pixels of clip within cut are written, sampled as for all of it
     uint32_t mask = abi::kPipeBlitColor;
     abi::PipeFilter filter = abi::PipeFilter::kNearest;
+    // Linear filter between 3D slices: the colour of slice src1, the one after the source, weighted zw in (0, 1); drivers
+    // that do not filter in z are given the nearer slice instead
+    const Surface* src1 = nullptr;
+    float zw = 0;
 };
 inline bool unscaled(const Blit& b) {
     const int64_t w = int64_t{b.dst[2]} - b.dst[0], h = int64_t{b.dst[3]} - b.dst[1];
@@ -349,8 +419,10 @@ struct IndexBuffer {
     Mem mem;
     uint32_t index_bytes = 0; // 0 = unbound
     bool restart = false;
-    uint32_t restart_index = 0xffffffffu;
+    uint32_t restart_index = 0xffffffffu; // equal to the fetched index, not reduced to index_bytes: one larger never restarts
     uint64_t version = 0; // as for VertexBuffer
+    // Restart on and an index of index_bytes can equal restart_index: hardware comparing in the index width is off otherwise
+    bool restart_fits() const { return restart && (index_bytes >= 4 || restart_index >> (8 * index_bytes) == 0); }
 };
 
 // Driver-compiled shader, created by FbDev::pipe_shader_create from a validated module.

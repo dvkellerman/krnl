@@ -48,6 +48,7 @@ public:
     Vec<VInst> code;
     Vec<VReg> regs;
     uint32_t payload_end = 0; // first GRF after the thread payload
+    bool halves = false;      // HF operands: their denormals need cr0.0 bit 10
 
 private:
     const gpu::shader::Module& m;
@@ -63,6 +64,7 @@ private:
     uint32_t push_base = 0, setup_base = 0;
     bool returned = false;
     bool halts = false; // KILL ends the pixel with HALT
+    bool demotes = false; // pixels that are not live may go on
     bool live = false;  // stores are only for the pixels in live_flag
     bool ordered = false; // the next read waits for earlier threads with the same pixels
     // structured flow; RET inside it sets ret_v and masks the lane off through BREAK or guard IFs
@@ -238,6 +240,7 @@ private:
     void msg_header(Opnd msg, Opnd v);
     // Sends mlen GRFs of msg and returns the response of rlen GRFs
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
+    void send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t ex_mlen); // a write with a second payload
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
     void plan_distances();

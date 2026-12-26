@@ -10,6 +10,10 @@
 #include "busses/smbus_host.h"
 #include "../../gpu/core/vec.h"
 
+#ifndef KRNL_VF2_I2C
+#define KRNL_VF2_I2C 0
+#endif
+
 namespace i2c {
 
 using gpu::Vec;
@@ -46,6 +50,7 @@ bool pci_cfg_write8(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint8_t v);
 size_t i801_probe(PciFn& fn, Vec<SmbusHost*>& out);
 size_t piix4_probe(PciFn& fn, Vec<SmbusHost*>& out);
 size_t ali15x3_probe(PciFn& fn, Vec<SmbusHost*>& out);
+size_t probe_dw_i2c_pci(PciFn& fn, Vec<SmbusHost*>& out);
 
 // Add the controllers that are not in out yet: those of /dev/pci that devmgr has bound to this task, and those of ACPI.
 size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
@@ -53,5 +58,9 @@ size_t probe_acpi_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_platform_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_bcm_bsc(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 size_t probe_sunxi_twi(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+size_t probe_apple_i2c(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+#if KRNL_VF2_I2C
+size_t probe_dw_i2c(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+#endif
 
 } // namespace i2c

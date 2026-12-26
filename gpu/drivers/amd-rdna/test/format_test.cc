@@ -21,6 +21,10 @@ void formats() {
     assert(f->cb == 10 && f->number == 0 && f->swap == 0 && f->sel == 0xfac);
     f = format_info(F::kB8G8R8A8Unorm);
     assert(f && f->swap == 1 && f->sel == 0xf2e);
+    // X8B8G8R8: bytes X, B, G, R; red from W (7), green Z (6), blue Y (5), alpha one (1); not a colour target
+    f = format_info(F::kX8B8G8R8Unorm);
+    assert(f && img_format(Isa::kGfx103, *f) == 56 && img_format(Isa::kGfx11, *f) == 42 && f->cb == 0 && f->sel == (7u | 6u << 3 | 5u << 6 | 1u << 9));
+    assert(!format_info(F::kB8G8R8Unorm) && !format_info(F::kB2G3R3Unorm));
     f = format_info(F::kR32G32B32A32Float);
     assert(f && img_format(Isa::kGfx103, *f) == 77 && img_format(Isa::kGfx11, *f) == 63 && f->cb == 14 && f->number == 7);
     f = format_info(F::kB5G6R5Unorm);
@@ -210,12 +214,39 @@ void blending() {
            rop3(abi::PipeLogicOp::kCopyInverted) == 0x33 && rop3(abi::PipeLogicOp::kSet) == 0xff);
 }
 
+// Border colours pass BC_SWIZZLE (image channel X..W takes border channel n) and then DST_SEL, like texels
+void border_swizzle() {
+    static constexpr uint8_t kBc[6][4] = {{0, 1, 2, 3}, {0, 3, 1, 2}, {3, 2, 1, 0}, {3, 0, 1, 2}, {2, 1, 0, 3}, {1, 0, 3, 2}};
+    const float border[4] = {0.125f, 0.25f, 0.5f, 1.0f};
+    int bad = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(F::kCount); ++i) {
+        P::Texture t;
+        t.fmt = static_cast<F>(i), t.width = t.height = 64, t.levels = 1, t.row_align = 256;
+        t.mem = {0, 64ull * 64 * 16};
+        const FormatInfo* f = format_info(t.fmt);
+        ImageView v;
+        const char* why = nullptr;
+        if (!f || P::fmt_info(t.fmt).compressed) continue;
+        assert(image_descriptor(Isa::kGfx103, t, kMc, v, why));
+        const uint32_t bc = v.words[3] >> 25 & 7;
+        if (bc > 5) { ++bad; continue; }
+        for (uint32_t l = 0; l < 4; ++l) {
+            const uint32_t s = f->sel >> (3 * l) & 7;
+            const float got = s >= 4 ? border[kBc[bc][s - 4]] : s == 1 ? 1.0f : 0.0f;
+            const float want = s >= 4 ? border[l] : s == 1 ? 1.0f : 0.0f;
+            if (got != want) ++bad, std::fprintf(stderr, "format %u channel %u: border %g, want %g (BC_SWIZZLE %u)\n", i, l, got, want, bc);
+        }
+    }
+    assert(!bad);
+}
+
 } // namespace
 
 int main() {
     formats();
     images();
     vertices();
+    border_swizzle();
     samplers();
     blending();
     std::puts("format tests passed");

@@ -4,6 +4,7 @@
 
 #include "common/pci_client.h"
 #include "common/ready_files.h"
+#include "crypto/wipe.h"
 #include "net.h"
 #include "wifi/wifi.h"
 
@@ -15,7 +16,7 @@ constexpr uint32_t kReadMs = 1000, kConfigMs = 8000, kUnopenedMs = 60000;
 constexpr size_t kMaxIds = 1u << 16;
 
 enum Class : uint32_t { kTcp = 1, kUdp = 2, kSession = 3 };
-enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords };
+enum Leaf : uint32_t { kClone = 1, kCtl, kData, kListen, kRemote, kLocal, kRecords, kRecords6 };
 
 constexpr uint32_t make_fid(Class c, uint32_t id, uint32_t leaf) { return (c << 24) | (id << 8) | leaf; }
 
@@ -30,9 +31,9 @@ struct TcpDir {
 
 enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
-    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
+    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
-    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan,
+    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers, kIfPort,
 };
 
 struct Entry {
@@ -40,12 +41,14 @@ struct Entry {
     File file;
 };
 constexpr Entry kRootFiles[] = {
-    {"arp", File::kArp}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns}, {"interfaces", File::kInterfaces},
+    {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns},
+    {"firewall", File::kFirewall}, {"interfaces", File::kInterfaces},
     {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"ntp", File::kNtp}, {"ping", File::kPing}, {"ping6", File::kPing6},
     {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
 constexpr Entry kIfFiles[] = {
     {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan},
+    {"peers", File::kIfPeers}, {"port", File::kIfPort},
 };
 
 struct Session { // an open file or directory outside the TCP and UDP conversations
@@ -53,8 +56,10 @@ struct Session { // an open file or directory outside the TCP and UDP conversati
     char name[16]{};  // of the interface
     bool tcp = false; // kConvDir
     bool filled = false;
+    bool refused = false; // the text says why, until the next write
     Text text;
     Capture* capture = nullptr;
+    Port* port = nullptr;
     Query* query = nullptr;
     bool own = false; // the query was started here
 };
@@ -196,7 +201,9 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     if (w.next_is("connect")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc) || !port) return abi::kErrInval;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
-        const int32_t e = tcp_connect(d->c, ip, port, lport, ifc);
+        Ip local;
+        if (w.next_is("local") && (!w.next(&p, &pn) || !parse_ip(p, pn, &local))) return abi::kErrInval;
+        const int32_t e = tcp_connect(d->c, ip, port, lport, ifc, local);
         d->waiting = e == abi::kErrNoEnt && iface_configuring() && waits(r, kConfigMs);
         if (d->waiting) return kPend;
         if (e < 0) return e;
@@ -206,7 +213,7 @@ int32_t tcp_command(Request& r, TcpDir* d) {
     if (w.next_is("announce")) {
         if (!w.next(&p, &pn) || !parse_endpoint(p, pn, &ip, &port, &lport, &ifc)) return abi::kErrInval;
         if (!d->c && !(d->c = tcp_create())) return abi::kErrNoMem;
-        const int32_t e = tcp_listen(d->c, ip, port);
+        const int32_t e = tcp_listen(d->c, ip, port, w.next_is("single-family"));
         return e < 0 ? e : done;
     }
     if (w.next_is("nonblock")) {
@@ -364,7 +371,8 @@ int32_t udp_command(const abi::IpcMsg& m, Udp* u) {
     return done;
 }
 
-// Records of /net/udp/datagram: 1 byte = allow broadcasts, 6 bytes = bind, else address, port, length and payload.
+// datagram / datagram6 use 4 / 16 address bytes, then a big-endian port.
+// Data records append a big-endian length and one payload.
 int32_t write_record(const abi::IpcMsg& m, Udp* u) {
     size_t n = 0;
     auto* d = reinterpret_cast<const uint8_t*>(source(m, &n));
@@ -373,45 +381,46 @@ int32_t write_record(const abi::IpcMsg& m, Udp* u) {
         u->broadcast = d[0] != 0;
         return 1;
     }
-    if (n < 6) return abi::kErrInval;
-    const Ip ip = ip_from(d, true);
-    const uint16_t port = rd_be16(d + 4);
-    if (n == 6) {
+    const bool v4 = u->local.v4();
+    const size_t bytes = u->local.wire_len();
+    if (n < bytes + 2) return abi::kErrInval;
+    const Ip ip = ip_from(d, v4);
+    if (ip.v4() != v4) return abi::kErrInval;
+    const uint16_t port = rd_be16(d + bytes);
+    if (n == bytes + 2) {
         const int32_t e = udp_bind(u, ip, port);
-        return e < 0 ? e : 6;
+        return e < 0 ? e : static_cast<int32_t>(n);
     }
-    if (n < 8 || n - 8 != rd_be16(d + 6)) return abi::kErrInval;
-    const int32_t e = udp_send(u, ip, port, d + 8, n - 8);
+    const size_t header = bytes + 4;
+    if (n < header || n - header != rd_be16(d + bytes + 2)) return abi::kErrInval;
+    const int32_t e = udp_send(u, ip, port, d + header, n - header);
     return e < 0 ? e : static_cast<int32_t>(n);
-}
-
-const Dgram* next_record(Udp* u) {
-    while (u->head && !u->head->src.v4()) udp_pop(u); // the format holds IPv4 only
-    return u->head;
 }
 
 int32_t read_record(const abi::IpcMsg& m, Udp* u) {
     uint8_t* out = payload(m);
     if (!out) return abi::kErrInval;
-    if (m.len == 6) {
-        wr_be32(out, u->local.any() ? 0 : u->local.host4());
-        wr_be16(out + 4, u->lport);
-        return 6;
+    const uint32_t bytes = static_cast<uint32_t>(u->local.wire_len());
+    if (m.len == bytes + 2) {
+        copy_bytes(out, u->local.wire(), bytes);
+        wr_be16(out + bytes, u->lport);
+        return static_cast<int32_t>(m.len);
     }
-    const Dgram* g = next_record(u);
+    const Dgram* g = u->head;
     if (!g) return usr::msg_nonblock(m) ? int32_t{abi::kErrWouldBlock} : 0;
-    if (m.len == 1) { // only asks
+    if (m.len == 1) {
         out[0] = 1;
         return 1;
     }
-    if (m.len < 8) return abi::kErrInval;
-    const uint32_t n = g->len < m.len - 8 ? g->len : m.len - 8;
-    wr_be32(out, g->src.host4());
-    wr_be16(out + 4, g->port);
-    wr_be16(out + 6, static_cast<uint16_t>(n));
-    copy_bytes(out + 8, g->data, n);
+    const uint32_t header = bytes + 4;
+    if (m.len < header) return abi::kErrInval;
+    const uint32_t n = g->len < m.len - header ? g->len : m.len - header;
+    copy_bytes(out, g->src.wire(), bytes);
+    wr_be16(out + bytes, g->port);
+    wr_be16(out + bytes + 2, static_cast<uint16_t>(n));
+    copy_bytes(out + header, g->data, n);
     udp_pop(u);
-    return static_cast<int32_t>(8 + n);
+    return static_cast<int32_t>(header + n);
 }
 
 int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
@@ -424,7 +433,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
         return abi::kErrOk;
     }
     if (m.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-        if (leaf == kRecords) return write_record(m, u);
+        if (leaf == kRecords || leaf == kRecords6) return write_record(m, u);
         if (leaf == kCtl) return udp_command(m, u);
         if (leaf != kData) return abi::kErrPerm;
         size_t n = 0;
@@ -435,6 +444,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
     Text t;
     switch (leaf) {
     case kRecords:
+    case kRecords6:
         return read_record(m, u);
     case kData: {
         if (!m.len) return u->head || u->refused ? 1 : 0;
@@ -474,8 +484,8 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi"};
-    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge", "vlan"};
+    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
         t.str(" mac ").mac(i->mac).str(" driver ").str(i->nic->name);
@@ -486,7 +496,23 @@ void status_text(Iface* i, Text& t) {
         }
         if (i->nic->bus == NicBus::kUsb) t.str(" usb ").num(i->nic->unit);
     }
+    if (i->kind == IfKind::kBridge) t.str(" mac ").mac(i->mac);
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
+    if (i->parent) t.str("  vlan ").num(i->vid).str(" parent ").str(i->parent->name).str(" mac ").mac(i->mac).str("\n");
+    bridge_text(i, t);
+
+    if (i->bond && i->bond->lacp) lacp_status(i, t);
+    else if (i->bond) {
+        t.str("  active ").str(i->bond->selected ? i->bond->selected->name : "none").str(" ports");
+        for (Iface* port : i->bond->ports) t.str(" ").str(port->name);
+        t.str("\n");
+    }
+    if (i->bond_master) t.str("  member of ").str(i->bond_master->name).str("\n");
+    if (i->restore_mac) t.str("  mac reset pending\n");
+    if (i->link && i->nic && i->nic->link_mode) {
+        const LinkMode mode = i->nic->link_mode(i->nic);
+        if (mode.mbps) t.str("  speed ").num(mode.mbps).str(mode.full_duplex ? " Mbps full\n" : " Mbps half\n");
+    }
     if (i->promisc_readers) t.str("  promisc readers ").num(i->promisc_readers).str("\n");
     if (i->restore_filter) t.str("  promisc reset pending\n");
     for (const IfAddr& a : i->addrs) {
@@ -494,7 +520,7 @@ void status_text(Iface* i, Text& t) {
         if (a.expires) t.str(" expires ").num(due(a.until) ? 0 : (a.until - g_now) / 1000u);
         t.str("\n");
     }
-    if (i->nic) {
+    if (i->ether()) {
         t.str("  dhcp ");
         dhcp_text(i, t);
         t.str("\n");
@@ -505,11 +531,12 @@ void status_text(Iface* i, Text& t) {
         for (const Ip& s : i->dns) t.str(" ").ip(s);
         t.str("\n");
     }
+    if (i->dropped) t.str("  dropped ").num(i->dropped).str("\n");
     t.str("  rx ").num(i->rx_frames).str(" frames ").num(i->rx_bytes).str(" bytes, tx ").num(i->tx_frames).str(" frames ");
     t.num(i->tx_bytes).str(" bytes");
-    if (i->nic) t.str(", overflows ").num(i->nic->rx_overflows);
+    if (i->nic && !i->bond) t.str(", overflows ").num(i->nic->rx_overflows);
     t.str("\n");
-    if (i->nic) {
+    if (i->nic && !i->bond) {
         t.str("  irq ").num(i->nic->irq_id).str(" wakeups ").num(i->nic->irq_wakeups).str(" missed ").num(i->nic->irq_timeouts);
         t.str(i->nic->irq_wait_broken ? " polled\n" : "\n");
     }
@@ -590,24 +617,47 @@ void wifi_status_text(Iface* i, Text& t) {
      .str("rx_mgmt=").num(st.rx_mgmt).str("\n")
      .str("tx_crypto_err=").num(st.tx_crypto_err).str("\n")
      .str("rx_crypto_err=").num(st.rx_crypto_err).str("\n");
+    if (st.rx_crypto_err) {
+        t.str("rx_group_ok=").num(st.rx_group_ok).str("\n");
+        t.str("rx_replay_group=").num(st.rx_group_pn).str(" replay_unicast=").num(st.rx_unicast_pn)
+         .str(" invalid_group=").num(st.rx_group_invalid).str(" invalid_unicast=").num(st.rx_unicast_invalid).str("\n");
+    }
     if (st.hw_diag[0]) t.str("hw_diag=").str(st.hw_diag).str("\n");
 }
 
 void listing(const Session* s, Text& t) {
+    // Directory reads use NUL separators, including between numbered conversations.
+    auto entry = [&](const char* name) -> Text& {
+        if (t.v.size()) t.bytes("\0", 1);
+        return t.str(name);
+    };
     if (s->file == File::kRoot) {
-        for (const Entry& e : kRootFiles) t.str(e.name).str(" ");
-        for (const Iface* i : g_ifaces) t.str(i->name).str("/ ");
-        t.str("tcp/ udp/");
+        for (const Entry& e : kRootFiles) entry(e.name);
+        for (const Iface* i : g_ifaces) entry(i->name).str("/");
+        entry("tcp/");
+        entry("udp/");
     } else if (s->file == File::kIfDir) {
         const Iface* i = iface_named(s->name, usr::cstr_len(s->name));
-        t.str(i && i->kind == IfKind::kWifi ? "addr capture ctl scan status" : "addr capture ctl status");
+        entry("addr");
+        entry("capture");
+        entry("ctl");
+        if (i && i->tunnel) entry("peers");
+        if (i && i->allows_ports()) entry("port");
+        if (i && i->kind == IfKind::kWifi) entry("scan");
+        entry("status");
     } else if (s->file == File::kConvDir) {
-        t.str(s->tcp ? "ctl data listen local remote" : "ctl data local remote");
+        entry("ctl");
+        entry("data");
+        if (s->tcp) entry("listen");
+        entry("local");
+        entry("remote");
     } else {
         const bool tcp = s->file == File::kTcpDir;
-        t.str(tcp ? "clone" : "clone datagram");
+        entry("clone");
+        if (!tcp) { entry("datagram"); entry("datagram6"); }
         const size_t n = tcp ? g_tcp.size() : g_udp.size();
-        for (size_t k = 0; k < n; ++k) if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.str(" ").num(k).str("/");
+        for (size_t k = 0; k < n; ++k)
+            if (tcp ? g_tcp[k] != nullptr : g_udp[k] != nullptr) t.bytes("\0", 1).num(k).str("/");
     }
 }
 
@@ -643,7 +693,7 @@ int32_t fill(Request& r, Session* s) {
         break;
     case File::kDhcp:
         t.str("dhcp=");
-        if (!i || !i->nic) t.str("loopback ");
+        if (!i || i->loopback()) t.str("loopback ");
         else if (dhcp_bound(i)) t.str("OK(lease) ");
         else dhcp_text(i, t), t.str(" ");
         summary_text(t);
@@ -661,6 +711,12 @@ int32_t fill(Request& r, Session* s) {
     case File::kStats:
         ip_text(t);
         break;
+    case File::kFirewall:
+        fw_text(t);
+        break;
+    case File::kConnections:
+        fw_connections(t);
+        break;
     case File::kInterfaces:
         for (Iface* k : g_ifaces) status_text(k, t);
         break;
@@ -677,6 +733,10 @@ int32_t fill(Request& r, Session* s) {
     case File::kIfScan:
         if (!i) return abi::kErrNoEnt;
         scan_text(i, t);
+        break;
+    case File::kIfPeers:
+        if (!i || !i->tunnel) return abi::kErrNoEnt;
+        wg_text(i, t);
         break;
     default:
         listing(s, t);
@@ -708,23 +768,55 @@ int32_t route_command(Words& w) {
         if (!w.next(&p, &n)) return abi::kErrInval;
         if (is_via ? !parse_ip(p, n, &via) : is_dev ? !(ifc = iface_named(p, n)) : !is_metric || !parse_num(p, n, kForever - 1, &metric)) return abi::kErrInval;
     }
+    if (ifc && ifc->bond_master) return abi::kErrBusy;
     if (!add) return route_del(dst, bits, ifc, via.any() ? nullptr : &via) ? abi::kErrOk : abi::kErrNoEnt;
     if (!via.any()) {
         if (via.v4() != dst.v4()) return abi::kErrInval;
         Hop hop; // the gateway has to be a neighbour
-        if (!route_find(via, Ip{}, ifc, &hop) || !hop.ifc->nic || !(hop.next == via)) return abi::kErrInval;
+        if (!route_find(via, Ip{}, ifc, &hop) || hop.ifc->loopback() || !(hop.next == via)) return abi::kErrInval;
         ifc = hop.ifc;
     }
-    if (!ifc || !ifc->nic) return abi::kErrInval;
+    if (!ifc || ifc->loopback()) return abi::kErrInval;
     return route_add(dst, bits, via, ifc, metric == kForever ? ifc->metric() : metric, Origin::kStatic, kForever) ? abi::kErrOk : abi::kErrNoMem;
 }
 
 int32_t net_command(Words& w) {
     const char* p;
     size_t n;
+    if (w.next_is("vlan")) return vlan_command(w);
     if (w.next_is("scan")) {
-        scan_nics();
+        if (w.next(&p, &n)) {
+            if (n != 7 || p[2] != ':' || p[5] != '.') return abi::kErrInval;
+            scan_nics(p);
+        } else scan_nics();
         return abi::kErrOk;
+    }
+    if (w.next_is("wg")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        if (add) return wg_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->tunnel && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("bridge")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        if (add) return bridge_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->kind == IfKind::kBridge && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("bond")) {
+        const bool create = w.next_is("create");
+        if (!create && !w.next_is("destroy")) return abi::kErrInval;
+        if (!w.next(&p, &n)) return abi::kErrInval;
+        const bool lacp = create && w.next_is("802.3ad");
+        if (create && !lacp && !w.next_is("active-backup")) return abi::kErrInval;
+        const char* extra;
+        size_t len;
+        if (w.next(&extra, &len)) return abi::kErrInval;
+        if (create) return bond_create(p, n, lacp);
+        Iface* i = iface_named(p, n);
+        return i && i->bond && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
     }
     if (w.next_is("detach")) {
         Iface* i = w.next(&p, &n) ? iface_named(p, n) : nullptr;
@@ -881,15 +973,68 @@ int32_t wifi_command(Iface* i, Words& w) {
 
 int32_t iface_command(Iface* i, Words& w) {
     if (!i) return abi::kErrNoEnt;
-    if (!i->nic) return abi::kErrPerm;
+    if (i->loopback()) return abi::kErrPerm;
+    if (i->bond_master) return abi::kErrBusy;
+    if (i->bond && i->bond->lacp) {
+        const bool hash = w.next_is("hash");
+        if (hash || w.next_is("minlinks")) {
+            const char* value;
+            size_t len;
+            if (!w.next(&value, &len)) return abi::kErrInval;
+            const char* extra;
+            size_t n;
+            if (w.next(&extra, &n)) return abi::kErrInval;
+            if (i->up) return abi::kErrBusy;
+            if (hash) {
+                if (word_is(value, len, "layer2")) i->bond->hash = BondHash::kLayer2;
+                else if (word_is(value, len, "layer2+3")) i->bond->hash = BondHash::kLayer23;
+                else if (word_is(value, len, "layer3+4")) i->bond->hash = BondHash::kLayer34;
+                else return abi::kErrInval;
+            } else {
+                uint32_t count;
+                if (!parse_num(value, len, 65535, &count) || !count) return abi::kErrInval;
+                i->bond->min_links = count;
+            }
+            return abi::kErrOk;
+        }
+        const bool rate = w.next_is("lacprate");
+        if (rate || w.next_is("lacp")) {
+            const bool value = w.next_is(rate ? "fast" : "passive");
+            if (!value && !w.next_is(rate ? "slow" : "active")) return abi::kErrInval;
+            const char* extra;
+            size_t len;
+            if (w.next(&extra, &len)) return abi::kErrInval;
+            if (i->up) return abi::kErrBusy;
+            (rate ? i->bond->fast : i->bond->passive) = value;
+            return abi::kErrOk;
+        }
+    }
+    if (i->bond) {
+        const bool add = w.next_is("addport");
+        if (add || w.next_is("delport")) {
+            const char* name;
+            size_t len;
+            if (!w.next(&name, &len)) return abi::kErrInval;
+            Iface* port = iface_named(name, len);
+            if (w.next(&name, &len)) return abi::kErrInval;
+            return bond_port(i, port, add);
+        }
+    }
     const char* p;
     size_t n;
     Ip ip;
     uint8_t bits = 0;
     uint32_t v = 0;
-    if (w.next_is("up")) iface_set_up(i, true);
+    if (i->tunnel && w.next_is("up")) return wg_set_up(i, true);
+    else if (i->tunnel && w.next_is("down")) return wg_set_up(i, false);
+    else if (w.next_is("up")) iface_set_up(i, true);
     else if (w.next_is("down")) iface_set_up(i, false);
-    else if (w.next_is("dhcp")) {
+    else if (w.next_is("master")) { // the bridge whose wire this interface is, or none
+        if (!w.next(&p, &n)) return abi::kErrInval;
+        if (word_is(p, n, "none")) return bridge_leave(i), abi::kErrOk;
+        Iface* const sw = iface_named(p, n);
+        return sw ? bridge_join(i, sw) : static_cast<int32_t>(abi::kErrNoEnt);
+    } else if (i->ether() && w.next_is("dhcp")) {
         i->use_dhcp = true;
         if (i->online()) dhcp_start(i);
     } else if (w.next_is("static")) {
@@ -900,7 +1045,9 @@ int32_t iface_command(Iface* i, Words& w) {
         return iface_add_addr(i, ip, bits, Origin::kStatic, kForever) ? abi::kErrOk : abi::kErrNoMem;
     } else if (w.next_is("del")) {
         if (!w.next(&p, &n) || !parse_prefix(p, n, &ip, &bits)) return abi::kErrInval;
-        if (iface_of(ip) != i) return abi::kErrNoEnt;
+        bool has = false;
+        for (const IfAddr& a : i->addrs) if (a.ip == ip) { has = true; break; }
+        if (!has) return abi::kErrNoEnt;
         iface_del_addr(i, ip);
     } else if (w.next_is("dns")) {
         i->static_dns.clear();
@@ -910,7 +1057,7 @@ int32_t iface_command(Iface* i, Words& w) {
         i->mtu4 = v;
         i->mtu6 = v < 1280 ? 1280 : v;
     } else {
-        return wifi_command(i, w);
+        return i->tunnel ? wg_command(i, w) : wifi_command(i, w);
     }
     return abi::kErrOk;
 }
@@ -918,9 +1065,26 @@ int32_t iface_command(Iface* i, Words& w) {
 bool is_query(File f) { return f >= File::kPing && f <= File::kTftp; }
 size_t query_index(File f) { return static_cast<size_t>(f) - static_cast<size_t>(File::kPing); }
 
+// Replaces the rules. After an error the text of the open file tells the line.
+int32_t firewall_write(const abi::IpcMsg& m, Session* s) {
+    usr::ClientShmWindow whole{0};
+    size_t n = m.len;
+    const bool large = m.shm_id && uint64_t{m.shm_offset} + n > usr::kClientShmWindow;
+    const char* text = large ? whole.map(g_ring, m.shm_id, m.shm_offset, m.len) : source(m, &n);
+    if (large && text) text += m.shm_offset;
+    s->text.v.clear();
+    int32_t e = abi::kErrInval;
+    if (m.file_offset) s->text.str("all rules have to come in one write\n");
+    else if (text) e = fw_load(text, n, s->text);
+    if (whole.id) (void)usr::shm_unmap(g_ring, whole.id);
+    s->filled = s->refused = e < 0;
+    return e < 0 ? e : static_cast<int32_t>(n);
+}
+
 int32_t session_write(Request& r, Session* s) {
     const abi::IpcMsg& m = r.msg;
     size_t n = 0;
+    if (s->file == File::kFirewall) return firewall_write(m, s);
     if (is_query(s->file)) {
         if (!r.taken) {
             const char* cmd = source(m, &n);
@@ -969,7 +1133,7 @@ int32_t session_read(Request& r, Session* s) {
         }
         return n;
     }
-    if (!m.file_offset && s->filled && !r.started) s->filled = false, s->text.v.clear(); // a new look from the start
+    if (!m.file_offset && s->filled && !r.started && !s->refused) s->filled = false, s->text.v.clear(); // a new look from the start
     if (!s->filled)
         if (const int32_t e = fill(r, s); e < 0) return e;
     return reply_text(m, s->text.v.data(), s->text.v.size(), m.file_offset);
@@ -980,25 +1144,28 @@ int32_t session_file(Request& r, uint32_t id) {
     if (!s) return abi::kErrBadFd;
     switch (static_cast<abi::OpCode>(r.msg.op)) {
     case abi::OpCode::kRead: {
-        if (!s->capture) return session_read(r, s);
+        if (!s->capture && !s->port) return session_read(r, s);
         const abi::IpcMsg& m = r.msg;
         if (!m.len) return 0;
-        const uint32_t events = capture_events(s->capture);
+        const uint32_t events = s->port ? port_events(s->port) : capture_events(s->capture);
         if (!(events & abi::kPollIn)) {
             if (events & abi::kPollHup) return 0;
             return usr::msg_nonblock(m) ? abi::kErrWouldBlock : kPend;
         }
         uint8_t* dst = payload(m);
-        return dst ? capture_read(s->capture, dst, m.len) : abi::kErrInval;
+        if (!dst) return abi::kErrInval;
+        return s->port ? port_read(s->port, dst, m.len) : capture_read(s->capture, dst, m.len);
     }
     case abi::OpCode::kWrite: {
-        if (!s->capture) return session_write(r, s);
+        if (!s->capture && !s->port) return session_write(r, s);
         size_t n = 0;
         const char* cmd = source(r.msg, &n);
+        if (s->port) return cmd ? port_write(s->port, reinterpret_cast<const uint8_t*>(cmd), n) : abi::kErrInval;
         return cmd ? capture_configure(s->capture, cmd, n) : abi::kErrInval;
     }
     case abi::OpCode::kClose:
         if (s->capture) capture_close(s->capture);
+        if (s->port) port_close(s->port);
         query_unref(s->query);
         destroy(s);
         g_sessions[id] = nullptr;
@@ -1035,6 +1202,7 @@ bool lookup(const char* p, size_t n, Name* out) {
         out->text = false;
         out->cls = tcp ? kTcp : kUdp;
         out->leaf = word_is(rest, rn, "clone") ? kClone : !tcp && word_is(rest, rn, "datagram") ? kRecords : 0;
+        if (!tcp && word_is(rest, rn, "datagram6")) out->leaf = kRecords6;
         if (out->leaf) return true;
         size_t k = 0;
         while (k < rn && rest[k] != '/') ++k;
@@ -1064,6 +1232,8 @@ int32_t open_clone(Class cls, uint32_t leaf) {
         id = new_tcp(tcp_create());
         if (id >= 0) g_tcp[static_cast<uint32_t>(id)]->open = 1u << leaf, g_tcp[static_cast<uint32_t>(id)]->in_use = true;
     } else if (Udp* u = udp_create()) {
+        u->records = leaf == kRecords || leaf == kRecords6;
+        if (leaf == kRecords) u->local = ip4(0);
         id = take_slot(g_udp, u);
         if (id < 0) udp_free(u);
         else u->open = 1u << leaf;
@@ -1076,16 +1246,16 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl;
-        if (m.client_uid && (f.file == File::kIfCapture || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall;
+        if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
         if (id < 0) {
             destroy(s);
             return abi::kErrNoMem;
         }
-        if (f.file == File::kIfCapture) {
-            const int32_t err = capture_open(f.ifc, &s->capture);
+        if (f.file == File::kIfCapture || f.file == File::kIfPort) {
+            const int32_t err = f.file == File::kIfPort ? port_open(f.ifc, &s->port) : capture_open(f.ifc, &s->capture);
             if (err < 0) {
                 g_sessions[id] = nullptr;
                 destroy(s);
@@ -1097,7 +1267,7 @@ int32_t open_file(const abi::IpcMsg& m) {
         if (f.ifc) __builtin_memcpy(s->name, f.ifc->name, sizeof(s->name));
         return static_cast<int32_t>(make_fid(kSession, static_cast<uint32_t>(id), 1));
     }
-    if (f.leaf == kClone || f.leaf == kRecords) return open_clone(f.cls, f.leaf);
+    if (f.leaf == kClone || f.leaf == kRecords || f.leaf == kRecords6) return open_clone(f.cls, f.leaf);
     if (f.cls == kTcp) {
         g_tcp[f.id]->open |= 1u << f.leaf;
         g_tcp[f.id]->in_use |= f.leaf == kData;
@@ -1135,11 +1305,12 @@ uint32_t events_of(uint32_t /*endpoint*/, uint32_t fid) {
     case kUdp: {
         Udp* u = slot(g_udp, id);
         if (!u) return abi::kPollHup;
-        if (leaf == kRecords ? !next_record(u) : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
+        if ((leaf == kRecords || leaf == kRecords6) ? !u->head : leaf == kData && !u->head && !u->refused) events = abi::kPollOut;
         return events;
     }
     case kSession: {
         const Session* s = slot(g_sessions, id);
+        if (s && s->port) return port_events(s->port);
         if (s && s->capture) return capture_events(s->capture);
         return !s ? uint32_t{abi::kPollHup} : s->query && !query_done(s->query) ? 0u : events;
     }
@@ -1156,12 +1327,12 @@ void answer(const abi::IpcMsg& m, int32_t status) {
 }
 
 bool files_init() {
-    static constexpr char kPath[] = "/net";
+    static constexpr char kPath[] = "/dev/net";
     return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
                                                 abi::kServePrefix | abi::kServePoll, 0)) >= 0;
 }
 
-void files_message(const abi::IpcMsg& msg) {
+void files_message(abi::IpcMsg& msg) {
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) return g_polled.add(g_ring, msg, events_of(0, msg.fid));
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) { // nobody waits for this file any more
         size_t k = 0;
@@ -1171,6 +1342,10 @@ void files_message(const abi::IpcMsg& msg) {
     }
     Request r{msg, 0, 0, false};
     const int32_t status = handle(r);
+    if (status != kPend && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && msg.fid >> 24 == kSession) { // may be a key
+        crypto::wipe(r.msg.data, sizeof(r.msg.data));
+        crypto::wipe(msg.data, sizeof(msg.data));
+    }
     if (status != kPend) answer(msg, status);
     else if (!g_waiting.push(r)) answer(msg, abi::kErrNoMem);
 }

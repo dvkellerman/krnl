@@ -27,7 +27,7 @@ struct AhciPrdtEntry {
 };
 
 constexpr uint32_t kLinkEvents = (1u << 16) | (1u << 26); // PxSERR.DIAG.N and X
-constexpr size_t kAhciMaxPrdt = 16;
+constexpr size_t kAhciMaxPrdt = 64; // 256 KiB of single pages, the largest request of a client
 
 struct AhciCmdTable {
     uint8_t cfis[64];
@@ -67,7 +67,7 @@ inline void a_w32(uintptr_t addr, uint32_t v) {
 // DMA page layout inside 8 KiB contiguous allocation:
 //   0x0000..0x03FF: Command List (1 KiB, 1024-byte aligned)
 //   0x0400..0x04FF: Received FIS (256 B, 256-byte aligned)
-//   0x0800..0x08FF: Command Table 0 (256 B, 128-byte aligned)
+//   0x0800..0x0C7F: Command Table 0 (128-byte aligned)
 //   0x1000..0x1FFF: 4 KiB bounce buffer for non-direct sector I/O
 constexpr uint32_t kClbOff    = 0x0000;
 constexpr uint32_t kFbOff     = 0x0400;
@@ -245,7 +245,7 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     uint32_t total_bytes = 0;
     for (size_t i = 0; i < seg_count; ++i) {
         if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > 4194304u) return false;
-        if (total_bytes > 131072u - segs[i].byte_len) return false;
+        if (total_bytes > 0xFFFFu * 512u - segs[i].byte_len) return false;
         total_bytes += segs[i].byte_len;
     }
     if (total_bytes == 0 || (total_bytes & 511u) != 0) return false;
@@ -440,9 +440,12 @@ AhciDev* ahci_activate(AhciDev& d, abi::IoRing& ring) {
 // TRIM belongs to the current disk. Never inherit it from the previous occupant.
 void ahci_identify(AhciDev& d, abi::IoRing& ring) {
     d.base.discard = nullptr;
+    d.base.sectors = 0;
     const SgSeg id_seg{d.dma_pa + kBounceOff, 512u};
     if (!ahci_command(&d, ring, 0xECu, false, 0, 0, &id_seg, 1u)) return;
     const auto* idw = reinterpret_cast<const volatile uint16_t*>(d.dma_va + kBounceOff);
+    const bool lba48 = abi::le16_to_cpu(idw[83]) & (1u << 10);
+    for (uint32_t i = lba48 ? 4 : 2; i-- > 0;) d.base.sectors = d.base.sectors << 16 | abi::le16_to_cpu(idw[(lba48 ? 100 : 60) + i]);
     if (abi::le16_to_cpu(idw[169]) & 1u) d.base.discard = ahci_discard;
 }
 
@@ -459,7 +462,7 @@ bool ahci_attach(abi::IoRing& ring, AhciDev& d, bool active, bool is_atapi) {
     }
     if (active) ahci_identify(d, ring);
     d.base.name = "ahci-sata";
-    d.base.max_dma_bytes = 65536u;
+    d.base.max_dma_bytes = kAhciMaxPrdt * 4096u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.started = active;

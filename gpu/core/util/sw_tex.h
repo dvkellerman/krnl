@@ -43,10 +43,12 @@ struct TexUnit {
     TexFetchFn fetch;
     TexQuadFn quad;      // null if lanes have to be sampled one by one
     TexFetchIFn fetch_i; // integer formats only, sampled without filtering
+    void* jit_tex[2][2]; // cached detail::jit_rop::Tex2dFn[rect][linear]
+    const pipe::TexelView* views; // of a driver layout, per level
     TexLevel lv[kTexMaxLevels];
 };
 
-// Per-stage sampling state; units are set up lazily from the bindings on first use in a draw.
+// Per-stage sampling state; units are set up lazily from the bindings on first use in a draw, by any worker thread.
 struct TexStage {
     const uint8_t* vram;
     uint64_t vram_size;
@@ -57,5 +59,8 @@ struct TexStage {
 
 void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const pipe::TexBinding* binds);
 void tex_sample(void* stage, const shader::interp::TexReq& req); // shader::interp::TexFn
+// A texel at p (little-endian bytes) as RGBA floats, for pipe::TexelView::texel; of compressed formats p is the 4x4
+// block and i the texel in it, x + 4 y. False: a format software does not sample
+bool texel_unpack(abi::PipeFmt f, const uint8_t* p, float out[4], uint32_t i = 0);
 
 } // namespace gpu::sw

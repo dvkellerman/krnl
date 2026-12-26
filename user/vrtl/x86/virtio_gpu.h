@@ -1,0 +1,90 @@
+// vrtl: the VirtIO GPU without 3D: the guest's pictures in a window, with its keyboard and mouse
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "board.h"
+#include "hw/virtio_gpu.h"
+#include "virtio_input.h"
+#include "window.h"
+
+#include <unordered_map>
+
+namespace vrtl {
+
+class Machine;
+
+// One screen. A thread carries out the requests and shows what the guest has flushed, up to 60 times a second.
+class VirtioGpu : public VirtioDevice {
+public:
+    VirtioGpu(Vm& vm, const char* title);
+    static bool possible(Vm& vm) { return Window::possible(vm.ring()); }
+    // Where the events of the window go: the machine ends when the window is closed.
+    void connect(Machine& machine, VirtioInput& input) { _machine = &machine, _input = &input; }
+    void connect(Board& board, VirtioInput& input) { _board = &board, _input = &input; }
+
+private:
+    static constexpr uint32_t kWidth = 1024, kHeight = 768, kMaxSide = 8192;
+    static constexpr size_t kMaxResources = 256, kMaxPixelBytes = 128u << 20;
+    static constexpr uint64_t kFrameNs = 1'000'000'000 / 60;
+
+    struct Resource {
+        uint32_t format = 0, width = 0, height = 0;
+        std::vector<uint32_t> pixels{}; // 0xAARRGGBB
+        std::vector<hw::VgpuMemEntry> backing{};
+    };
+    struct Cursor {
+        bool shown = false;
+        uint32_t x = 0, y = 0, hot_x = 0, hot_y = 0;
+        std::vector<uint32_t> pixels{}; // kVgpuCursorSize squared
+    };
+
+    void start() override { (void)_thread.start<VirtioGpu, &VirtioGpu::work>(*this); }
+    void notify(uint32_t /*queue*/) override { _work.signal(); }
+    void reset() override;
+    const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
+    void config_write(uint32_t at, uint32_t size, uint32_t v) override;
+
+    void work();
+    bool take(uint32_t queue, Chain& chain);
+    void give(uint32_t queue, const Chain& chain, size_t written);
+    uint32_t control(const Chain& chain, Chain& answer, size_t& written);
+    uint32_t create(const hw::VgpuResourceCreate2d& c);
+    uint32_t attach(const Chain& chain);
+    uint32_t transfer(const hw::VgpuTransferToHost2d& t);
+    uint32_t set_scanout(const hw::VgpuSetScanout& s);
+    void cursor(const Chain& chain);
+    bool read_backing(const Resource& r, uint64_t at, void* to, size_t n);
+    Resource* resource(uint32_t id);
+    void mark_dirty(uint32_t y0, uint32_t y1);
+    void mark_dirty_all() { _dirty = true, _dirty_all = true; }
+    void show();
+    void events();
+
+    hw::VgpuConfig _config{0, 0, 1, 0};
+    uint32_t _disp_w = kWidth, _disp_h = kHeight;
+    abi::IoRing _ring; // of the thread
+    Thread _thread;
+    Event _work;
+    Mutex _mutex; // while the thread works
+    Window _window;
+    Machine* _machine = nullptr;
+    Board* _board = nullptr;
+    VirtioInput* _input = nullptr;
+    std::unordered_map<uint32_t, Resource> _resources;
+    size_t _pixel_bytes = 0;
+    uint32_t _scanout = 0; // the resource it shows, 0: none
+    hw::VgpuRect _view{};
+    Cursor _cursor;
+    Picture _picture;
+    bool _dirty = false, _dirty_all = true;
+    uint32_t _dirty_y0 = ~0u, _dirty_y1 = 0;
+    uint32_t _last_cur_y0 = 0, _last_cur_y1 = 0;
+    bool _last_cur_shown = false;
+    uint64_t _next_frame = 0;
+    int32_t _pointer[2] = {-1, -1}; // where it was in the window
+    std::vector<uint32_t> _row;
+};
+
+} // namespace vrtl

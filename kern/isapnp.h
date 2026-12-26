@@ -8,6 +8,10 @@
 #include <stdint.h>
 
 #include "abi/isa.h"
+#include "hw/i8042.h"
+#include "hw/i8254.h"
+#include "hw/mc146818.h"
+#include "hw/uart16550.h"
 
 namespace kern::isa {
 
@@ -410,28 +414,49 @@ inline bool probe_ne2000(uint16_t base) {
     return (cr2 & 0x3Fu) == 0x21u;
 }
 
+inline bool probe_parport_spp(uint16_t base) {
+    outb(static_cast<uint16_t>(base + 2u), 0x0Cu); // nINIT | SELECT_IN, forward mode
+    outb(base, 0xAAu);
+    io_delay();
+    const uint8_t r1 = inb(base);
+    outb(base, 0x55u);
+    io_delay();
+    const uint8_t r2 = inb(base);
+    if (r1 == 0xAAu && r2 == 0x55u) {
+        outb(base, 0x00u);
+        return true;
+    }
+    return false;
+}
+
 inline size_t enumerate_isa_bus(abi::IsaDevice* out_devs, size_t max_devs, uint16_t* out_rd_port = nullptr) {
     size_t count = 0;
     const uint16_t rd_port = enumerate_isapnp(out_devs, max_devs, count);
     if (out_rd_port) *out_rd_port = rd_port;
 
     // Legacy non-PnP ISA devices (probed safely).
-    if (probe_uart_16550(0x3F8u)) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0501", 0x3F8u, 8u, 4u, abi::kIsaNoDma, "ns16550a-uart");
+    if (probe_uart_16550(hw::kCom1)) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0501", hw::kCom1, hw::kUartRegs, 4u, abi::kIsaNoDma, "ns16550a-uart");
     }
-    if (probe_uart_16550(0x2F8u)) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0501", 0x2F8u, 8u, 3u, abi::kIsaNoDma, "ns16550a-uart");
+    if (probe_uart_16550(hw::kCom2)) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0501", hw::kCom2, hw::kUartRegs, 3u, abi::kIsaNoDma, "ns16550a-uart");
     }
-    if (inb(0x379u) != 0xFFu) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0400", 0x378u, 3u, 7u, abi::kIsaNoDma, "lpt-parallel");
+    static constexpr uint16_t kLptPorts[3] = {0x378u, 0x278u, 0x3BCu};
+    for (uint16_t lpt : kLptPorts) {
+        if (probe_parport_spp(lpt)) {
+            add_legacy_dev(out_devs, max_devs, count, "PNP0400", lpt, 3u,
+                           lpt == 0x278u ? 5u : 7u, abi::kIsaNoDma, "lpt-parallel");
+            break;
+        }
     }
-    if (inb(0x64u) != 0xFFu) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0303", 0x60u, 5u, 1u, abi::kIsaNoDma, "i8042-ps2");
+    if (inb(hw::kPs2Stat) != 0xFFu) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0303", hw::kPs2Data, 5u, 1u, abi::kIsaNoDma, "i8042-ps2");
     }
     // Standard PC PIT 8254 & MC146818 RTC.
-    add_legacy_dev(out_devs, max_devs, count, "PNP0100", 0x40u, 4u, 0u, abi::kIsaNoDma, "pit-8254");
-    add_legacy_dev(out_devs, max_devs, count, "PNP0B00", 0x70u, 2u, 8u, abi::kIsaNoDma, "mc146818-rtc");
-    if (inb(0x3F4u) != 0xFFu) {
+    add_legacy_dev(out_devs, max_devs, count, "PNP0100", hw::kPitCh0, 4u, 0u, abi::kIsaNoDma, "pit-8254");
+    add_legacy_dev(out_devs, max_devs, count, "PNP0B00", hw::kCmosIndex, 2u, 8u, abi::kIsaNoDma, "mc146818-rtc");
+    outb(hw::kCmosIndex, hw::kCmosFloppy);
+    if (inb(hw::kCmosData) != 0 && inb(0x3F4u) != 0xFFu) { // a controller with a drive
         add_legacy_dev(out_devs, max_devs, count, "PNP0700", 0x3F0u, 8u, 6u, 2u, "fdc-82077");
     }
     if (inb(0x3CCu) != 0xFFu || inb(0x3DAu) != 0xFFu) {

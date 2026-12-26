@@ -25,6 +25,8 @@
 .global hal_wrmsr_insn
 .global hal_vm86_enter
 .global hal_vm86_return
+.global hal_vmx_vmenter
+.global hal_vmx_vmexit_entry
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -300,9 +302,78 @@ hal_wrmsr_insn:
     ret
 
 /*
- * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot)
- * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot.
- * Saves host callee-saved regs + ESP, switches CR3, enters VM86 via IRET.
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched), as on x86_64: the registers are the low halves of
+ * 8-byte slots. False if the entry fails.
+ */
+hal_vmx_vmenter:
+    push %ebp
+    push %ebx
+    push %esi
+    push %edi
+    pushl 20(%esp)        /* 0(%esp): regs */
+    mov $0x6C14, %eax     /* VMCS_HOST_RSP */
+    vmwrite %esp, %eax
+
+    mov (%esp), %ecx
+    cmpl $0, 28(%esp)     /* launched; the MOVs keep the flags */
+    mov 0x00(%ecx), %eax
+    mov 0x08(%ecx), %ebx
+    mov 0x18(%ecx), %edx
+    mov 0x20(%ecx), %esi
+    mov 0x28(%ecx), %edi
+    mov 0x30(%ecx), %ebp
+    mov 0x10(%ecx), %ecx
+    jz .Lvmx_launch
+    vmresume
+    jmp .Lvmx_fail
+.Lvmx_launch:
+    vmlaunch
+.Lvmx_fail:
+    pop %ecx
+    xor %eax, %eax
+    jmp .Lvmx_return
+
+hal_vmx_vmexit_entry:
+    xchg %ecx, (%esp)     /* ecx = regs, 0(%esp) = guest ecx */
+    mov %eax, 0x00(%ecx)
+    mov %ebx, 0x08(%ecx)
+    mov %edx, 0x18(%ecx)
+    mov %esi, 0x20(%ecx)
+    mov %edi, 0x28(%ecx)
+    mov %ebp, 0x30(%ecx)
+    popl 0x10(%ecx)
+    /* 32-entry RSB fill to mitigate Spectre-RSB on VM-exit */
+    mov $16, %eax
+90:
+    call 92f
+91:
+    pause
+    lfence
+    jmp 91b
+92:
+    call 94f
+93:
+    pause
+    lfence
+    jmp 93b
+94:
+    add $8, %esp
+    dec %eax
+    jnz 90b
+    xor %ecx, %ecx
+    xor %edx, %edx
+    mov $1, %eax
+.Lvmx_return:
+    pop %edi
+    pop %esi
+    pop %ebx
+    pop %ebp
+    ret
+
+/*
+ * Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot, uint32_t espfix_ss)
+ * cdecl: 4(%esp)=regs, 8(%esp)=vm_cr3, 12(%esp)=host_esp_slot, 16(%esp)=espfix_ss.
+ * Saves host callee-saved regs + ESP, switches CR3, enters VM86/ring-3 via IRET.
  * Vm86EntryRegs layout (dwords):
  *   0:eax, 4:ebx, 8:ecx, 12:edx, 16:esi, 20:edi, 24:ebp,
  *   28:eip, 32:cs, 36:eflags, 40:esp, 44:ss, 48:es, 52:ds, 56:fs, 60:gs
@@ -317,8 +388,12 @@ hal_vm86_enter:
     mov 24(%esp), %eax    /* regs */
     mov 28(%esp), %ecx    /* vm_cr3 */
     mov 32(%esp), %edx    /* host_esp_slot */
+    mov 36(%esp), %esi    /* espfix_ss (0 or kGdtEspFix*8) */
     mov %esp, (%edx)      /* save host_esp for hal_vm86_return */
     mov %ecx, %cr3        /* switch to VM page directory */
+
+    testl $0x20000, 36(%eax)
+    jz .Lvm_ring3
 
     /* Push 9-dword hardware VM86 iret frame */
     pushl 60(%eax)        /* gs */
@@ -338,6 +413,46 @@ hal_vm86_enter:
     mov 20(%eax), %edi
     mov 24(%eax), %ebp
     mov 0(%eax), %eax
+    iret
+
+.Lvm_ring3:               /* protected mode: vm_can_enter() has checked the selectors */
+    testl %esi, %esi
+    jnz .Lvm_ring3_espfix
+    pushl 44(%eax)        /* ss */
+    pushl 40(%eax)        /* esp */
+    pushl 36(%eax)        /* eflags */
+    pushl 32(%eax)        /* cs */
+    pushl 28(%eax)        /* eip */
+    mov 48(%eax), %es
+    mov 56(%eax), %fs
+    mov 60(%eax), %gs
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    pushl 52(%eax)        /* ds */
+    mov 0(%eax), %eax
+    pop %ds
+    iret
+
+.Lvm_ring3_espfix:        /* 16-bit ring-3 SS: IRET from kGdtEspFix:0x200 so ESP[31:16] == 0 */
+    pushl %esi            /* kGdtEspFix * 8 */
+    pushl 52(%eax)        /* guest ds */
+    mov 48(%eax), %es
+    mov 56(%eax), %fs
+    mov 60(%eax), %gs
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    mov 0(%eax), %eax
+    pop %ds
+    pop %ss
+    mov $0x200, %esp
     iret
 
 /* [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame) */
@@ -419,3 +534,48 @@ hal_ap_trampoline_start:
     .word (.Lap_gdt_end - .Lap_gdt - 1)
     .long (0x8000 + (.Lap_gdt - hal_ap_trampoline_start))
 hal_ap_trampoline_end:
+
+/*
+ * kexec, copied to a page mapped at its physical address and entered there:
+ * ebx = this page, esi = payload, ecx = its bytes, edx = entry, edi = Multiboot information
+ */
+.global hal_reboot_start, hal_reboot_end
+hal_reboot_start:
+    cli
+    cld
+    lea 4096(%ebx), %esp
+    lea (.Lreboot_gdt - hal_reboot_start)(%ebx), %eax
+    mov %eax, (.Lreboot_gdtr - hal_reboot_start + 2)(%ebx)
+    lgdt (.Lreboot_gdtr - hal_reboot_start)(%ebx)
+    pushl $0x08
+    lea (.Lreboot_flat - hal_reboot_start)(%ebx), %eax
+    push %eax
+    lret
+.Lreboot_flat:
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ax, %ss
+    mov %cr0, %eax
+    and $0x7FFAFFF1, %eax         /* PG, AM, WP, TS, EM and MP off */
+    mov %eax, %cr0
+    xor %eax, %eax
+    mov %eax, %cr3
+    /* eax is 0: the features of CR4 are for paging and tasks, _start sets PSE */
+    mov %eax, %cr4
+    mov %edi, %ebx
+    mov $0x00100000, %edi         /* below the source, so a forward copy may overlap it */
+    add $3, %ecx
+    shr $2, %ecx
+    rep movsl
+    mov $0x2BADB002, %eax         /* Multiboot 1 magic */
+    jmp *%edx
+.align 8
+.Lreboot_gdt:
+    .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+.Lreboot_gdtr:
+    .word 23
+    .long 0
+hal_reboot_end:

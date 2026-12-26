@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
-//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Inet scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc net/wifi/crypto.cc -o /tmp/test-bt && /tmp/test-bt
+//   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Iinclude scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc -o objs/test-bt && objs/test-bt
 
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
@@ -11,6 +11,7 @@
 #include "bt/core/l2cap.h"
 #include "bt/core/sdp.h"
 #include "bt/core/smp.h"
+#include "bt/core/bond_store.h"
 #include "bt/drivers/btmtk.h"
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/aptx.h"
@@ -614,6 +615,16 @@ void test_security_classic_and_ble_smp() {
     }, &pair_cb_ok);
 
     tr.tx_acls.clear();
+    uint8_t fill = 0; // 0: no random numbers yet
+    CHECK(!smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
+    smp.set_random([](void* ctx, uint8_t* out, size_t len) {
+        const uint8_t first = *static_cast<uint8_t*>(ctx);
+        for (size_t i = 0; first && i < len; ++i) out[i] = static_cast<uint8_t>(first + i);
+        return first != 0;
+    }, &fill);
+    CHECK(!smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
+    CHECK(smp.le_state() == bt::SmpManager::LePairState::kIdle && tr.tx_acls.empty());
+    fill = 0x31;
     CHECK(smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
     CHECK(smp.le_state() == bt::SmpManager::LePairState::kWaitPairingRsp);
 
@@ -649,6 +660,7 @@ void test_security_classic_and_ble_smp() {
     std::vector<uint8_t> mrand_pdu;
     CHECK(extract_last_tx_l2cap(tr, bt::kCidSmp, mrand_pdu));
     CHECK(mrand_pdu.size() == 17 && mrand_pdu[0] == bt::kSmpPairingRandom);
+    CHECK(mrand_pdu.size() == 17 && mrand_pdu[1] == 0x31 && mrand_pdu[16] == 0x40);
 
     // Responder sends Srand
     std::vector<uint8_t> srand_pdu = {bt::kSmpPairingRandom};
@@ -1753,14 +1765,171 @@ void test_btmtk_driver() {
     CHECK(mock.chunk_flags.empty());
 }
 
+void test_xbox_pad() {
+    bt::XboxPad pad{};
+    // Classic HIDP interrupt packet captured with both sticks at rest.
+    uint8_t data[] = {0xa1, 1, 0x2e, 0x80, 0x2f, 0x7d, 0x4e, 0x82, 0xfd, 0x80,
+                      0, 0, 0, 0, 0, 0, 0};
+    CHECK(pad.receive(data, sizeof(data)));
+    CHECK(pad.x1 == 0x802e && pad.y1 == 0x7d2f);
+    CHECK(pad.x2 == 0x824e && pad.y2 == 0x80fd);
+    CHECK(!pad.buttons && !pad.hat && !pad.lt && !pad.rt);
+    CHECK(!pad.receive(nullptr, sizeof(data)));
+    for (size_t n = 0; n < sizeof(data); ++n) CHECK(!pad.receive(data, n));
+    const uint8_t battery[] = {0xa1, 4, 0x87};
+    CHECK(!pad.receive(battery, sizeof(battery)));
+    data[0] = 0xa2;
+    CHECK(!pad.receive(data, sizeof(data)));
+    data[0] = 0xa1;
+    data[1] = 2;
+    CHECK(!pad.receive(data, sizeof(data)));
+    CHECK(pad.reports == 1 && pad.x1 == 0x802e);
+    data[1] = 1;
+    for (unsigned button = 1; button <= 0x20; button <<= 1) {
+        data[15] = button;
+        CHECK(pad.receive(data, sizeof(data)) && pad.buttons == button);
+    }
+    data[15] = 0;
+    data[14] = 1;
+    CHECK(pad.receive(data, sizeof(data)) && pad.hat == 1 && pad.buttons == 0);
+    const uint8_t stick[] = {0xa1, 1, 0xaa, 0x85, 0xd8, 0x7e, 0x85, 0x3d, 0, 0,
+                             0, 0, 0, 0, 0, 0, 0};
+    CHECK(pad.receive(stick, sizeof(stick)));
+    CHECK(pad.x2 == 15749 && pad.y2 == 0 && pad.hat == 0);
+    uint8_t extended[19] = {0xa1, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0,
+                            0xff, 3, 0, 2, 8, 1, 2, 1};
+    CHECK(!pad.receive(extended, sizeof(extended)));
+    CHECK(pad.receive(extended, 18));
+    CHECK(pad.lt == 1023 && pad.rt == 512 && pad.y1 == 65535);
+    CHECK(pad.buttons == 0x10201 && pad.hat == 8);
+    CHECK(pad.receive(stick, sizeof(stick)) && pad.buttons == 0 && pad.lt == 0 && pad.rt == 0);
+}
+
 } // namespace
+void test_bond_store() {
+    bt::BdAddr local{{1}}, other{{2}}, peer{{3}}, restored{};
+    bt::SmpManager smp{}, fresh{};
+    bt::SmpManager::Bond b{};
+    b.addr = peer;
+    b.key[15] = 42;
+    CHECK(smp.store_bond(b));
+    b.is_le = true;
+    b.rand[7] = 37;
+    b.ediv = 0xabcd;
+    CHECK(smp.store_bond(b));
+    bt::BondStore file{};
+    auto profile = bt::BondStore::None;
+    auto n = file.encode(smp, local, peer, bt::BondStore::Hid);
+    CHECK(!file.decode(n - 1, fresh, local, restored, profile));
+    CHECK(!file.decode(n, fresh, other, restored, profile));
+    file.bytes[bt::BondStore::header + bt::BondStore::record] = 0;
+    CHECK(!file.decode(n, fresh, local, restored, profile));
+    CHECK(fresh.bond_count() == 0);
+    file.bytes[bt::BondStore::header + bt::BondStore::record] = 1;
+    CHECK(file.decode(n, fresh, local, restored, profile));
+    CHECK(profile == bt::BondStore::Hid && restored == peer);
+    auto* le = fresh.find_bond(peer, true);
+    auto* classic = fresh.find_bond(peer, false);
+    CHECK(le && le->rand[7] == 37 && le->ediv == 0xabcd);
+    CHECK(classic && classic->key[15] == 42);
+    MockHciTransport tr;
+    bt::Hci hci(&tr);
+    init_hci(tr, hci);
+    bt::ClassicReconnect rc{restored, profile};
+    rc.listen(hci, fresh);
+    CHECK(rc.listening && rc.allow(fresh, peer) && !rc.allow(fresh, other));
+    auto* scan = tr.last_cmd(bt::kHciOpWriteScanEnable);
+    CHECK(scan && scan->size() == 4 && scan->back() == 2);
+    struct Context { bt::ClassicReconnect& rc; bt::SmpManager& smp; } ctx{rc, fresh};
+    bt::Hci::Callbacks callbacks{};
+    callbacks.ctx = &ctx;
+    callbacks.allow_incoming = [](void* raw, const bt::BdAddr& addr) {
+        auto* ctx = static_cast<Context*>(raw);
+        return ctx->rc.allow(ctx->smp, addr);
+    };
+    hci.set_callbacks(callbacks);
+    for (auto addr : {other, peer}) {
+        std::vector<uint8_t> evt{bt::kHciEvtConnRequest, 10};
+        evt.insert(evt.end(), addr.b, addr.b + 6);
+        evt.insert(evt.end(), {0, 0, 0, 1});
+        tr.rx_events.push_back(evt);
+        hci.poll(90);
+        CHECK(tr.last_cmd(addr == peer ? bt::kHciOpAcceptConnectionReq : bt::kHciOpRejectConnectionReq));
+        if (addr == peer) {
+            const auto* accept = tr.last_cmd(bt::kHciOpAcceptConnectionReq);
+            CHECK(accept && accept->size() == 10 && accept->back() == 0);
+        }
+    }
+    inject_classic_conn(tr, hci, 0, peer);
+    auto* c = hci.find_connection(0);
+    CHECK(c && rc.connected(hci, fresh, *c));
+    CHECK(tr.last_cmd(bt::kHciOpSetConnEncryption));
+    bt::L2cap channels(&hci);
+    bt::L2capCallbacks listener{};
+    listener.ctx = &hci;
+    listener.accept = [](void* ctx, uint16_t handle, uint16_t) {
+        auto* link = static_cast<bt::Hci*>(ctx)->find_connection(handle);
+        return link && link->encrypted && handle == 0;
+    };
+    CHECK(channels.register_psm(bt::kPsmHidCtrl, listener));
+    const uint8_t request[] = {8,0, 1,0, bt::kL2capConnReq,1, 4,0, 0x11,0, 0x42,0};
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(!channels.find_channel(bt::L2cap::kBaseDynCid));
+    CHECK(!rc.ready(hci, fresh));
+    tr.rx_events.push_back({bt::kHciEvtEncryptionChange, 4, 0, 0, 0, 1});
+    hci.poll(120);
+    CHECK(rc.ready(hci, fresh));
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(channels.find_channel(bt::L2cap::kBaseDynCid));
+    channels.on_acl_rx(0, request, sizeof(request));
+    CHECK(!channels.find_channel(bt::L2cap::kBaseDynCid + 1));
+    CHECK(!rc.ready(hci, fresh));
+    CHECK(fresh.remove_bond(peer));
+    rc.listen(hci, fresh);
+    CHECK(!rc.listening && !rc.allow(fresh, peer));
+    n = file.encode(fresh, local, peer, profile);
+    smp.clear_bonds();
+    CHECK(file.decode(n, smp, local, restored, profile));
+    CHECK(!smp.bond_count() && profile == bt::BondStore::None);
+}
+
+
+static void test_classic_pairing_sequence() {
+    MockHciTransport tr;
+    bt::Hci hci(&tr);
+    init_hci(tr, hci);
+    constexpr uint16_t handle = 0x0100;
+    const bt::BdAddr pad = {{1, 2, 3, 4, 5, 6}};
+    inject_classic_conn(tr, hci, handle, pad);
+    CHECK(hci.pair_classic(handle));
+    CHECK(tr.has_cmd(bt::kHciOpAuthenticationRequested));
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+
+    // A failure releases the pending request and leaves the link unencrypted.
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0x05, 0, 1});
+    hci.poll(100);
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+    CHECK(hci.pair_classic(handle));
+
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0, 1, 1});
+    hci.poll(100);
+    CHECK(!tr.has_cmd(bt::kHciOpSetConnEncryption));
+    tr.rx_events.push_back({bt::kHciEvtAuthenticationComplete, 3, 0, 0, 1});
+    hci.poll(100);
+    CHECK(tr.has_cmd(bt::kHciOpSetConnEncryption));
+    const auto& cmd = tr.tx_cmds.back();
+    CHECK(cmd.size() == 6 && rd_le16(cmd.data() + 3) == handle && cmd[5] == 1);
+}
 
 int main() {
+    test_bond_store();
     test_hci_init_and_discovery();
+    test_classic_pairing_sequence();
     test_l2cap_and_acl_frag();
     test_security_classic_and_ble_smp();
     test_sdp_and_gatt();
     test_hid_classic_and_hogp();
+    test_xbox_pad();
     test_sbc_and_a2dp();
     test_aptx_codec();
     test_a2dp_multi_sep_aptx();

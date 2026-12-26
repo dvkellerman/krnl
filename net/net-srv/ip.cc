@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "net.h"
+#include "firewall.h"
 
 namespace net {
 
@@ -11,7 +11,6 @@ bool g_forward = false;
 namespace {
 
 constexpr size_t kHdr4 = 20, kHdr6 = 40, kFragHdr = 8;
-constexpr uint8_t kNextHop = 0, kNextRouting = 43, kNextFrag = 44, kNextNone = 59, kNextDest = 60;
 constexpr uint32_t kReassemblyMs = 30000;
 constexpr size_t kMaxReassembly = 4u * 1024u * 1024u >> (sizeof(void*) == 4 ? 3 : 0);
 
@@ -53,8 +52,16 @@ void header6(uint8_t* p, const Ip& src, const Ip& dst, uint8_t proto, size_t pay
     __builtin_memcpy(p + 24, dst.b, 16);
 }
 
+// Both transmit buffers reserve a writable Ethernet header before the IP packet.
+BondFlow datagram_flow(const Iface* ifc, uint8_t* pkt, size_t len, bool forwarded) {
+    const Iface* lower = ifc->parent ? ifc->parent : ifc;
+    if (!lower->bond || lower->bond->hash != BondHash::kLayer34) return {};
+    wr_be16(pkt - 2, (pkt[0] >> 4) == 4 ? 0x0800 : 0x86dd);
+    return {bond_flow(BondHash::kLayer34, pkt - kEthHdr, len + kEthHdr, forwarded, ifc->vid), true};
+}
+
 // Sends an IPv4 packet in pieces; `pkt` keeps its own offset and flags, as when it was a fragment already.
-bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu) {
+bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
     const size_t hl = (pkt[0] & 15u) * 4u;
     const uint16_t field = rd_be16(pkt + 6);
     const size_t step = (mtu - hl) & ~size_t{7};
@@ -68,12 +75,12 @@ bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_
         const uint16_t more = at + n < len ? 0x2000u : field & 0x2000u;
         wr_be16(out + 6, static_cast<uint16_t>(((field & 0x1FFFu) + (at - hl) / 8u) | more));
         seal4(out);
-        ok &= link_output(ifc, next, out, hl + n);
+        ok &= link_output(ifc, next, out, hl + n, flow);
     }
     return ok;
 }
 
-bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu) {
+bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
     const size_t step = (mtu - kHdr6 - kFragHdr) & ~size_t{7};
     uint8_t* out = g_frag_tx + kEthHdr;
     const uint32_t ident = ++g_ident6;
@@ -88,7 +95,7 @@ bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_
         wr_be16(out + kHdr6 + 2, static_cast<uint16_t>((at - kHdr6) | (at + n < len ? 1u : 0u)));
         wr_be32(out + kHdr6 + 4, ident);
         copy_bytes(out + kHdr6 + kFragHdr, pkt + at, n);
-        ok &= link_output(ifc, next, out, kHdr6 + kFragHdr + n);
+        ok &= link_output(ifc, next, out, kHdr6 + kFragHdr + n, flow);
     }
     return ok;
 }
@@ -126,7 +133,7 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
     size_t i = 0;
     for (; i < g_parts.size(); ++i) {
         const Reassembly* r = g_parts[i];
-        if (r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
+        if (r->ifc == rx.ifc && r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
     }
     if (i == g_parts.size()) {
         Reassembly* n = make<Reassembly>();
@@ -213,7 +220,7 @@ void echo_reply(const Rx& rx, const uint8_t* m, size_t len) {
 
 void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
     const bool v4 = rx.src.v4();
-    if (len < 8 || csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len))) return;
+    if (len < 8 || (!rx.csum_ok && csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len)))) return;
     const uint8_t type = m[0], code = m[1];
     if (type == (v4 ? 8 : 128)) return echo_reply(rx, m, len);
     if (type == (v4 ? 0 : 129)) return query_echo(rx, rd_be16(m + 4), rd_be16(m + 6));
@@ -230,6 +237,7 @@ void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
 }
 
 void deliver(const Rx& rx, const uint8_t* d, size_t len) {
+    if (g_firewall && !rx.ifc->loopback() && !fw_in(rx, d, len)) [[unlikely]] return;
     ++g_stats.delivered;
     if (rx.proto == kProtoTcp) return rx.group ? void() : tcp_input(rx, d, len);
     if (rx.proto == kProtoUdp) return udp_input(rx, d, len);
@@ -239,16 +247,8 @@ void deliver(const Rx& rx, const uint8_t* d, size_t len) {
 
 // --- Forwarding ---
 
-void forward(const Rx& rx) {
-    if (!g_forward || rx.group || !rx.ifc->nic) return;
-    if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
-        rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
+void relay(const Rx& rx, const Hop& hop) {
     if (rx.ttl <= 1) return icmp_error(rx, IcmpErr::kExpired);
-    Hop hop;
-    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || !hop.ifc->nic) {
-        ++g_stats.no_route;
-        return icmp_error(rx, IcmpErr::kNoRoute);
-    }
     const bool v4 = rx.src.v4();
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (rx.pkt_len > mtu && (!v4 || (rx.pkt[6] & 0x40u))) return icmp_error(rx, IcmpErr::kTooBig, static_cast<uint32_t>(mtu));
@@ -261,31 +261,64 @@ void forward(const Rx& rx) {
         --p[7];
     }
     ++g_stats.forwarded;
-    if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu);
-    else (void)link_output(hop.ifc, hop.next, p, rx.pkt_len);
+    const BondFlow flow = datagram_flow(hop.ifc, p, rx.pkt_len, true);
+    if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu, flow);
+    else (void)link_output(hop.ifc, hop.next, p, rx.pkt_len, flow);
+}
+
+Rx rx_of(Iface* ifc, const uint8_t* p, size_t len) {
+    const bool v4 = (p[0] >> 4) == 4;
+    return Rx{ifc, ip_from(v4 ? p + 12 : p + 8, v4), ip_from(v4 ? p + 16 : p + 24, v4), v4 ? p[9] : p[6], v4 ? p[8] : p[7], false, p, len};
+}
+
+void forward(const Rx& rx) {
+    if (!g_forward || rx.group || rx.ifc->loopback()) return;
+    if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
+        rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
+    Hop hop;
+    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || hop.ifc->loopback()) {
+        ++g_stats.no_route;
+        return icmp_error(rx, IcmpErr::kNoRoute);
+    }
+    if (!g_firewall) [[likely]] return relay(rx, hop);
+    if (!fw_forward(rx, hop)) return;
+    relay(rx, hop);
+    for (Packet* p = fw_released(); p;) {
+        Packet* next = p->next;
+        const Rx later = rx_of(rx.ifc, p->frame + kEthHdr, p->len);
+        if (fw_forward(later, hop)) relay(later, hop);
+        usr::free(p);
+        p = next;
+    }
 }
 
 bool for_us(const Iface* ifc, const Ip& dst) {
-    if (!ifc->nic) return true;
+    if (ifc->loopback()) return true;
     if (dst.loopback()) return false;
-    return dst.multicast() || iface_of(dst) || link_broadcast(ifc, dst);
+    if (dst.multicast() || link_broadcast(ifc, dst)) return true;
+    const Iface* owner = iface_of(dst);
+    if (!owner || owner == ifc) return owner != nullptr;
+    if (!ifc->parent && !owner->parent) return true;
+    // Multiple VLANs may share an EUI-64 link-local address.
+    for (const IfAddr& a : ifc->addrs) if (a.ip == dst) return true;
+    return false;
 }
 
-void input4(Iface* ifc, const uint8_t* p, size_t len, bool group) {
+void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) {
     const size_t hl = (p[0] & 15u) * 4u;
     const size_t total = len >= kHdr4 ? rd_be16(p + 2) : 0;
     if (hl < kHdr4 || total < hl || total > len || csum_end(csum_add(0, p, hl))) {
         ++g_stats.malformed;
         return;
     }
-    Rx rx{ifc, ip_from(p + 12, true), ip_from(p + 16, true), p[9], p[8], group, p, total};
-    if (ifc->nic && (rx.src.loopback() || rx.src.multicast() || rx.src.broadcast())) return;
+    Rx rx{ifc, ip_from(p + 12, true), ip_from(p + 16, true), p[9], p[8], group, p, total, csum_ok};
+    if (!ifc->loopback() && (rx.src.loopback() || rx.src.multicast() || rx.src.broadcast())) return;
     const uint8_t* d = p + hl;
     const size_t n = total - hl;
     const uint16_t frag = rd_be16(p + 6);
     // Offers of a DHCP server reach the client before the interface has an address.
-    if (ifc->nic && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
-        if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
+    if (ifc->ether() && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
+        if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || rx.csum_ok || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
             dhcp_input(ifc, d + 8, rd_be16(d + 4) - 8u);
         return;
     }
@@ -295,20 +328,21 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group) {
     deliver(rx, d, n);
 }
 
-void input6(Iface* ifc, const uint8_t* p, size_t len, bool group) {
+void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) {
     const size_t payload = len >= kHdr6 ? rd_be16(p + 4) : 0;
     if (len < kHdr6 || kHdr6 + payload > len) {
         ++g_stats.malformed;
         return;
     }
-    if (ifc->nic) ++ifc->rx6;
-    Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload};
-    if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (ifc->nic && rx.src.loopback())) return;
+    if (!ifc->loopback()) ++ifc->rx6;
+    Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload, csum_ok};
+    if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (!ifc->loopback() && rx.src.loopback())) return;
     if (!for_us(ifc, rx.dst)) return forward(rx);
     rx.group = rx.dst.multicast();
     const uint8_t* d = p + kHdr6;
     size_t n = payload;
     while (rx.proto == kNextHop || rx.proto == kNextRouting || rx.proto == kNextDest || rx.proto == kNextFrag) {
+        rx.csum_ok = false;
         if (n < 8) return;
         const uint8_t next = d[0];
         if (rx.proto == kNextFrag) {
@@ -332,26 +366,60 @@ void input6(Iface* ifc, const uint8_t* p, size_t len, bool group) {
 uint8_t* tx_l4(bool v4) { return g_tx + kEthHdr + (v4 ? kHdr4 : kHdr6); }
 
 bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t ttl, bool dont_fragment) {
+    return ip_output_at(hop, dst, proto, tx_l4(dst.v4()), len, ttl, dont_fragment);
+}
+
+bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, size_t len, uint8_t ttl, bool dont_fragment) {
     const bool v4 = dst.v4();
-    uint8_t* p = g_tx + kEthHdr;
+    uint8_t* p = l4 - (v4 ? kHdr4 : kHdr6);
     const size_t total = (v4 ? kHdr4 : kHdr6) + len;
     if (total > 65535u) return false;
     if (v4) header4(p, hop.src, dst, proto, total, ttl, dont_fragment ? 0 : ++g_ident, dont_fragment ? 0x4000 : 0);
     else header6(p, hop.src, dst, proto, len, ttl);
+    if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, total, total)) [[unlikely]] return false;
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (total <= mtu) return link_output(hop.ifc, hop.next, p, total);
     if (dont_fragment) return false;
-    return v4 ? fragment4(hop.ifc, hop.next, p, total, mtu) : fragment6(hop.ifc, hop.next, p, total, mtu);
+    const BondFlow flow = datagram_flow(hop.ifc, p, total, false);
+    return v4 ? fragment4(hop.ifc, hop.next, p, total, mtu, flow) : fragment6(hop.ifc, hop.next, p, total, mtu, flow);
 }
 
-void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group) {
+bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
+                   const uint8_t* l4_hdr, size_t l4_hdr_len,
+                   const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                   uint8_t ttl, bool dont_fragment, const TxOffload* offload) {
+    const bool v4 = dst.v4();
+    const size_t ip_hl = v4 ? kHdr4 : kHdr6;
+    const size_t l4_total = l4_hdr_len + len1 + len2;
+    const size_t total = ip_hl + l4_total;
+    if (total > 65535u || l4_hdr_len > 64u) return false;
+    const bool is_tso = offload && (offload->flags & TxOffload::kTso) != 0u;
+    const size_t mtu = hop.ifc->ip_mtu(v4);
+    if (!is_tso && total > mtu) {
+        if (dont_fragment || offload) return false;
+        uint8_t* d = tx_l4(v4);
+        copy_bytes(d, l4_hdr, l4_hdr_len);
+        if (len1) copy_bytes(d + l4_hdr_len, p1, len1);
+        if (len2) copy_bytes(d + l4_hdr_len + len1, p2, len2);
+        return ip_output(hop, dst, proto, l4_total, ttl, false);
+    }
+    alignas(8) uint8_t hdr[kEthHdr + kHdr6 + 64];
+    uint8_t* p = hdr + kEthHdr;
+    if (v4) header4(p, hop.src, dst, proto, total, ttl, is_tso || !dont_fragment ? ++g_ident : 0, dont_fragment ? 0x4000 : 0);
+    else header6(p, hop.src, dst, proto, l4_total, ttl);
+    copy_bytes(p + ip_hl, l4_hdr, l4_hdr_len);
+    if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, ip_hl + l4_hdr_len, total)) [[unlikely]] return false;
+    return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload);
+}
+
+void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_ok) {
     ++g_stats.received;
     if (!len) return;
-    if ((pkt[0] >> 4) == 4) input4(ifc, pkt, len, group);
-    else if ((pkt[0] >> 4) == 6) input6(ifc, pkt, len, group);
+    if ((pkt[0] >> 4) == 4) input4(ifc, pkt, len, group, csum_ok);
+    else if ((pkt[0] >> 4) == 6) input6(ifc, pkt, len, group, csum_ok);
 }
 
-void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu) {
+void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu, bool control) {
     const bool v4 = rx.src.v4();
     if (rx.group || rx.src.any() || rx.src.multicast() || rx.src.broadcast() || !rx.pkt_len) return;
     if (v4 && (rd_be16(rx.pkt + 6) & 0x1FFFu)) return;
@@ -362,7 +430,8 @@ void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu) {
         if (v4 ? t != 8 && t != 0 : t < 128) return;
     }
     Hop hop;
-    if (!route_find(rx.src, iface_of(rx.dst) ? rx.dst : Ip{}, nullptr, &hop) || !icmp_allowed()) return;
+    if (!route_find(rx.src, iface_of(rx.dst) ? rx.dst : Ip{}, rx.src.link_local() ? rx.ifc : nullptr, &hop) || !icmp_allowed()) return;
+    hop.control = control;
     struct Code { uint8_t t4, c4, t6, c6; };
     static constexpr Code kCodes[] = {{3, 0, 1, 0}, {3, 1, 1, 3}, {3, 3, 1, 4}, {3, 4, 2, 0}, {11, 0, 3, 0}, {11, 1, 3, 1}, {3, 13, 1, 1}, {3, 2, 4, 1}};
     const Code c = kCodes[static_cast<size_t>(err)];
@@ -389,9 +458,7 @@ void icmp_echo(const Hop& hop, const Ip& dst, uint16_t id, uint16_t seq) {
 }
 
 void ip_undeliverable(const uint8_t* pkt, size_t len) {
-    const bool v4 = (pkt[0] >> 4) == 4;
-    const Rx rx{g_ifaces[0], ip_from(v4 ? pkt + 12 : pkt + 8, v4), ip_from(v4 ? pkt + 16 : pkt + 24, v4),
-                v4 ? pkt[9] : pkt[6], 64, false, pkt, len};
+    const Rx rx = rx_of(g_ifaces[0], pkt, len);
     if (iface_of(rx.src)) error_input(rx, IcmpErr::kNoHost, 0, pkt, len);
     else icmp_error(rx, IcmpErr::kNoHost);
 }
@@ -407,7 +474,8 @@ void ip_timers() {
             wake_at(r->until);
             continue;
         }
-        if (r->first.size()) icmp_error(Rx{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()}, IcmpErr::kReassembly);
+        // With rules nobody has decided about this datagram, so its sender hears nothing.
+        if (r->first.size() && !g_firewall) icmp_error(Rx{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()}, IcmpErr::kReassembly);
         drop_part(i);
     }
 }

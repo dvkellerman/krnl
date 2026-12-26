@@ -5,7 +5,9 @@
 #include "mock_kernel.h"
 #include "soft_card.h"
 #include "core/shader/fmath.h"
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 
 namespace P = gpu::pipe;
@@ -29,10 +31,10 @@ static uint32_t rnd(uint32_t n) {
 static bool one_in(uint32_t n) { return !rnd(n); }
 static float frnd(float a, float b) { return a + (b - a) * static_cast<float>(rnd(1u << 20)) / float{1u << 20}; }
 
-static int g_pass, g_fail;
+static int g_pass, g_fail; // counted atomically: the server thread checks its batches
 static bool check(bool ok, const char* fmt, ...) {
-    if (ok) return ++g_pass, true;
-    if (++g_fail <= 40) {
+    if (ok) return ++std::atomic_ref<int>(g_pass), true;
+    if (++std::atomic_ref<int>(g_fail) <= 40) {
         va_list ap;
         va_start(ap, fmt);
         printf("FAIL "), vprintf(fmt, ap), printf("\n");
@@ -43,8 +45,8 @@ static bool check(bool ok, const char* fmt, ...) {
 
 // --- the card ---
 
-constexpr size_t kVram = 48u << 20;
-static std::vector<uint32_t> g_vram(kVram / 4);
+constexpr size_t kVram = 48u << 20, kScratch = 4u << 20; // behind video memory: linear copies of tiled surfaces
+static std::vector<uint32_t> g_vram((kVram + kScratch) / 4);
 static fb::FbDev g_card;
 static bool g_record, g_raster = true, g_line_batches = false; // draws under test make no points
 static std::vector<float> g_verts; // batches of recorded draws
@@ -58,7 +60,9 @@ static bool card_batch(const P::State& st, const fb::tnl::Batch& b) {
         const fb::tnl::Vertex& v = b.vertex(i);
         const P::Surface& to = st.color[0];
         const float g = (b.fill ? fb::tnl::kGuard : g_line_batches ? fb::tnl::kLineReach : fb::tnl::kPointReach) + 0.01f;
-        if (!(v.x >= -g && v.y >= -g && v.x <= static_cast<float>(to.width) + g && v.y <= static_cast<float>(to.height) + g))
+        const float lo = std::max(-g, g_card.tnl_coord_min - 0.01f), hx = std::min(static_cast<float>(to.width) + g, g_card.tnl_coord_max + 0.01f),
+                    hy = std::min(static_cast<float>(to.height) + g, g_card.tnl_coord_max + 0.01f);
+        if (!(v.x >= lo && v.y >= lo && v.x <= hx && v.y <= hy))
             return check(false, "vertex %g %g outside of the range of its kind", v.x, v.y);
         if (!std::isfinite(v.x) || !std::isfinite(v.y) || !(v.z >= 0 && v.z <= 1) || !(v.rhw > 0)) return check(false, "vertex %g %g %g %g", v.x, v.y, v.z, v.rhw);
         for (uint32_t u = 0; u < b.units; ++u)
@@ -147,12 +151,100 @@ static std::string vertex_glsl(const P::Fixed& f, const P::Raster& rs, uint32_t 
     return s + "}\n";
 }
 
+// FIXED_HIGH=1: the upper third of the memory is GPU-only, for the driver-layout textures
+static const bool g_high_heap = getenv("FIXED_HIGH") != nullptr;
+static constexpr uint64_t kHighStart = kVram / 3 * 2;
+
+static bool card_high_write(fb::FbDev*, uint64_t off, const void* src, uint32_t n) {
+    if (off < kHighStart || off > kVram || n > kVram - off) return false;
+    auto* p = reinterpret_cast<uint8_t*>(g_vram.data()) + off;
+    src ? (void)memcpy(p, src, n) : (void)memset(p, 0, n);
+    return true;
+}
+static bool card_high_read(fb::FbDev*, uint64_t off, void* dst, uint32_t n) {
+    if (off < kHighStart || off > kVram || n > kVram - off) return false;
+    memcpy(dst, reinterpret_cast<const uint8_t*>(g_vram.data()) + off, n);
+    return true;
+}
+
+// FIXED_KEYED=1: the card places the driver-layout textures in its upper third; gpu-srv sees only keys outside VRAM
+static const bool g_keyed = getenv("FIXED_KEYED") != nullptr;
+static constexpr uint64_t kKeyBase = 0x80000000u;
+static uint64_t g_next_key = kKeyBase;
+static uint32_t g_placed_n, g_unplaced_n, g_key_freed; // g_key_freed: keys that reached hw_vram_free, must stay 0
+
+static bool keyed_place(fb::FbDev*, const fb::BoPlace& q, uint64_t& off) {
+    if (q.kind != fb::BoKind::kTexLayout || !q.tex) return false;
+    uint64_t at = kHighStart;
+    for (bool moved = true; moved;) { // first fit
+        moved = false;
+        for (const soft::Keyed& k : soft::g_keyed)
+            if (at < k.at + k.bytes && k.at < at + q.bytes) at = (k.at + k.bytes + 4095u) & ~uint64_t{4095}, moved = true;
+    }
+    if (at + q.bytes > kVram) return false;
+    memset(reinterpret_cast<uint8_t*>(g_vram.data()) + at, 0, q.bytes); // the placed texture comes back cleared
+    off = g_next_key, g_next_key += (q.bytes + q.align - 1) / q.align * q.align;
+    soft::g_keyed.push_back({off, at, q.bytes}), ++g_placed_n;
+    return true;
+}
+static void keyed_unplace(fb::FbDev*, uint64_t off, uint64_t) {
+    for (size_t i = 0; i < soft::g_keyed.size(); ++i)
+        if (soft::g_keyed[i].key == off) soft::g_keyed.erase(soft::g_keyed.begin() + static_cast<ptrdiff_t>(i)), ++g_unplaced_n;
+}
+static void keyed_vram_free(fb::FbDev*, uint64_t off, uint64_t) { g_key_freed += off >= kKeyBase; }
+
+// The rigs draw with `set fixed_sw 1`; FIXED_CLOSEST=1 keeps gpu-srv's default, the closest modes
+static const bool g_fixed_closest = [] { return !(gpusrv::g_fixed_exact_sw = getenv("FIXED_CLOSEST") == nullptr); }();
+// FIXED_SW=1: the card reports the state of every picture as one it lacks: gpu-srv draws them in software
+static const bool g_force_sw = getenv("FIXED_SW") != nullptr;
+static bool g_kept_test; // every state approximated, textures out of the CPU's reach (test_kept)
+static bool g_tiles_sw;  // test_tiles with views in place within one tile: every state in software
+static bool card_exact(fb::FbDev* d, const P::State&) {
+    if (g_kept_test) return fb::pipe_decline(*d, "every state (test_kept)");
+    if (g_tiles_sw) return fb::pipe_decline(*d, "every state (views within a tile)");
+    return !g_force_sw || !g_raster || fb::pipe_decline(*d, "every state (FIXED_SW)");
+}
+// FIXED_TEXEL=1: views of 8888 and 565 textures decode texels one by one (TexelView::texel)
+static const bool g_texel_fn = getenv("FIXED_TEXEL") != nullptr;
+static std::atomic<uint64_t> g_texels;
+static void card_texel(const P::TexelView& v, uint32_t x, uint32_t y, uint32_t z, float* out) {
+    ++g_texels;
+    const uint32_t pitch = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v.ctx));
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(g_vram.data()) + v.off + z * v.slice + size_t{y} * pitch;
+    if (v.fmt == PipeFmt::kB5G6R5Unorm) {
+        const uint32_t c = p[x * 2] | p[x * 2 + 1] << 8;
+        out[0] = float(c >> 11) / 31.0f, out[1] = float(c >> 5 & 63) / 63.0f, out[2] = float(c & 31) / 31.0f, out[3] = 1.0f;
+        return;
+    }
+    for (int k = 0; k < 4; ++k) out[k] = p[x * 4 + (k == 3 ? 3 : 2 - k)] / 255.0f;
+}
+static bool card_tex_view(fb::FbDev*, const P::Texture& t, uint32_t level, P::TexelView& v) {
+    if (g_kept_test) return false;
+    const uint64_t at = soft::texels_at(t.mem.vram);
+    if (at >= g_card.vram_bytes) return false; // the GPU-only heap
+    v.off = at + P::linear_offset(t, level, 0), v.pitch = P::linear_pitch(t, level), v.fmt = t.fmt;
+    v.slice = t.depth > 1 ? P::linear_offset(t, level, 1) - P::linear_offset(t, level, 0) : P::linear_level_bytes(t, level);
+    v.width = std::max(t.width >> level, 1u), v.height = std::max(t.height >> level, 1u);
+    if (g_texel_fn && (t.fmt == PipeFmt::kB8G8R8A8Unorm || t.fmt == PipeFmt::kB5G6R5Unorm))
+        v.texel = card_texel, v.ctx = reinterpret_cast<const void*>(uintptr_t{v.pitch}), v.pitch = 0;
+    return true;
+}
+
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
     g_card.name = "mock", g_card.pixels = g_vram.data(), g_card.hw_present = true;
     g_card.width = 320, g_card.height = 200, g_card.pitch = 1280, g_card.bpp = 32;
-    g_card.fb_bytes = 1280 * 200, g_card.vram_bytes = kVram;
-    soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram, soft::g_batch_hook = card_batch;
+    g_card.fb_bytes = 1280 * 200, g_card.vram_bytes = g_high_heap ? kHighStart : kVram;
+    if (g_high_heap) {
+        g_card.high_start = kHighStart, g_card.high_end = kVram, g_card.high_write = card_high_write, g_card.high_read = card_high_read;
+        g_card.zs_high = true;
+    }
+    if (g_keyed) {
+        g_card.vram_bytes = kHighStart, g_card.hw_vram_free = keyed_vram_free;
+        g_card.hw_bo_place = keyed_place, g_card.hw_bo_unplace = keyed_unplace, g_card.bo_place_kinds = 1u << static_cast<uint32_t>(fb::BoKind::kTexLayout);
+    }
+    soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram + kScratch, soft::g_batch_hook = card_batch;
     soft::card_hooks(g_card);
+    g_card.fixed_exact = card_exact, g_card.cpu_tex_view = card_tex_view;
     return &g_card;
 }
 
@@ -257,8 +349,9 @@ struct Client {
         }
     }
     const uint8_t* peek(uint32_t h, gpusrv::BoView& v) { // the server is idle
-        if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v)) abort();
-        return v.cpu;
+        if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v, gpusrv::BoUse::kGeneral, true)) abort();
+        if (v.keyed) return reinterpret_cast<const uint8_t*>(g_vram.data()) + soft::texels_at(v.vram);
+        return v.cpu ? v.cpu : v.high ? reinterpret_cast<const uint8_t*>(g_vram.data()) + v.vram : nullptr;
     }
 };
 
@@ -637,6 +730,7 @@ struct Scene {
     std::vector<uint32_t> idx;
     uint32_t index_bytes = 0; // 0: no indices
     bool restart = false, edges = false, depth = false;
+    bool blend = false; // source alpha over the target
     std::vector<uint8_t> edge;
     PipePrim prim = PipePrim::kTriangles;
 };
@@ -647,7 +741,7 @@ static void emit_scene(Client& c, const Objects& o, const Scene& s, bool fixed, 
         std::vector<uint8_t> b(s.idx.size() * s.index_bytes);
         for (size_t i = 0; i < s.idx.size(); ++i) memcpy(&b[i * s.index_bytes], &s.idx[i], s.index_bytes);
         c.write_buffer(o.ib, b.data(), b.size());
-        c.cmd(GpuCmdOp::kPipeSetIndexBuffer).u(o.ib).u(0).u(s.index_bytes).u(s.restart).u(0xffffffff);
+        c.cmd(GpuCmdOp::kPipeSetIndexBuffer).u(o.ib).u(0).u(s.index_bytes).u(s.restart).u(0xffffffffu >> (32u - 8u * s.index_bytes));
     }
     if (s.edges) c.write_buffer(o.edge, s.edge.data(), s.edge.size());
     c.cmd(GpuCmdOp::kPipeSetEdgeFlags).u(s.edges ? o.edge : kPipeNone).u(0).u(1);
@@ -691,9 +785,12 @@ static void emit_scene(Client& c, const Objects& o, const Scene& s, bool fixed, 
             }
     }
     c.cmd(GpuCmdOp::kPipeClear).u(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil).f(0.1f).f(0.2f).f(0.3f).f(1).f(1).u(0);
+    using BF = abi::PipeBlendFactor;
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(1).u(static_cast<uint32_t>(BF::kSrcAlpha)).u(static_cast<uint32_t>(BF::kOneMinusSrcAlpha)).u(0).u(1).u(0).u(0).u(0xf);
     if (s.index_bytes) c.cmd(GpuCmdOp::kPipeDrawIndexed).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.idx.size())).u(0).u(1).u(0);
     else c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(s.prim)).u(0).u(static_cast<uint32_t>(s.v.size())).u(1).u(0);
     if (!fixed) c.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(1), c.cmd(GpuCmdOp::kPipeShaderDestroy).u(2);
+    if (s.blend) c.cmd(GpuCmdOp::kPipeSetBlend).u(0).u(0).u(1).u(0).u(0).u(1).u(0).u(0).u(0xf);
 }
 
 enum class Kind { kFill, kClip, kStyle, kLine, kPoint, kLight, kTexture, kFragment, kCount };
@@ -740,7 +837,9 @@ static Scene random_scene(Kind k) {
     }
     if (rnd(2)) {
         s.index_bytes = 1u << rnd(3), s.restart = rnd(2);
-        for (uint32_t i = 0; i < n + rnd(8); ++i) s.idx.push_back(s.prim >= PipePrim::kQuads ? i % n : s.restart && one_in(6) ? 0xffffffff : rnd(n));
+        // a polygon of its vertices once: going round again is not convex, its results undefined (GL 4.6 14.6.1)
+        for (uint32_t i = 0; i < n + rnd(8); ++i)
+            if (s.prim != PipePrim::kPolygon || i < n) s.idx.push_back(s.prim >= PipePrim::kQuads ? i % n : s.restart && one_in(6) ? 0xffffffff : rnd(n));
     }
     if (k == Kind::kClip)
         for (uint32_t i = 0; i < 8; ++i)
@@ -816,6 +915,50 @@ static Diff compare(const uint8_t* a, const uint8_t* b, int tolerance) {
     }
     return d;
 }
+// Smooth lines and points of tnl, alpha ramps over one pixel at their edges (drawn by every fixed card that blends),
+// against the software pipe's coverage of each pixel by a box filter (GL 2.1 sections 3.3.2, 3.4.2): white over the
+// clear colour, the error of the coverage in green
+static void test_smooth(const Objects& fo, const Objects& ro, uint32_t rounds) {
+    constexpr double kBg = 0.2 * 255.0;
+    double worst[2] = {}, sum_err = 0, ink[2] = {};
+    uint64_t covered = 0;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        Scene s;
+        plain_env(s.ff);
+        const bool points = r & 1;
+        s.prim = points ? PipePrim::kPoints : static_cast<PipePrim>(1 + rnd(3)), s.blend = true;
+        s.rs.flags = points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth;
+        s.rs.line_width = frnd(0.5f, 6), s.rs.point_size = frnd(0.5f, 12);
+        for (uint32_t i = 0; i < 6; ++i) {
+            Vtx x{};
+            rand4(x.pos, -0.8f, 0.8f), x.pos[2] = 0, x.pos[3] = 1;
+            x.col[0] = x.col[1] = x.col[2] = x.col[3] = 1;
+            s.v.push_back(x);
+        }
+        const auto prog = build(vertex_glsl(s.ff, s.rs, 0), fragment_glsl(s.ff, 0));
+        emit_scene(g_fix, fo, s, true, nullptr), emit_scene(g_ref, ro, s, false, prog.get());
+        if (!check(!g_fix.submit() && !g_ref.submit(), "smooth %u", r)) continue;
+        gpusrv::BoView fv, rv;
+        const uint8_t *fp = g_fix.peek(fo.color, fv), *rp = g_ref.peek(ro.color, rv);
+        double scene_worst = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const double a = (fp[i * 4 + 1] - kBg) / (255.0 - kBg), b = (rp[i * 4 + 1] - kBg) / (255.0 - kBg), e = std::fabs(a - b);
+            ink[0] += a, ink[1] += b, scene_worst = std::max(scene_worst, e);
+            if (a > 0.004 || b > 0.004) ++covered, sum_err += e;
+        }
+        worst[points] = std::max(worst[points], scene_worst);
+        // the ramp's corners against the box filter's product of the coverage along and across a segment, the errors
+        // of two segments added where a strip turns sharply (thin lines): 97 of 204 steps measured over 400 scenes
+        const int steps = static_cast<int>(std::lround(scene_worst * (255.0 - kBg)));
+        check(steps <= 98, "smooth %s %u: coverage differs by %d of 204 steps, primitive %u, width %.2f", points ? "points" : "lines", r, steps,
+              static_cast<uint32_t>(s.prim), s.rs.line_width);
+    }
+    const double ratio = ink[1] > 0 ? ink[0] / ink[1] : 1;
+    check(ratio > 0.9 && ratio < 1.1, "smooth: %.3f of the software pipe's coverage", ratio);
+    printf("smooth: %u scenes, coverage error up to %.3f (lines) and %.3f (points), %.4f on average over %llu pixels, %.3f of the coverage\n", rounds, worst[0], worst[1],
+           covered ? sum_err / static_cast<double>(covered) : 0, static_cast<unsigned long long>(covered), ratio);
+}
+
 static void dump(const char* name, const uint8_t* p) {
     FILE* f = fopen(name, "wb");
     if (!f) return;
@@ -842,16 +985,18 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
             off += d.off, cover += d.cover, empty += !d.cover;
             const double share = d.cover ? static_cast<double>(d.off) / d.cover : 0;
             worst = std::max(worst, share);
-            // Ends of lines are moved by 1/16 pixel, by 1/256 in the software pipe: one end in eight gains or loses a
-            // pixel over the width, and the steps of a line move together. A row or column of a point hangs on rounding its
-            // position to 1/256.
+            // Ends of lines going left or up move back by 1/16 pixel (test_line_ends): one such end in sixteen gains or
+            // loses a pixel over the width, and the steps of a line move together. A row or column of a point hangs on
+            // rounding its position to 1/256.
             const auto kind = static_cast<Kind>(k);
             const bool lines = kind == Kind::kLine || kind == Kind::kStyle;
             const uint32_t edge = (lines ? 8 * static_cast<uint32_t>(s.rs.line_width + 1) : 0) + (kind == Kind::kPoint || kind == Kind::kStyle ? 24 : 0);
             // vertex alpha has 8 bits: the outline of an alpha test moves
             const bool alpha = s.ff.alpha_func != abi::PipeCompare::kAlways;
             const uint32_t steps = kind == Kind::kLine ? std::min(d.moved, d.cover / 8) : 0;
-            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge + steps;
+            // wide lines: the card's values run along the major axis, the pipe's along the line (GL 4.6 14.5.2.2)
+            const uint32_t wide = kind == Kind::kLine && s.rs.line_width > 1.5f ? d.cover / 2 : 0;
+            const bool ok = d.off <= 6 + d.cover / (alpha ? 20 : 50) + edge + steps + wide;
             bad += !ok;
             if (!check(ok, "%s %u (seed %llu, primitive %u): %u of %u pixels differ, by up to %d", kKindName[k], r, static_cast<unsigned long long>(seed),
                        static_cast<uint32_t>(s.prim), d.off, d.cover, d.worst) && out && bad <= 3) {
@@ -868,6 +1013,43 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
 }
 
 // The pattern runs on over the pixels of a strip, whatever the fractions of its vertices are
+// An approximated state whose texture software cannot read stays in hardware, noted once per render state; without
+// the texture it goes to software
+static void test_kept(const Objects& o) {
+    if (g_fixed_closest) return;
+    auto kept = [] {
+        gpu::Vec<char> v;
+        gpusrv::pipe_sw_stats(v), (void)v.push('\0');
+        const char* k = strstr(v.data(), "pipe_sw[kept:texture");
+        const char* n = k ? strstr(k, "]=") : nullptr;
+        return n ? static_cast<uint32_t>(atoi(n + 2)) : 0u;
+    };
+    Scene s;
+    plain_env(s.ff);
+    s.units = 1, s.ff.unit[0].flags = abi::kPipeEnvEnable;
+    for (int i = 0; i < 3; ++i) {
+        Vtx v{};
+        v.pos[0] = i == 1 ? 0.8f : -0.8f, v.pos[1] = i == 2 ? 0.8f : -0.8f, v.pos[3] = 1;
+        for (float& c : v.col) c = 1;
+        v.tc[0][0] = v.pos[0], v.tc[0][1] = v.pos[1], v.tc[0][3] = 1;
+        s.v.push_back(v);
+    }
+    g_kept_test = true;
+    const uint32_t before = kept();
+    const uint64_t sw = gpusrv::g_pipe_sw_draws;
+    emit_scene(g_fix, o, s, true, nullptr);
+    g_fix.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(s.prim)).u(0).u(3).u(1).u(0); // the same state again
+    check(!g_fix.submit() && kept() == before + 1 && gpusrv::g_pipe_sw_draws == sw, "kept: one note for two draws of one state, %u", kept() - before);
+    s.ff.unit[0].env.constant[0] = 0.5f;
+    emit_scene(g_fix, o, s, true, nullptr);
+    check(!g_fix.submit() && kept() == before + 2 && gpusrv::g_pipe_sw_draws == sw, "kept: a note for the next state, %u", kept() - before);
+    s.units = 0, s.ff.unit[0].flags = 0;
+    emit_scene(g_fix, o, s, true, nullptr);
+    check(!g_fix.submit() && kept() == before + 2 && gpusrv::g_pipe_sw_draws > sw, "kept: without the texture in software");
+    g_kept_test = false;
+    printf("kept: %u states in hardware that software cannot draw\n", kept() - before);
+}
+
 static void test_stipple(const Objects& o, uint32_t rounds) {
     for (uint32_t r = 0; r < rounds; ++r) {
         Scene s;
@@ -943,7 +1125,7 @@ static void test_offset(const Objects& o, uint32_t rounds) {
 
 // Coordinates stay in the range tnl.h documents for any size of points and lines and any viewport
 static void test_range(const Objects& o, uint32_t rounds) {
-    float far_fill = 0, far_line = 0, far_point = 0;
+    float far_fill = 0, far_line = 0, far_point = 0, beyond = -1e30f;
     g_raster = false, g_record = true;
     for (uint32_t r = 0; r < rounds; ++r) {
         Scene s;
@@ -970,15 +1152,112 @@ static void test_range(const Objects& o, uint32_t rounds) {
         emit_scene(g_fix, o, s, true, nullptr);
         check(!g_fix.submit(), "range %u", r);
         float& worst = kind == 0 ? far_fill : kind == 1 ? far_line : far_point;
-        for (size_t i = 0; i + 5 < g_verts.size(); i += g_stride)
+        for (size_t i = 0; i + 5 < g_verts.size(); i += g_stride) {
             worst = std::max({worst, -g_verts[i], -g_verts[i + 1], g_verts[i] - static_cast<float>(kW), g_verts[i + 1] - static_cast<float>(kH)});
+            for (int k = 0; k < 2; ++k) beyond = std::max({beyond, g_card.tnl_coord_min - g_verts[i + k], g_verts[i + k] - g_card.tnl_coord_max});
+        }
     }
     g_raster = true, g_record = g_line_batches = false;
-    check(far_point > 2040 && far_point <= 2049 && far_line > 1050 && far_line <= 1057, "points reach %g pixels, lines %g", far_point, far_line);
+    if (g_card.tnl_coord_max < 1e30f)
+        check(beyond <= 0.01f && far_point > -g_card.tnl_coord_min - 0.01f, "device range: %g beyond it, points reach %g", beyond, far_point);
+    else
+        check(far_point > 2040 && far_point <= 2049 && far_line > 1050 && far_line <= 1057, "points reach %g pixels, lines %g", far_point, far_line);
     printf("range: filled polygons, lines and points reach %g, %g and %g pixels beyond the target\n", far_fill, far_line, far_point);
 }
 
 // --- 3: draws in parts ---
+
+// The next request arrives after the first turn of the draw that follows, not whenever the thread gets to it
+static void hold_poll() {
+    std::lock_guard<std::mutex> l(mock::g_kernel.m);
+    mock::g_kernel.hold_poll = true;
+}
+
+// Points without sprite rules on GL's pixel grid (GL 2.1 3.4.1) at its ties: odd widths centre at floor(x) + 1/2, even
+// ones at floor(x + 1/2), in GL's y, which runs against the rows with kPipeRsWindowLowerLeft. The centre in rows is that
+// of the same point as a sprite
+static void test_point_grid(const Objects& o) {
+    g_raster = false, g_record = true;
+    auto quad = [&](const Scene& s, float& x0, float& y0) {
+        g_verts.clear(), emit_scene(g_fix, o, s, true, nullptr);
+        if (!check(!g_fix.submit() && g_stride && g_verts.size() == 6u * g_stride, "point grid: %zu floats", g_verts.size())) return false;
+        x0 = y0 = 1e30f;
+        for (size_t i = 0; i < g_verts.size(); i += g_stride) x0 = std::min(x0, g_verts[i]), y0 = std::min(y0, g_verts[i + 1]);
+        return true;
+    };
+    uint32_t n = 0;
+    for (const bool lower : {false, true})
+        for (uint32_t size = 1; size <= 4; ++size)
+            for (const float fx : {0.0f, 0.25f, 0.5f, 0.75f})
+                for (const float fy : {0.0f, 0.5f, 0.375f}) {
+                    Scene s;
+                    plain_env(s.ff);
+                    s.prim = PipePrim::kPoints, s.rs.point_size = static_cast<float>(size);
+                    Vtx v{};
+                    v.pos[0] = (40.0f + fx) / (kW * 0.5f) - 1.0f, v.pos[1] = (30.0f + fy) / (kH * 0.5f) - 1.0f, v.pos[3] = 1, v.col[3] = 1;
+                    s.v.push_back(v);
+                    float sx, sy, x, y;
+                    s.rs.flags = abi::kPipeRsPointSprite | (lower ? abi::kPipeRsWindowLowerLeft : 0u);
+                    if (!quad(s, sx, sy)) continue;
+                    s.rs.flags &= ~abi::kPipeRsPointSprite;
+                    if (!quad(s, x, y)) continue;
+                    const float h = static_cast<float>(size) * 0.5f, cx = sx + h, cy = sy + h;
+                    const bool odd = size & 1;
+                    const float wx = (odd ? std::floor(cx) + 0.5f : std::floor(cx + 0.5f)) - h;
+                    const float wy = (lower ? (odd ? std::ceil(cy) - 0.5f : std::ceil(cy - 0.5f)) : (odd ? std::floor(cy) + 0.5f : std::floor(cy + 0.5f))) - h;
+                    n += check(x == wx && y == wy, "point grid: width %u at %g, %g (rows %s): corner %g, %g, not %g, %g", size, cx, cy,
+                               lower ? "against GL's y" : "along GL's y", x, y, wx, wy);
+                }
+    g_raster = true, g_record = false;
+    check(n == 96, "point grid: %u of 96 points", n);
+}
+
+// Ends of aliased lines on GL's tie rule (sw_pipe): a centre on the start is drawn and one on the end is not, in all
+// eight directions, with ends a 1/32 pixel before, on and after a centre. tnl's quads on a top-left rasterizer match it
+// exactly going right or down (rows); going left or up they move back by 1/16: a pixel more or less at each end a
+// 1/32 past a centre, 24 in all
+static void test_line_ends(const Objects& fo, const Objects& ro) {
+    const float off[3] = {-1.0f / 32, 0, 1.0f / 32};
+    uint32_t differ[3] = {}, drawn = 0; // going right or down, left or up with an end a 1/32 past a centre, other ones
+    for (uint32_t half = 0; half < 2; ++half) {
+        Scene s;
+        plain_env(s.ff);
+        s.prim = PipePrim::kLines, s.rs.flags = abi::kPipeRsFlatShade, s.rs.line_width = 1;
+        // cells of 16 pixels, one line each: bit 0 of d backward, bit 1 the minor direction, bit 2 y-major
+        for (uint32_t cell = 0; cell < 36; ++cell) {
+            const uint32_t d = half * 4 + cell / 9, k = cell % 9;
+            const bool ymajor = d & 4, back = d & 1;
+            // ends by the centres 0.5 and 10.5 of the major axis, offsets along the line; the minor axis off the centres
+            const float m0 = 0.5f + off[k / 3], m1 = 10.5f + off[k % 3], minor = d & 2 ? 3.25f : -3.25f;
+            float a[2] = {2 + (back ? 11 - m0 : m0), 8.25f}, b[2] = {2 + (back ? 11 - m1 : m1), 8.25f + minor};
+            if (ymajor) std::swap(a[0], a[1]), std::swap(b[0], b[1]);
+            for (const float* p : {a, b}) {
+                Vtx v{};
+                v.pos[0] = (static_cast<float>(cell % 8 * 16) + p[0]) / (kW * 0.5f) - 1.0f;
+                v.pos[1] = (static_cast<float>(cell / 8 * 16) + p[1]) / (kH * 0.5f) - 1.0f, v.pos[3] = 1;
+                v.col[0] = v.col[1] = v.col[2] = v.col[3] = 1;
+                s.v.push_back(v);
+            }
+        }
+        const auto prog = build(vertex_glsl(s.ff, s.rs, s.units), fragment_glsl(s.ff, s.units));
+        emit_scene(g_fix, fo, s, true, nullptr), emit_scene(g_ref, ro, s, false, prog.get());
+        if (!check(!g_fix.submit() && !g_ref.submit(), "line ends: status")) return;
+        gpusrv::BoView fv, rv;
+        const uint8_t *fp = g_fix.peek(fo.color, fv), *rp = g_ref.peek(ro.color, rv);
+        for (uint32_t cell = 0; cell < 36; ++cell)
+            for (uint32_t y = cell / 8 * 16; y < cell / 8 * 16 + 16; ++y)
+                for (uint32_t x = cell % 8 * 16; x < cell % 8 * 16 + 16; ++x) {
+                    uint32_t p, q;
+                    memcpy(&p, fp + (y * kW + x) * 4, 4), memcpy(&q, rp + (y * kW + x) * 4, 4);
+                    const uint32_t k = cell % 9, at = cell / 9 & 1 ? (k / 3 == 2 || k % 3 == 2 ? 1 : 2) : 0;
+                    drawn += q != 0xff1a334du, differ[at] += distance(p, q) > 8;
+                }
+    }
+    printf("line ends: %u pixels, %u differ going right or down, %u (%u by an end past a centre) going left or up\n", drawn, differ[0],
+           differ[1] + differ[2], differ[1]);
+    check(drawn > 72 * 9 && differ[0] == 0 && differ[1] <= 24 && differ[2] == 0, "line ends: %u pixels, %u differ going right or down, %u (%u by an end past a centre) going left or up",
+          drawn, differ[0], differ[1] + differ[2], differ[1]);
+}
 
 static void test_slices(const Objects& o, uint32_t rounds) {
     uint64_t parts = 0;
@@ -995,6 +1274,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
         std::vector<uint8_t> ib(s.idx.size() * s.index_bytes);
         for (size_t i = 0; i < s.idx.size(); ++i) memcpy(&ib[i * s.index_bytes], &s.idx[i], s.index_bytes);
         st.ib.mem = {reinterpret_cast<uintptr_t>(ib.data()), ib.size()}, st.ib.index_bytes = s.index_bytes, st.ib.restart = s.restart;
+        st.ib.restart_index = 0xffffffffu >> (32u - 8u * (s.index_bytes ? s.index_bytes : 4u));
         if (s.edges) st.edge.mem = {reinterpret_cast<uintptr_t>(s.edge.data()), s.edge.size()}, st.edge.stride = 1, st.edge.on = true;
         P::Draw d;
         d.prim = s.prim, d.indexed = s.index_bytes, d.first = 0, d.count = static_cast<uint32_t>(s.index_bytes ? s.idx.size() : s.v.size()), d.instances = 1 + rnd(3);
@@ -1029,9 +1309,8 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     g_raster = false, g_batches = g_max_batch = 0;
     emit_scene(g_fix, o, s, true, nullptr);
     g_fix.cmd(GpuCmdOp::kFillRect).u(0).u(0).u(0).u(1).u(1).u(0x123456); // after the draw
-    mock::g_kernel.order.clear(), mock::g_kernel.polls = 0;
+    hold_poll(), mock::g_kernel.order.clear(), mock::g_kernel.polls = 0;
     g_fix.begin_submit();
-    while ([] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return !mock::g_kernel.polls && !g_fix.req.done; }()) std::this_thread::yield();
     g_other.cmd(GpuCmdOp::kNop);
     check(!g_other.submit(), "second client");
     const bool first = [] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return mock::g_kernel.order.size() == 1 && mock::g_kernel.order[0] == g_other.pid; }();
@@ -1048,7 +1327,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     Client other(12);
     other.caps(abi::kPipeCapsFixed);
     emit_scene(g_fix, o, s, true, nullptr);
-    g_fix.begin_submit();
+    hold_poll(), g_fix.begin_submit();
     mock::Request bye;
     mock::g_kernel.post(bye, 12, abi::OpCode::kClose, 0, 0);
     mock::g_kernel.wait(bye);
@@ -1058,7 +1337,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     std::vector<uint32_t> img[2] = {std::vector<uint32_t>(4096), std::vector<uint32_t>(4096)};
     const Objects go = make_objects(gone, img);
     emit_scene(gone, go, s, true, nullptr);
-    gone.begin_submit();
+    hold_poll(), gone.begin_submit();
     mock::g_kernel.post(bye, 13, abi::OpCode::kClose, 0, 0);
     mock::g_kernel.wait(bye);
     g_fix.cmd(GpuCmdOp::kNop);
@@ -1068,6 +1347,40 @@ static void test_slices(const Objects& o, uint32_t rounds) {
         mock::g_kernel.open.clear(); // the kernel ends the requests of a dead client
     }
     g_raster = true;
+}
+
+// A restart index the index type cannot hold never restarts (GL 4.6 section 10.3.6): 0xff and 0xffff are vertices then
+static void test_restart() {
+    Scene s;
+    plain_env(s.ff);
+    s.ff.modelview = translate(0, 0, -3), s.ff.projection = frustum(0.5f, 0.4f, 0.7f, 20);
+    std::vector<Vtx> v(65536);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const float x = i == 1 ? 0.5f : -0.5f, y = i == 0 || i == 1 ? -0.5f : 0.5f;
+        v[i].pos[0] = i == 2 ? 0 : x, v[i].pos[1] = y, v[i].pos[3] = 1, v[i].col[3] = 1;
+    }
+    P::State st;
+    st.ff = &s.ff, st.rs = s.rs, st.vp = s.vp, st.nattrib = 1;
+    st.vb[0] = {{reinterpret_cast<uintptr_t>(v.data()), v.size() * sizeof(Vtx)}, sizeof(Vtx), 0};
+    st.attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    g_raster = false, g_record = true;
+    for (uint32_t bytes : {1u, 2u})
+        for (uint32_t ri : {0xffffffffu, bytes == 1 ? 0xffu : 0xffffu}) {
+            const uint32_t last = bytes == 1 ? 0xffu : 0xffffu, idx[6] = {0, 1, 2, last, 1, 2};
+            std::vector<uint8_t> ib(6 * bytes);
+            for (size_t i = 0; i < 6; ++i) memcpy(&ib[i * bytes], &idx[i], bytes);
+            st.ib.mem = {reinterpret_cast<uintptr_t>(ib.data()), ib.size()}, st.ib.index_bytes = bytes, st.ib.restart = true;
+            st.ib.restart_index = ri;
+            P::Draw d;
+            d.prim = PipePrim::kTriangles, d.indexed = true, d.count = 6;
+            fb::tnl::Cursor at;
+            uint32_t budget = ~0u;
+            g_verts.clear();
+            const fb::tnl::Result res = fb::tnl::draw(&g_card, st, d, at, budget);
+            const size_t n = g_stride ? g_verts.size() / g_stride : 0, want = ri == last ? 3 : 6;
+            check(res == fb::tnl::Result::kDone && n == want, "restart index %#x of %u-byte indices: %zu vertices, not %zu", ri, bytes, n, want);
+        }
+    g_raster = true, g_record = false;
 }
 
 // --- 4: validation ---
@@ -1146,8 +1459,8 @@ static void test_validation(const Objects& o, uint32_t rounds) {
 
 static void test_copies(const Objects& o) {
     Client& c = g_fix;
-    const uint32_t a = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm), b = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB5G6R5Unorm);
-    const uint32_t buf = c.create(abi::kGemFlagBuffer, 64 * 48 * 4);
+    uint32_t a = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+    const uint32_t b = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB5G6R5Unorm), buf = c.create(abi::kGemFlagBuffer, 64 * 48 * 4);
     std::vector<uint32_t> px(64 * 48);
     for (uint32_t& p : px) p = rnd(0x7fffffff) | 0xff000000;
     {
@@ -1160,6 +1473,49 @@ static void test_copies(const Objects& o) {
     gpusrv::BoView v;
     check(!memcmp(c.peek(buf, v), px.data(), px.size() * 4), "texture read back");
     check(!v.in_vram, "buffers of a fixed-function client are in system memory");
+    c.peek(a, v);
+    check(v.high == g_high_heap, "driver-layout texture %s the GPU-only heap", g_high_heap ? "in" : "outside");
+    check(v.keyed == g_keyed && (!g_keyed || v.vram >= kKeyBase), "driver-layout texture %s by the card", g_keyed ? "placed" : "not placed");
+    if (g_keyed) { // a key is no address: the paths for bytes of a BO refuse it, the texture hooks take it
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), r.handle = a, r.width = 256, r.cs_shm_id = c.shm, r.cs_shm_off = 4096;
+        int32_t got = c.call(r);
+        if (got >= 0) got = c.read_resp().status;
+        check(got == abi::kErrInval, "bytes of a placed texture: %d", got);
+        c.cmd(GpuCmdOp::kPipeCopyBuffer).u(buf).u(0).u(a).u(0).u(256);
+        check(c.submit() == abi::kErrInval, "a placed texture as the source of a buffer copy");
+        const uint32_t n = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        check(n && !c.resp.vram_off, "a placed texture has no VRAM offset for the client");
+        c.close(a);
+        const uint32_t again = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(abi::kPipeCopyToBuffer).u(again).u(0).u(0).u(0).u(0).u(64).u(48).u(1).u(buf).u(0).u(256).u(0);
+        const uint8_t* q = (check(!c.submit(), "a new placed texture to a buffer"), c.peek(buf, v));
+        check(std::all_of(q, q + 64 * 48 * 4, [](uint8_t b) { return !b; }), "a new placed texture reads zeros, not the texels of the last one");
+        const uint32_t unplaced = g_unplaced_n;
+        c.close(n), c.close(again);
+        check(g_unplaced_n == unplaced + 2 && !g_key_freed, "closed placed textures go back to the card, never to hw_vram_free");
+        const uint32_t a3 = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        Client::Cmd w = c.cmd(GpuCmdOp::kTexWrite);
+        w.u(a3).u(0).u(0).u(0).u(0).u(64).u(48);
+        for (uint32_t p : px) w.u(p);
+        check(!c.submit(), "texels of a placed texture");
+        a = a3;
+    }
+    // depth/stencil: upload and read back through high_write and high_read with zs_high
+    c.peek(o.zs, v);
+    check(v.high == g_high_heap, "depth buffer %s the GPU-only heap", g_high_heap ? "in" : "outside");
+    {
+        std::vector<uint32_t> z(kW * kH);
+        for (size_t i = 0; i < z.size(); ++i) z[i] = static_cast<uint32_t>(i * 0x9e3779b9u); // leaves the scene seeds alone
+        Client::Cmd w = c.cmd(GpuCmdOp::kTexWrite);
+        w.u(o.zs).u(0).u(0).u(0).u(0).u(kW).u(kH);
+        for (uint32_t p : z) w.u(p);
+        const uint32_t zbuf = c.create(abi::kGemFlagBuffer, kW * kH * 4);
+        c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(abi::kPipeCopyToBuffer).u(o.zs).u(0).u(0).u(0).u(0).u(kW).u(kH).u(1).u(zbuf).u(0).u(kW * 4).u(0);
+        check(!c.submit(), "depth buffer to buffer");
+        check(!memcmp(c.peek(zbuf, v), z.data(), z.size() * 4), "depth buffer read back");
+        c.close(zbuf);
+    }
     // mirrored in y with a clip: the driver does rows
     auto region = [&](uint32_t dst, uint32_t src, int dx0, int dy0, int dx1, int dy1, int sx0, int sy0, int sx1, int sy1, uint32_t filter) {
         Client::Cmd r = c.cmd(GpuCmdOp::kPipeBlitRegion);
@@ -1205,6 +1561,339 @@ static void test_copies(const Objects& o) {
     printf("copies: uploads, read back, mirrored, converting and scaling blits\n");
 }
 
+// --- 6: colour buffers in the driver's layout ---
+
+// Tiles of 128 bytes by 32 rows in 4 KiB as on 3dfx cards; the pitch has a tile more than the rows need
+constexpr uint32_t kTiling = 1, kTileW = 128, kTileH = 32;
+static uint8_t* mem_at(uint64_t off) { return reinterpret_cast<uint8_t*>(g_vram.data()) + off; }
+static uint8_t* tiled_byte(uint64_t base, uint32_t pitch, uint64_t x, uint64_t y) {
+    return mem_at(base + y / kTileH * (uint64_t{pitch} * kTileH) + x / kTileW * 4096 + y % kTileH * kTileW + x % kTileW);
+}
+static uint32_t g_tiled_draws, g_tiled_clears, g_tiled_blits, g_views, g_in_place;
+static bool g_view_in_place;
+
+static bool tiled_layout(fb::FbDev*, fb::ColorSurf& s) {
+    s.tiling = kTiling, s.pitch = (s.width * P::fmt_info(s.fmt).bytes + kTileW - 1) / kTileW * kTileW + kTileW;
+    s.align = 4096, s.bytes = uint64_t{s.pitch} * ((s.height + kTileH - 1) / kTileH * kTileH);
+    return true;
+}
+static std::vector<uint8_t> g_view;
+static bool tiled_begin(fb::FbDev* d, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+    const uint32_t b = P::fmt_info(s.fmt).bytes, row = r.w * b;
+    if (d->view_tile_w) { // FbDev::view_tile_w: in place within one tile only
+        const bool one = r.x * b / kTileW == ((r.x + r.w) * b - 1) / kTileW && r.y / kTileH == (r.y + r.h - 1) / kTileH;
+        if (!check(one, "a CPU view across tiles: %u %u %u %u", r.x, r.y, r.w, r.h)) return false;
+        return ++g_views, ++g_in_place, g_view_in_place = true, out = {tiled_byte(s.vram_off, s.pitch, r.x * b, r.y), kTileW}, true;
+    }
+    g_view.assign(size_t{row} * r.h, 0xa5), ++g_views;
+    for (uint32_t y = 0; keep && y < r.h; ++y)
+        for (uint32_t x = 0; x < row; ++x) g_view[size_t{y} * row + x] = *tiled_byte(s.vram_off, s.pitch, r.x * b + x, r.y + y);
+    return out = {g_view.data(), row}, true;
+}
+static void tiled_end(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool written) {
+    if (g_view_in_place) return void(g_view_in_place = false);
+    const uint32_t b = P::fmt_info(s.fmt).bytes, row = r.w * b;
+    for (uint32_t y = 0; written && y < r.h; ++y)
+        for (uint32_t x = 0; x < row; ++x) *tiled_byte(s.vram_off, s.pitch, r.x * b + x, r.y + y) = g_view[size_t{y} * row + x];
+}
+
+// Tiled surfaces of a call, linear in scratch memory while the soft card runs
+struct Linear {
+    struct Item {
+        P::Surface s;
+        uint64_t off;
+        bool out;
+    };
+    std::vector<Item> items;
+    uint64_t next = kVram;
+    void take(P::Surface& s, bool out) {
+        if (!s.valid() || !s.tiling) return;
+        const uint32_t row = s.width * P::fmt_info(s.fmt).bytes;
+        for (uint32_t y = 0; y < s.height; ++y)
+            for (uint32_t x = 0; x < row; ++x) *mem_at(next + uint64_t{y} * row + x) = *tiled_byte(s.mem.vram, s.pitch, x, y);
+        items.push_back({s, next, out});
+        s.mem = {next, uint64_t{row} * s.height}, s.pitch = row, s.tiling = 0, s.sample_stride = s.mem.size;
+        next += (s.mem.size + 4095) & ~uint64_t{4095};
+        if (next > kVram + kScratch) printf("scratch\n"), abort();
+    }
+    ~Linear() {
+        for (const Item& i : items) {
+            const uint32_t row = i.s.width * P::fmt_info(i.s.fmt).bytes;
+            for (uint32_t y = 0; i.out && y < i.s.height; ++y)
+                for (uint32_t x = 0; x < row; ++x) *tiled_byte(i.s.mem.vram, i.s.pitch, x, y) = *mem_at(i.off + uint64_t{y} * row + x);
+        }
+    }
+};
+static bool tiled_draw(fb::FbDev* d, const P::State& st, const fb::tnl::Batch& b) {
+    if (!st.color[0].tiling) return soft::card_draw(d, st, b);
+    auto s = std::make_unique<P::State>(st);
+    Linear l;
+    l.take(s->color[0], true), ++g_tiled_draws;
+    return soft::card_draw(d, *s, b);
+}
+static bool tiled_clear(fb::FbDev* d, P::State& st, const P::Clear& c) {
+    auto s = std::make_unique<P::State>(st);
+    Linear l;
+    g_tiled_clears += s->color[0].tiling != 0, l.take(s->color[0], true);
+    return soft::card_clear(d, *s, c);
+}
+static bool tiled_blit(fb::FbDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr, abi::PipeFilter f, bool mx, bool my) {
+    if (mx || my || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return false;
+    P::Surface a = ds, b = ss;
+    Linear l;
+    g_tiled_blits += a.tiling || b.tiling;
+    l.take(b, false), l.take(a, true);
+    return soft::card_blit(d, a, dr, b, sr, f, false, false);
+}
+
+// A card that tiles colour buffers: pictures of the fixed-function level, read back, uploads and blits on them. cut: CPU
+// views in place within one tile (FbDev::view_tile_w), the pictures in software
+static void test_tiles(const Objects& o, uint32_t rounds, bool cut = false) {
+    Client& c = g_fix;
+    g_card.view_tile_w = cut ? kTileW : 0, g_card.view_tile_h = cut ? kTileH : 0, g_tiles_sw = cut;
+    const uint32_t in_place = g_in_place, draws = g_tiled_draws, clears = g_tiled_clears, blits = g_tiled_blits, views = g_views;
+    g_card.color_layout = tiled_layout, g_card.color_show = [](fb::FbDev*, const fb::ColorSurf&, bool) { return false; };
+    g_card.color_cpu_begin = tiled_begin, g_card.color_cpu_end = tiled_end;
+    g_card.draw_tris = tiled_draw, g_card.pipe_clear = tiled_clear, g_card.pipe_blit = tiled_blit;
+    auto make = [&] {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagVram, r.width = kW, r.height = kH;
+        r.x = abi::kTexUseTarget;
+        return c.call(r) < 0 ? 0u : c.read_resp().handle;
+    };
+    auto bo = [](uint32_t h) -> const GemBo* {
+        for (const GemBo& b : g_gem_bos)
+            if (b.used && b.handle == h) return &b;
+        return nullptr;
+    };
+    auto pixels = [&](uint32_t h) {
+        std::vector<uint32_t> p(kW * kH);
+        if (const GemBo* b = bo(h))
+            for (uint32_t i = 0; i < kW * kH * 4; ++i)
+                reinterpret_cast<uint8_t*>(p.data())[i] = *tiled_byte(b->color.vram_off, b->color.pitch, i % (kW * 4), i / (kW * 4));
+        return p;
+    };
+    const uint32_t t = make(), t2 = make(), buf = c.create(abi::kGemFlagBuffer, kW * kH * 4);
+    const uint32_t a = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB8G8R8A8Unorm), b565 = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB5G6R5Unorm);
+    const bool tiled = bo(t) && bo(t2) && bo(t)->color.tiling == kTiling && bo(t2)->color.tiling == kTiling && bo(t)->color.pitch > kW * 4;
+    if (check(tiled && buf && a && b565, "tiled colour buffers of a fixed-function card")) {
+        Objects to = o;
+        to.color = t;
+        uint32_t scenes = 0, same = 0;
+        for (int k = 0; k < static_cast<int>(Kind::kCount); ++k)
+            for (uint32_t r = 0; r < rounds; ++r) {
+                const uint64_t seed = g_seed;
+                const Scene s = random_scene(static_cast<Kind>(k));
+                emit_scene(c, o, s, true, nullptr);
+                const int32_t lin = c.submit();
+                emit_scene(c, to, s, true, nullptr);
+                const int32_t til = c.submit();
+                ++scenes;
+                if (!check(!lin && !til, "tiled %s %u: status %d, linear %d", kKindName[k], r, til, lin)) continue;
+                gpusrv::BoView v;
+                same += check(!memcmp(c.peek(o.color, v), pixels(t).data(), kW * kH * 4), "%s %u (seed %llu): the tiled picture is not the linear one",
+                              kKindName[k], r, static_cast<unsigned long long>(seed));
+            }
+        gpusrv::BoView v;
+        auto copy = [&](uint32_t tex, bool to_buf) {
+            c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(to_buf ? abi::kPipeCopyToBuffer : 0).u(tex).u(0).u(0).u(0).u(0).u(kW).u(kH).u(1).u(buf).u(0).u(kW * 4).u(0);
+        };
+        copy(t, true);
+        check(!c.submit() && !memcmp(c.peek(buf, v), pixels(t).data(), kW * kH * 4), "the tiled picture read back");
+        std::vector<uint32_t> px(kW * kH);
+        for (uint32_t& p : px) p = rnd(0x7fffffff) | 0xff000000;
+        c.write_buffer(buf, px.data(), px.size() * 4), copy(t2, false);
+        check(!c.submit() && pixels(t2) == px, "an upload to a tiled buffer");
+        auto region = [&](uint32_t dst, uint32_t src, int dx0, int dy0, int dx1, int dy1, int sx0, int sy0, int sx1, int sy1, uint32_t filter) {
+            Client::Cmd r = c.cmd(GpuCmdOp::kPipeBlitRegion);
+            r.u(dst).u(0).u(0).u(src).u(0).u(0);
+            for (int i : {dx0, dy0, dx1, dy1, sx0, sy0, sx1, sy1}) r.u(static_cast<uint32_t>(i));
+            r.u(0).u(0).u(kW).u(kH).u(abi::kPipeBlitColor).u(filter);
+            return !c.submit();
+        };
+        const int w = kW, h = kH;
+        std::vector<uint32_t> want(kW * kH);
+        // mirrored in x: the CPU reads the tiled source
+        bool ok = region(a, t2, w, 0, 0, h, 0, 0, w, h, 0);
+        const auto* q = reinterpret_cast<const uint32_t*>(c.peek(a, v));
+        for (uint32_t i = 0; i < kW * kH; ++i) want[i] = px[i / kW * kW + kW - 1 - i % kW], ok &= q[i] == want[i];
+        check(ok, "a mirrored blit from a tiled buffer");
+        // mirrored in y: the driver copies rows into the tiled buffer
+        ok = region(t, a, 0, h, w, 0, 0, 0, w, h, 0);
+        std::vector<uint32_t> tw(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i) tw[i] = want[(kH - 1 - i / kW) * kW + i % kW];
+        check(ok && pixels(t) == tw, "a blit into a tiled buffer mirrored in y");
+        // tiled to tiled, a part unmirrored by the driver, then the whole mirrored in x by the CPU
+        ok = region(t, t2, 16, 8, 16 + 64, 8 + 40, 3, 5, 3 + 64, 5 + 40, 0);
+        for (uint32_t y = 0; y < 40; ++y)
+            for (uint32_t x = 0; x < 64; ++x) tw[(8 + y) * kW + 16 + x] = px[(5 + y) * kW + 3 + x];
+        check(ok && pixels(t) == tw, "a blit between tiled buffers");
+        // CPU blits into tiled colour: a view of the source, one of the destination read and written back (SwLayouts)
+        uint32_t before = g_views;
+        ok = region(t, t2, w, 0, 0, h, 0, 0, w, h, 0);
+        check(ok && pixels(t) == want, "a mirrored blit between tiled buffers");
+        check(cut || g_views - before == 2, "a mirrored blit between tiled buffers through %u views", g_views - before);
+        // conversion and scaling by the CPU
+        ok = region(b565, t2, 0, 0, w, h, 0, 0, w, h, 0);
+        const auto* hp = reinterpret_cast<const uint16_t*>(c.peek(b565, v));
+        int worst = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            worst = std::max({worst, std::abs(static_cast<int>(hp[i] >> 11) * 255 / 31 - static_cast<int>(px[i] >> 16 & 255)),
+                              std::abs(static_cast<int>(hp[i] >> 5 & 63) * 255 / 63 - static_cast<int>(px[i] >> 8 & 255)),
+                              std::abs(static_cast<int>(hp[i] & 31) * 255 / 31 - static_cast<int>(px[i] & 255))});
+        check(ok && worst <= 5, "a converting blit from a tiled buffer, off by %d", worst);
+        before = g_views;
+        ok = region(t, t2, 10, 10, 10 + w / 2, 10 + h / 2, 0, 0, w, h, 1);
+        check(cut || g_views - before == 2, "a scaling blit into a tiled buffer through %u views", g_views - before);
+        const std::vector<uint32_t> got = pixels(t);
+        worst = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x)
+                for (int s = 0; s < 24; s += 8) {
+                    const bool in = x >= 10 && x < 10 + kW / 2 && y >= 10 && y < 10 + kH / 2;
+                    int mean = 0;
+                    for (int k = 0; in && k < 4; ++k) mean += static_cast<int>(px[((y - 10) * 2 + k / 2) * kW + (x - 10) * 2 + (k & 1)] >> s & 255);
+                    const int at = static_cast<int>(got[y * kW + x] >> s & 255);
+                    worst = std::max(worst, std::abs(at - (in ? mean / 4 : static_cast<int>(want[y * kW + x] >> s & 255))));
+                }
+        check(ok && worst <= 2, "a scaling blit into a tiled buffer, off by %d", worst);
+        check((g_tiled_draws > draws || g_force_sw || cut) && g_tiled_clears > clears && g_tiled_blits > blits && g_views > views && (!cut || g_in_place > in_place),
+              "each path on tiled buffers: %u draws, %u clears, %u blits, %u views", g_tiled_draws - draws, g_tiled_clears - clears, g_tiled_blits - blits,
+              g_views - views);
+        printf("tiles%s: %u scenes, %u the same as on a linear buffer; %u draws, %u clears, %u blits and %u CPU views of tiled buffers, %u in place\n",
+               cut ? " (views within a tile)" : "", scenes, same, g_tiled_draws - draws, g_tiled_clears - clears, g_tiled_blits - blits, g_views - views,
+               g_in_place - in_place);
+    }
+    emit_common(c, o), check(!c.submit(), "the linear targets again");
+    for (uint32_t x : {t, t2, buf, a, b565})
+        if (x) c.close(x);
+    g_card.color_layout = nullptr, g_card.color_show = nullptr, g_card.color_cpu_begin = nullptr, g_card.color_cpu_end = nullptr;
+    g_card.draw_tris = soft::card_draw, g_card.pipe_clear = soft::card_clear, g_card.pipe_blit = soft::card_blit;
+    g_card.view_tile_w = g_card.view_tile_h = 0, g_tiles_sw = false;
+}
+
+// --- 7: buffers shared with the GPU on a draw_tris card with hw_sys_map ---
+
+static std::map<uint64_t, std::vector<uint64_t>> g_sys_table; // offsets past the memory: bus addresses of the pages
+static uint64_t g_sys_next = kVram + kScratch;
+static std::atomic<uint64_t> g_fence_token, g_fence_done = ~uint64_t{0}; // work up to g_fence_done is finished
+static std::atomic<uint32_t> g_sys_maps{0}, g_sys_unmaps{0};
+static uint32_t g_sys_pages;
+static std::mutex g_rest_m;
+static std::condition_variable g_rest_cv;
+static uint32_t g_rests[2]; // idle polls of the server: with fences pending, with all of them passed
+
+static bool shared_rest(fb::FbDev*) { // as a driver: idle only once its fences passed
+    const bool idle = g_fence_done >= g_fence_token;
+    {
+        std::lock_guard<std::mutex> l(g_rest_m);
+        ++g_rests[idle];
+    }
+    g_rest_cv.notify_all();
+    return idle;
+}
+
+// The server polled the driver once more, with its fences passed or not; the bound only ends a failure
+static bool wait_rest(bool idle) {
+    std::unique_lock<std::mutex> l(g_rest_m);
+    const uint32_t n = g_rests[idle];
+    return g_rest_cv.wait_for(l, std::chrono::seconds(60), [&] { return g_rests[idle] > n; });
+}
+
+static const uint8_t* sys_byte(uint64_t off) { // as the card reaches it through its table
+    const auto it = g_sys_table.upper_bound(off);
+    if (it == g_sys_table.begin()) return nullptr;
+    const auto& [at, bus] = *std::prev(it);
+    const uint64_t in = off - at;
+    return in / 4096 < bus.size() ? reinterpret_cast<const uint8_t*>(bus[in / 4096]) + in % 4096 : nullptr;
+}
+
+static void test_shared() {
+    Client c(15); // a state of its own
+    check(c.caps(abi::kPipeCapsFixed).level == static_cast<uint32_t>(abi::PipeLevel::kFixed), "the fixed-function level");
+    const uint32_t color = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB8G8R8A8Unorm), zs = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kZ24UnormS8Uint);
+    const uint32_t vb = c.create(abi::kGemFlagBuffer, 4096);
+    const auto limit = g_card.sys_limit, max_addr = g_card.sys_max_addr;
+    g_card.sys_limit = 64u << 20, g_card.sys_max_addr = 0xffff'ffffu;
+    g_card.hw_fence = [](fb::FbDev*) { return ++g_fence_token; };
+    g_card.hw_fence_passed = [](fb::FbDev*, uint64_t t) { return t <= g_fence_done; };
+    g_card.hw_rest = shared_rest; // the server reaps when idle
+    g_card.hw_sys_map = [](fb::FbDev*, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+        check(page == 4096 && reinterpret_cast<uintptr_t>(cpu) == bus[0], "arguments of hw_sys_map");
+        off = g_sys_next, g_sys_next += (uint64_t{count} + 1) * page;
+        g_sys_pages = count, ++g_sys_maps;
+        return g_sys_table[off].assign(bus, bus + count), true;
+    };
+    g_card.hw_sys_unmap = [](fb::FbDev*, uint64_t off) { g_sys_unmaps += static_cast<uint32_t>(g_sys_table.erase(off)); };
+
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm, r.width = 3 * 4096 + 100;
+    check(c.call(r) >= 0, "create a shared buffer");
+    const abi::DrmResp a = c.read_resp();
+    check(a.handle && a.shm_id && g_sys_maps == 1 && g_sys_pages == 4, "a draw_tris card with hw_sys_map maps the shared buffer: handle %u, shm %u, %u maps of %u pages",
+          a.handle, a.shm_id, g_sys_maps.load(), g_sys_pages);
+    check(mock::g_kernel.shm_max_addr == g_card.sys_max_addr, "pages of a shared buffer below sys_max_addr: %llx",
+          static_cast<unsigned long long>(mock::g_kernel.shm_max_addr));
+
+    std::vector<Vtx> v(33);
+    for (Vtx& x : v) {
+        rand4(x.pos, -1, 1, 3), x.pos[3] = 1;
+        rand4(x.nrm, -1, 1, 3), rand4(x.col, 0, 1), rand4(x.sec, 0, 1, 3), x.fog = 0;
+        for (auto& t : x.tc) rand4(t, -2, 2, 3), t[3] = 1;
+    }
+    const size_t n = v.size() * sizeof(Vtx);
+    uint8_t* shared = a.shm_id && mock::g_kernel.shm.count(a.shm_id) ? mock::g_kernel.shm[a.shm_id].data() : nullptr;
+    if (shared) memcpy(shared, v.data(), n);
+    gpusrv::BoView bv;
+    if (a.handle) {
+        const uint8_t* cpu = c.peek(a.handle, bv);
+        const uint8_t* card = bv.in_vram ? sys_byte(bv.vram) : nullptr;
+        check(cpu == shared && card && !memcmp(card, v.data(), n) && sys_byte(bv.vram + 3 * 4096 + 99) == shared + 3 * 4096 + 99,
+              "the card reaches what the client wrote at offset %llx", static_cast<unsigned long long>(bv.vram));
+    }
+
+    // The same vertices from an ordinary buffer and from the shared one
+    P::Fixed f;
+    f.modelview = translate(0, 0, -6), f.projection = frustum(1, 1, 1.2f, 30);
+    plain_env(f);
+    std::vector<float> got[2];
+    g_raster = false, g_record = true;
+    c.write_buffer(vb, v.data(), n);
+    for (int k = 0; k < 2 && a.handle; ++k) {
+        c.cmd(GpuCmdOp::kPipeSetTargets).u(1).u(zs).u(0).u(0).u(color).u(0).u(0);
+        c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(k ? a.handle : vb).u(0).u(sizeof(Vtx)).u(0);
+        emit_attribs(c, 0), emit_fixed(c, f);
+        c.cmd(GpuCmdOp::kPipeSetViewport).f(0).f(0).f(kW).f(kH).f(0).f(1);
+        c.cmd(GpuCmdOp::kPipeSetRaster).u(abi::kPipeRsFrontCcw).u(0).u(0).u(0).f(0).f(0).f(0).f(1).f(1).u(0);
+        for (uint32_t u = 0; u < 2; ++u)
+            c.cmd(GpuCmdOp::kPipeSetTexture).u(1).u(u).u(kPipeNone).u(static_cast<uint32_t>(abi::PipeTexTarget::k2D)).u(0x03020100).u(0).u(0);
+        c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(PipePrim::kTriangles)).u(0).u(33).u(1).u(0);
+        g_verts.clear();
+        const int32_t e = c.submit();
+        check(!e, "a draw from the %s buffer: %d", k ? "shared" : "ordinary", e);
+        got[k] = g_verts;
+    }
+    g_raster = true, g_record = false;
+    // bytes: the colours in a vertex are bits, some of them NaN as floats
+    check(!got[0].empty() && got[0].size() == got[1].size() && !memcmp(got[0].data(), got[1].data(), got[0].size() * 4), "the vertices of the shared buffer: %zu floats, %zu of the ordinary one", got[1].size(), got[0].size());
+
+    c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(vb).u(0).u(sizeof(Vtx)).u(0), check(!c.submit(), "the ordinary buffer again");
+    g_fence_done = g_fence_token.load(); // the fences of the closes do not pass yet
+    for (uint32_t h : {a.handle, color, zs, vb})
+        if (h) c.close(h);
+    // a request is answered after the reap that follows the poll
+    check(wait_rest(false), "the server polls the busy driver"), (void)c.caps(abi::kPipeCapsFixed);
+    check(!g_sys_unmaps, "no unmap before the fence passed");
+    g_fence_done = ~uint64_t{0};
+    check(wait_rest(true), "the server polls the driver again until it is idle"), (void)c.caps(abi::kPipeCapsFixed);
+    check(g_sys_unmaps == g_sys_maps && g_sys_table.empty(), "the shared buffer is unmapped after its fence: %u of %u", g_sys_unmaps.load(), g_sys_maps.load());
+    printf("shared: %u buffer of %u pages mapped for the card and unmapped, %zu vertex floats the same as from an ordinary buffer\n", g_sys_maps.load(), g_sys_pages,
+           got[1].size());
+    g_card.sys_limit = limit, g_card.sys_max_addr = max_addr;
+    // hw_rest stays: the idle server may be calling it
+    g_card.hw_fence = nullptr, g_card.hw_fence_passed = nullptr, g_card.hw_sys_map = nullptr, g_card.hw_sys_unmap = nullptr;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
@@ -1244,12 +1933,28 @@ int main(int argc, char** argv) {
     if (!g_fail) {
         test_vertices(fo, rounds * 2);
         test_images(fo, ro, rounds, out);
+        {
+            const uint64_t seed = g_seed; // the tests after keep their own scenes
+            test_smooth(fo, ro, std::max(rounds / 2, 20u)), g_seed = seed;
+        }
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
-        test_slices(fo, rounds);
-        test_copies(fo);
+        test_slices(fo, rounds), test_restart(), test_point_grid(fo), test_line_ends(fo, ro);
+        test_copies(fo), test_kept(fo);
+        const uint64_t seed = g_seed; // the same scenes with views within a tile; the tests after keep their own
+        test_tiles(fo, std::max(rounds / 10, 3u));
+        const uint64_t after = g_seed;
+        g_seed = seed, test_tiles(fo, std::max(rounds / 10, 3u), true), g_seed = after;
         test_validation(fo, rounds * 40);
+        // a rasterizer with a range of coordinates just beyond the target: tnl cuts to it, the pictures stay the same
+        g_card.tnl_coord_min = -1.5f, g_card.tnl_coord_max = static_cast<float>(kW) + 1.5f;
+        test_images(fo, ro, std::max(rounds / 2, 20u), out), test_range(fo, std::max(rounds * 5, 1000u));
+        g_card.tnl_coord_min = -1e30f, g_card.tnl_coord_max = 1e30f;
+        test_shared(); // last: its random vertices leave the others as they were
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
+    if (g_keyed) printf("placed textures: %u, back: %u\n", g_placed_n, g_unplaced_n);
+    if (g_texel_fn && !g_keyed) check(g_texels > 0, "texels of FIXED_TEXEL: %llu", static_cast<unsigned long long>(g_texels.load()));
+    if (g_force_sw) check(gpusrv::g_pipe_sw_draws > 0, "software draws of FIXED_SW: %llu", static_cast<unsigned long long>(gpusrv::g_pipe_sw_draws));
     printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

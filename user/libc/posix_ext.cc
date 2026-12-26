@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "common/ipv6.h"
 #include "common/ring_client.h"
 #include "abi/syscall.h"
 #include "abi/vdso.h"
@@ -191,6 +192,7 @@ char* strerror(int errnum) {
     case EPIPE:        return const_cast<char*>("Broken pipe");
     case ECONNREFUSED: return const_cast<char*>("Connection refused");
     case ETIMEDOUT:    return const_cast<char*>("Connection timed out");
+    case ENOMEDIUM:    return const_cast<char*>("No medium found");
     default:           return const_cast<char*>("Unknown error");
     }
 }
@@ -360,6 +362,7 @@ static int terminal_error(int32_t status) {
     switch (status) {
         case abi::kErrBadFd: errno = EBADF; break;
         case abi::kErrNotTty: errno = ENOTTY; break;
+        case abi::kErrPerm: errno = EPERM; break;
         case abi::kErrInval: errno = EINVAL; break;
         case abi::kErrNotImpl: errno = ENOTSUP; break;
         case abi::kErrNoMem: errno = ENOMEM; break;
@@ -371,6 +374,52 @@ static int terminal_error(int32_t status) {
     return -1;
 }
 
+static int record_lock(int fd, int cmd, struct flock* lock) {
+    if (!lock) { errno = EFAULT; return -1; }
+    if (lock->l_type < F_RDLCK || lock->l_type > F_UNLCK) { errno = EINVAL; return -1; }
+    off_t base = 0;
+    if (lock->l_whence == SEEK_CUR) {
+        base = lseek(fd, 0, SEEK_CUR);
+        if (base < 0) return -1;
+    } else if (lock->l_whence == SEEK_END) {
+        struct stat st;
+        if (fstat(fd, &st)) return -1;
+        base = st.st_size;
+    } else if (lock->l_whence != SEEK_SET) { errno = EINVAL; return -1; }
+    off_t first, last = INT64_MAX;
+    const off_t len = lock->l_len;
+    if (__builtin_add_overflow(base, lock->l_start, &first)) { errno = EOVERFLOW; return -1; }
+    if (first < 0) { errno = EINVAL; return -1; }
+    if (len < 0) {
+        last = first - 1;
+        first += len;
+        if (first < 0) { errno = EINVAL; return -1; }
+    } else if (len && __builtin_add_overflow(first, len - 1, &last)) { errno = EOVERFLOW; return -1; }
+    abi::FileLock q{static_cast<uint64_t>(first), static_cast<uint64_t>(last), static_cast<uint32_t>(lock->l_type), 0};
+    const auto op = cmd == F_GETLK ? abi::FileControl::kGetLock : abi::FileControl::kSetLock;
+    for (;;) {
+        const int32_t r = krnl_libc::file_control(fd, nullptr, op, &q, sizeof(q));
+        if (r == 0) break;
+        if (r == abi::kErrWouldBlock && cmd == F_SETLKW) {
+            if (usleep(10000)) return -1;
+            continue;
+        }
+        errno = r == abi::kErrWouldBlock ? EAGAIN : r == abi::kErrNoMem ? ENOLCK :
+                r == abi::kErrBadFd ? EBADF : r == abi::kErrIntr ? EINTR : r == abi::kErrNotImpl ? ENOTSUP : EINVAL;
+        return -1;
+    }
+    if (cmd == F_GETLK) {
+        lock->l_type = q.type;
+        if (q.type != F_UNLCK) {
+            lock->l_whence = SEEK_SET;
+            lock->l_start = q.first;
+            lock->l_len = q.last == INT64_MAX ? 0 : q.last - q.first + 1;
+            lock->l_pid = q.pid;
+        }
+    }
+    return 0;
+}
+
 int fcntl(int fd, int cmd, ...) {
     static_assert(O_RDWR == (abi::kOpenRead | abi::kOpenWrite) && O_APPEND == abi::kOpenAppend);
     const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
@@ -380,6 +429,11 @@ int fcntl(int fd, int cmd, ...) {
     }
     va_list ap;
     va_start(ap, cmd);
+    if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+        auto* lock = va_arg(ap, struct flock*);
+        va_end(ap);
+        return record_lock(fd, cmd, lock);
+    }
     const int arg = cmd == F_SETFL || cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD ? va_arg(ap, int) : 0;
     va_end(ap);
     const int access = krnl_libc::is_sock(fd) ? O_RDWR : status & (O_RDWR | O_APPEND);
@@ -403,6 +457,10 @@ int fcntl(int fd, int cmd, ...) {
 }
 
 int ioctl(int fd, unsigned long request, ...) {
+    if (request == TIOCSCTTY || request == TIOCNOTTY) {
+        const auto cmd = request == TIOCSCTTY ? abi::TtyControl::kSetControlling : abi::TtyControl::kDetachControlling;
+        return terminal_error(krnl_libc::tty_control(fd, cmd, nullptr, 0));
+    }
     if (request != TIOCGWINSZ && request != TIOCSWINSZ && request != FIONBIO) {
         const int32_t status = krnl_libc::file_status(fd, abi::kStatusGet);
         return terminal_error(status < 0 ? status : abi::kErrNotTty);
@@ -436,14 +494,72 @@ int isatty(int fd) {
     (void)terminal_error(status < 0 ? status : abi::kErrNotTty);
     return 0;
 }
-int rmdir(const char* path) { return unlink(path); }
-uid_t getuid(void) { return 0; }
-uid_t geteuid(void) { return 0; }
-gid_t getgid(void) { return 0; }
 
-int access(const char* path, int /*mode*/) {
+// The kernel has one pair of ids for each process.
+static uint32_t ids(void) {
+    return static_cast<uint32_t>(usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kSetUid, UINT32_MAX, 0, 0, 0, 2)));
+}
+static int set_ids(uint32_t uid, uint32_t gid) {
+    const int32_t r = uid > 0xFFFFu || gid > 0xFFFFu ? static_cast<int32_t>(abi::kErrInval)
+        : usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kSetUid, uid, 0, 0, gid, 2));
+    if (r == 0) return 0;
+    errno = r == abi::kErrPerm ? EPERM : EINVAL;
+    return -1;
+}
+uid_t getuid(void) { return ids() & 0xFFFFu; }
+uid_t geteuid(void) { return getuid(); }
+gid_t getgid(void) { return ids() >> 16; }
+gid_t getegid(void) { return getgid(); }
+int setuid(uid_t uid) { return uid == getuid() ? 0 : set_ids(uid, getgid()); }
+int setgid(gid_t gid) { return gid == getgid() ? 0 : set_ids(getuid(), gid); }
+
+static int32_t groups_call(uint32_t op, uint16_t* list, uint32_t n) {
+    return usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kGroups, 0, reinterpret_cast<uintptr_t>(list), n, op, 2));
+}
+
+int getgroups(int size, gid_t* list) {
+    const int32_t n = groups_call(abi::kGroupsGet, nullptr, 0);
+    if (size == 0 || n <= 0) return n;
+    if (size < n) { errno = EINVAL; return -1; }
+    auto* const ids16 = static_cast<uint16_t*>(malloc(static_cast<size_t>(n) * sizeof(uint16_t)));
+    if (!ids16) { errno = ENOMEM; return -1; }
+    const bool ok = groups_call(abi::kGroupsGet, ids16, static_cast<uint32_t>(n)) == n;
+    for (int32_t i = 0; ok && i < n; ++i) list[i] = ids16[i];
+    free(ids16);
+    if (!ok) errno = EINVAL;
+    return ok ? n : -1;
+}
+
+int setgroups(size_t size, const gid_t* list) {
+    if (size > 0x10000u) { errno = EINVAL; return -1; }
+    auto* const ids16 = static_cast<uint16_t*>(malloc(size * sizeof(uint16_t) + 1));
+    if (!ids16) { errno = ENOMEM; return -1; }
+    int32_t r = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (list[i] > 0xFFFFu) r = abi::kErrInval;
+        ids16[i] = static_cast<uint16_t>(list[i]);
+    }
+    if (r == 0) r = groups_call(abi::kGroupsSet, ids16, static_cast<uint32_t>(size));
+    free(ids16);
+    if (r == 0) return 0;
+    errno = r == abi::kErrPerm ? EPERM : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    return -1;
+}
+
+int access(const char* path, int mode) {
     struct stat st{};
-    return stat(path, &st);
+    if (!path) { errno = EFAULT; return -1; }
+    if (stat(path, &st) != 0) return -1;
+    abi::FileAttributes a{};
+    if (mode == F_OK || krnl_libc::file_control(-1, path, abi::FileControl::kStat, &a, sizeof(a)) < 0) return 0;
+    const uint32_t uid = getuid(), want = static_cast<uint32_t>(mode) & 7u;
+    uint32_t bits = a.mode;
+    if (uid == 0) bits = 6u | ((a.mode & 0111u) != 0 || S_ISDIR(st.st_mode) ? 1u : 0u);
+    else if (uid == a.uid) bits >>= 6;
+    else if (usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kGroups, static_cast<uint32_t>(getpid()), 0, a.gid, abi::kGroupsTest, 2)) > 0) bits >>= 3;
+    if ((bits & want) == want) return 0;
+    errno = EACCES;
+    return -1;
 }
 
 int gethostname(char* name, size_t len) {
@@ -479,8 +595,10 @@ int inet_aton(const char* cp, struct in_addr* inp) {
     for (int i = 0; i < 4; ++i) {
         if (!isdigit(static_cast<unsigned char>(*p))) return 0;
         uint32_t v = 0;
-        while (isdigit(static_cast<unsigned char>(*p))) { v = v * 10u + static_cast<uint32_t>(*p++ - '0'); }
-        if (v > 255u) return 0;
+        while (isdigit(static_cast<unsigned char>(*p))) {
+            v = v * 10u + static_cast<uint32_t>(*p++ - '0');
+            if (v > 255u) return 0;
+        }
         parts[i] = v;
         if (i < 3) { if (*p++ != '.') return 0; }
     }
@@ -500,15 +618,43 @@ char* inet_ntoa(struct in_addr in) {
     return const_cast<char*>(inet_ntop(AF_INET, &in, buf, sizeof(buf)));
 }
 
+const in6_addr in6addr_any = IN6ADDR_ANY_INIT;
+const in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
+
 int inet_pton(int af, const char* src, void* dst) {
-    if (af != AF_INET || !src || !dst) return 0;
-    return inet_aton(src, static_cast<struct in_addr*>(dst));
+    if (!src || !dst) return 0;
+    if (af == AF_INET) {
+        in_addr ip;
+        if (!inet_aton(src, &ip)) return 0;
+        memcpy(dst, &ip, sizeof(ip));
+        return 1;
+    }
+    if (af != AF_INET6) { errno = EAFNOSUPPORT; return -1; }
+    return usr::parse_ip6(src, strlen(src), static_cast<uint8_t*>(dst),
+        [](const char* p, size_t n, uint8_t* tail) {
+            in_addr addr;
+            if (n >= INET_ADDRSTRLEN || !inet_aton(p, &addr)) return false;
+            memcpy(tail, &addr, 4);
+            return true;
+        });
 }
 
 const char* inet_ntop(int af, const void* src, char* dst, socklen_t size) {
-    if (af != AF_INET || !src || !dst || size < 16) return nullptr;
-    const uint32_t h = ntohl(static_cast<const struct in_addr*>(src)->s_addr);
-    snprintf(dst, size, "%u.%u.%u.%u", h >> 24, (h >> 16) & 0xFFu, (h >> 8) & 0xFFu, h & 0xFFu);
+    if (!src || !dst) return nullptr;
+    char text[INET6_ADDRSTRLEN];
+    if (af == AF_INET) {
+        uint32_t ip;
+        memcpy(&ip, src, sizeof(ip));
+        const uint32_t h = ntohl(ip);
+        snprintf(text, sizeof(text), "%u.%u.%u.%u", h >> 24, (h >> 16) & 255u, (h >> 8) & 255u, h & 255u);
+    } else if (af == AF_INET6) {
+        char* p = text;
+        usr::format_ip6(static_cast<const uint8_t*>(src), [&](char c) { *p++ = c; });
+        *p = 0;
+    } else { errno = EAFNOSUPPORT; return nullptr; }
+    const size_t n = strlen(text) + 1;
+    if (n > size) { errno = ENOSPC; return nullptr; }
+    memcpy(dst, text, n);
     return dst;
 }
 

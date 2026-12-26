@@ -4,14 +4,19 @@
 
 #include "elf.h"
 
+#include "abi/elf.h"
+
 namespace kern {
 
 namespace {
+
+using namespace abi::elf;
 
 constexpr uint16_t kEtExec = 2;
 constexpr uint16_t kEtDyn  = 3;
 
 constexpr uint16_t kEm386     = 3;
+constexpr uint16_t kEm860     = 7;
 constexpr uint16_t kEmMips    = 8;
 constexpr uint16_t kEmPpc     = 20;
 constexpr uint16_t kEmPpc64   = 21;
@@ -21,7 +26,6 @@ constexpr uint16_t kEmX86_64  = 62;
 constexpr uint16_t kEmAarch64 = 183;
 constexpr uint16_t kEmRiscv   = 243;
 
-constexpr uint32_t kPtLoad    = 1;
 constexpr uint32_t kPtDynamic = 2;
 constexpr uint32_t kPtInterp  = 3;
 constexpr uint32_t kPtPhdr    = 6;
@@ -39,88 +43,6 @@ constexpr uint64_t kDtRelsz          = 18;
 constexpr uint64_t kDtRelent         = 19;
 constexpr uint64_t kDtMipsLocalGotno = 0x7000000aULL;
 
-struct Elf32Ehdr {
-    uint8_t  e_ident[16];
-    uint16_t e_type;
-    uint16_t e_machine;
-    uint32_t e_version;
-    uint32_t e_entry;
-    uint32_t e_phoff;
-    uint32_t e_shoff;
-    uint32_t e_flags;
-    uint16_t e_ehsize;
-    uint16_t e_phentsize;
-    uint16_t e_phnum;
-};
-
-struct Elf32Phdr {
-    uint32_t p_type;
-    uint32_t p_offset;
-    uint32_t p_vaddr;
-    uint32_t p_paddr;
-    uint32_t p_filesz;
-    uint32_t p_memsz;
-    uint32_t p_flags;
-    uint32_t p_align;
-};
-
-struct Elf32Dyn {
-    int32_t  d_tag;
-    uint32_t d_val;
-};
-
-struct Elf32Rel {
-    uint32_t r_offset;
-    uint32_t r_info;
-};
-
-struct Elf32Rela {
-    uint32_t r_offset;
-    uint32_t r_info;
-    int32_t  r_addend;
-};
-
-struct Elf64Ehdr {
-    uint8_t  e_ident[16];
-    uint16_t e_type;
-    uint16_t e_machine;
-    uint32_t e_version;
-    uint64_t e_entry;
-    uint64_t e_phoff;
-    uint64_t e_shoff;
-    uint32_t e_flags;
-    uint16_t e_ehsize;
-    uint16_t e_phentsize;
-    uint16_t e_phnum;
-};
-
-struct Elf64Phdr {
-    uint32_t p_type;
-    uint32_t p_flags;
-    uint64_t p_offset;
-    uint64_t p_vaddr;
-    uint64_t p_paddr;
-    uint64_t p_filesz;
-    uint64_t p_memsz;
-    uint64_t p_align;
-};
-
-struct Elf64Dyn {
-    int64_t  d_tag;
-    uint64_t d_val;
-};
-
-struct Elf64Rel {
-    uint64_t r_offset;
-    uint64_t r_info;
-};
-
-struct Elf64Rela {
-    uint64_t r_offset;
-    uint64_t r_info;
-    int64_t  r_addend;
-};
-
 bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
     const uint32_t r_type = is64 ? static_cast<uint32_t>(r_info & 0xFFFFFFFFULL)
                                  : static_cast<uint32_t>(r_info & 0xFFu);
@@ -130,6 +52,7 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
         case kEmArm:     return r_type == 23u; // R_ARM_RELATIVE
         case kEmX86_64:  return r_type == 8u;
         case kEm386:     return r_type == 8u;
+        case kEm860:     return r_type == 5u; // R_860_RELATIVE
         case kEmPpc:
         case kEmPpc64:
         case kEmSparcV9: return r_type == 22u;
@@ -296,16 +219,19 @@ bool load_segment(const hal::HalOps& ops,
             }
             pa = pmm.alloc_page(PageUse::kUser);
             if (pa == 0) {
+                res.no_mem = true;
                 return false;
             }
             ops.phys_zero(pa, Pmm::kPageSize);
             if (!ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), pa, page_flags)) {
                 pmm.free_page(pa);
+                res.no_mem = true;
                 return false;
             }
             if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags))) {
                 ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), 0, 0);
                 pmm.free_page(pa);
+                res.no_mem = true;
                 return false;
             }
         }
@@ -509,6 +435,14 @@ constexpr uint16_t host_elf_machine() {
     return 8u;   // EM_MIPS
 #elif defined(__ia64__)
     return 50u;  // EM_IA_64
+#elif defined(__alpha__)
+    return 0x9026u; // EM_ALPHA (unofficial GNU/Linux Alpha e_machine)
+#elif defined(__hppa__)
+    return 15u;     // EM_PARISC
+#elif defined(__m68k__)
+    return 4u;      // EM_68K
+#elif defined(__i860__)
+    return 7u;      // EM_860
 #else
     return 0u;
 #endif
@@ -526,7 +460,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     if (!elf_data || elf_size < 16) {
         return res;
     }
-    if (elf_data[0] != 0x7F || elf_data[1] != 'E' || elf_data[2] != 'L' || elf_data[3] != 'F') {
+    if (memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
         return res;
     }
 

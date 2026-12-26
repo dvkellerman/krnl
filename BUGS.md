@@ -12,10 +12,16 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 ### Remediation status (2026-12-14, branch `bugs-fix`)
 - **Kernel & HAL Critical (`C1`–`C6`)**: **Fixed** — unified bounds-checked `emit_read_result`/`validate_shm_range` (`C1`, `M5`, `D4`), per-SHM ACL + unmap/refcount + Core 1 CAS retain (`C2`, `C3`), `CR0.WP` + `handle_protect` `kPageFlagCow` propagation + D/W-bit checks in `copy_to_user` across x86/x86_64/ppc64/mips64/sparc64 (`C4`), `cld` + user-mode-only trap frame save + supervisor stack-switch guards across x86/x86_64/riscv64/aarch64/ppc/ppc64/mips64 (`C5`), and authenticated IPC replies (`C6`).
 - **Kernel & HAL High (`H1`–`H10`)**: **Fixed** — uid/gid inheritance on all spawn paths incl. Core 1 (`H1`), zeroed IPC msg credentials (`H2`), normalized path resolution (`H3`), saved `pending_open_flags` (`H4`), `kill_aspace_threads` on reap/exec (`H5`), isolated Core 1 fault handling + free-slot handoff (`H6`), exclusive PCI bind + MSI vector/arch validation + IRQ owner cleanup (`H7`), service squatting & global bind guards (`H8`), overflow-safe/cross-page ELF loader (`H9`), and full 64-entry MIPS64 TLB flush (`H10`).
-- **Kernel & Server Medium**: **Fixed** `M1`–`M5`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` now authenticates; see M18). Remaining lower-priority items: `M6` (CSPRNG), `M7` (`/proc` info filtering), `M9`, `M12` (FPU/SIMD context save), `M13`–`M15`, and long-term `D1`–`D7`.
+- **Kernel & Server Medium**: **Fixed** `M1`–`M6`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` now authenticates; see M18). Remaining lower-priority items: `M7` (`/proc` info filtering), `M9`, `M12` (FPU/SIMD context save), `M13`–`M15`, and long-term `D1`–`D7`.
 - **PCI BAR infrastructure (DESIGN.md §27)**: `M10` now fully resolved — every BAR mapping is sized from the probed BAR in a per-arch device VA window (no fixed page counts, no `fb_vsize`). `G-M3` Intel part resolved — i915/i965 map the whole BAR0, so the GTT inspection path is live. GART remains open.
 - **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and a real GLSL 1.10/1.20 implementation on the programmable pipe ABI (`G-H9`, see below).
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Partially fixed: `G-M10` (`GL_POSITION` eye transform, scissor / colour mask honoured by clears on the pipe path), `G-M11` (GLSL object tables, uniforms, VBO GPU copies and streaming are dynamically sized). Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M12`, `G-M13`.
+
+### SMB client and boot image (2026-12-23)
+- **SMB at boot only without a login**: init passes `smb-srv` the target of `smb=` on the kernel command line, but no
+  `user=` and `pass=`. Mounts through `/dev/smb` take them.
+- **Small boot images**: m68k, sparc32, PReP and NuBus leave out `smb-srv`, `btrfs-srv`, `squashfs-srv` and `udf-srv`,
+  as they do `gpu-srv`.
 
 ### Open after the PR #14–#24 merge (2026-12-14)
 - **Rivr nc over loopback**: `printf 'GET ...' | /ext2/bin/nc 127.0.0.1 8082` exits 1 against the
@@ -193,17 +199,14 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   (`hal/mips64/sgi-ip32/hal.cc:175`); ASID reused without flush → new process can
   reach the previous owner's freed frames.
 
-### H11. ext2-srv ignores permission bits on open (separate change)
-- `fs/ext2-srv/main.cc` only refuses writes to a regular file without any write bit; owner, group
-  and other bits against `client_uid`/`client_gid` are not checked, so uid 1000 reads a root file
-  with mode 0600. KPFS had this check and the `uid_perm` self-test (uid 1000: 0600 file → EPERM,
-  0644 file read OK and write EPERM); both went with KPFS. Add the check to the open path of
-  ext2-srv and bring the test back on `/ext2/tmp`.
+### H11. ext2-srv ignores permission bits on open
+- **Fixed** (2026-12-23): all file servers check owner, group and other bits with the same code (`user/common/access.h`,
+  `user/common/path_walk.h`, docs/users.md). `scripts/test-access.cc` and `scripts/test-users.py` cover it, and the
+  `uid_perm` self-test is back.
 
 ### H12. No file locks
-- KPFS had the only advisory locks (`flock` through `/fs/ctl`); nothing else implements them and no
-  program in the tree uses them now. A future `flock()`/`fcntl(F_SETLK)` has to fail with
-  `ENOLCK` (or `ENOSYS`) on servers without locks, never report a lock it does not hold.
+- **Fixed** for `fcntl()`: `ext2-srv` has record locks (`FileControl::kSetLock`); servers without locks return an error. There
+  is no `flock()`.
 
 ---
 
@@ -227,8 +230,11 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   after the (wrapping) check (`kern/main.cc:1633`, `2637`).
 - **M6** `/dev/urandom` is xoshiro256** seeded from timer/RTC, not a CSPRNG
   (`kern/main.cc:2229`).
+  *Resolved: ChaCha20, seeded from RDSEED/RDRAND and interrupt timing (`kern/random.cc`); `/dev/random` waits for a good
+  seed.*
 - **M7** Information exposure to every task: `/proc/<pid>/status` incl. caps,
   `/proc/<pid>/fds`, `/proc/top`, `/dev/klog`, `/dev/pci`, `/boot/*`.
+  *`/proc/cmdline` is for uid 0 only since 2026-12-23, and paths in `/dev` that a server opens to nobody else.*
 - **M8** Fallback ring path writes back user-owned `sq_tail`/`cq_head`
   (`kern/main.cc:5096`) → lost updates; neither ring path checks CQ overflow.
 - **M9** Service `kRead` returns `sqe.len` regardless of server result
@@ -263,9 +269,8 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   `kCapSuper | kCapSpawn | kCapBind`, the capabilities of the console `sh`. Each login gets
   `sh --pty` with exactly those capabilities, so a login equals console access. The comparison is
   constant-time, failures are delayed by 2 s and logged with the peer, three failures close the
-  connection, idle logins time out after 60 s. Residual risks: telnet is clear text, every
-  local task can read the password from `/proc/cmdline` (see `M7`), and there is no per-user
-  account or capability reduction for remote shells.
+  connection, idle logins time out after 60 s. Residual risk: telnet is clear text. With `rshd.login`
+  users log in with their own account and without root's capabilities (docs/users.md).
 - **M19** ~~Console tools truncate and drop data on real hardware~~ **Fixed** (2026-12-14, verified on
   the K8 test machine): the shell's `cat`, `dmesg`, `lspci` and term read to EOF; the kernel applied
   the `/dev/klog` and boot-module read offset twice; devmgr, init, tmpfs-srv, net-srv, wm-srv,
@@ -518,7 +523,6 @@ GPU memory corruption equals physical memory access.
   Matrox WARP = `i965:172`); failed probes do not free DMA.
 - Standalone `virtio-gpu/main.cc` is a stub that resets the device and reports `hw=1`.
 - TGSI register index unbounded in `common/gpu_util.h:163-166`.
-- `kTexUpload` command limited to 65529 texels by the u16 `words` field.
 - Quake on nv-tesla (2026-12-15): fixed the per-frame CPU readback of warp textures. libGL now sends
   `glCopyTexSubImage2D` (level 0) as `kTexCopy` and `glGenerateMipmap`/GL_GENERATE_MIPMAP as `kTexGenMips`;
   the GLSL pipe copy of such textures refreshes lazily when a program samples it. Clipped triangles go
@@ -565,13 +569,10 @@ GPU memory corruption equals physical memory access.
 - `gpu::core::GpuDriverOps`, `caps.h`, `variant_cache.h`, `PipelineDesc`/`DirtyMask`
   are unused; the real interface is the 40-hook `FbDev` table shaped after the
   Matrox G400 (fixed-function flag bits in the ABI).
-- All vertex processing runs on the client CPU, even on VirGL; the command
-  stream carries clipped screen-space 16.16 vertices, so DESIGN §3 tier 2/3 is
-  unreachable. Every request is write + read (two IPCs); CS submit is synchronous.
+- Every request is write + read (two IPCs); CS submit is synchronous.
 - Duplication: i915/i965 (ring, I2C, blitter, cursor, modes, already drifted),
   ati-radeon/r300 (DDC, CRTC/PPLL, 2D, CP reset), r300-R500/r600 (AVIVO mode set),
-  r600/GCN (VRAM layout, probe, alloc_vb, state maps), vk_core/gl_ctx (drm calls,
-  batcher), gpu-srv `SwRasterState` built inline 4x despite `make_sw_rs`.
+  r600/GCN (VRAM layout, probe, alloc_vb, state maps), vk_core/gl_ctx (drm calls).
 - DESIGN.md stale: `fb-srv`, missing r300/r600/GCN/i915/i965, nonexistent
   `parse_glsl.cc`/`vram_alloc.h`/`cmd_ring.h`, virtio resource ids, EDID
   preferred-mode claim, GL 1.5 / 64 VBO / 512 KiB numbers.

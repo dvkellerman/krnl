@@ -1,4 +1,4 @@
-// Software 2D fills, copies, composition and text (rivr JIT on JIT-enabled targets, C++ fallback otherwise)
+// Software 2D fills, copies, composition and text (rivr native JIT + SMP)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,7 +6,6 @@
 #include "abi/endian.h"
 #include "core/util/sw_2d_jit.h"
 #include "core/util/sw_pool.h"
-#include "core/vec.h"
 
 namespace gpu::sw2d {
 
@@ -44,6 +43,7 @@ uint16_t widen(uint32_t v, Chan2d c, uint16_t absent) {
     case 6: return kW6.v[v];
     case 10: return static_cast<uint16_t>((v * 65535u + 511u) / 1023u);
     case 4: return static_cast<uint16_t>(v * 4369u);
+    case 3: return static_cast<uint16_t>((v * 65535u + 3u) / 7u);
     case 2: return static_cast<uint16_t>(v * 21845u);
     case 1: return v ? 65535 : 0;
     default: return absent;
@@ -127,78 +127,9 @@ bool inside_axis(const Axis a[2], uint32_t w, uint32_t h, uint32_t& sx, uint32_t
     return true;
 }
 
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
 uint32_t px_to_argb8888(const Px& c) {
     return narrow(c.a, {24, 8}) | narrow(c.r, {16, 8}) | narrow(c.g, {8, 8}) | narrow(c.b, {0, 8});
 }
-#else
-constexpr uint32_t kSpan = 64;
-
-void read_span(const Surf& s, const Tap* x, Tap y, uint32_t n, Px* out) {
-    const Fmt2dInfo& f = fmt2d(s.fmt);
-    const uint32_t bytes = f.bytes();
-    if (f.bpp >= 8) {
-        const volatile uint8_t* row = at(s, 0, y.i0);
-        for (uint32_t i = 0; i < n; ++i) out[i] = unpack(load(row + size_t{x[i].i0} * bytes, bytes), f);
-    } else {
-        for (uint32_t i = 0; i < n; ++i) out[i] = read_px(s, x[i].i0, y.i0);
-    }
-}
-
-void read_linear(const Surf& s, const Tap* x, Tap y, uint32_t n, Px* out) {
-    for (uint32_t i = 0; i < n; ++i) {
-        const Tap& t = x[i];
-        const Px p[4] = {read_px(s, t.i0, y.i0), read_px(s, t.i1, y.i0), read_px(s, t.i0, y.i1), read_px(s, t.i1, y.i1)};
-        const uint32_t w[4] = {(256 - t.f) * (256 - y.f), t.f * (256 - y.f), (256 - t.f) * y.f, t.f * y.f};
-        uint32_t r = 0x8000, g = 0x8000, b = 0x8000, a = 0x8000;
-        for (uint32_t k = 0; k < 4; ++k) r += p[k].r * w[k], g += p[k].g * w[k], b += p[k].b * w[k], a += p[k].a * w[k];
-        out[i] = {static_cast<uint16_t>(r >> 16), static_cast<uint16_t>(g >> 16), static_cast<uint16_t>(b >> 16),
-                  static_cast<uint16_t>(a >> 16)};
-    }
-}
-
-enum class Factor : uint8_t { kZero, kOne, kAlpha, kInvAlpha };
-struct OpFactors {
-    Factor s, d;
-};
-constexpr OpFactors kOps[] = {
-    {Factor::kZero, Factor::kZero},     {Factor::kOne, Factor::kZero},      {Factor::kZero, Factor::kOne},
-    {Factor::kOne, Factor::kInvAlpha},  {Factor::kInvAlpha, Factor::kOne},  {Factor::kAlpha, Factor::kZero},
-    {Factor::kZero, Factor::kAlpha},    {Factor::kInvAlpha, Factor::kZero}, {Factor::kZero, Factor::kInvAlpha},
-    {Factor::kAlpha, Factor::kInvAlpha}, {Factor::kInvAlpha, Factor::kAlpha}, {Factor::kInvAlpha, Factor::kInvAlpha},
-    {Factor::kOne, Factor::kOne},
-};
-static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<uint32_t>(CompOp::kCount));
-
-uint32_t factor(Factor f, uint32_t a) {
-    return f == Factor::kZero ? 0 : f == Factor::kOne ? 65535 : f == Factor::kAlpha ? a : 65535 - a;
-}
-
-uint16_t blend_ch(uint32_t s, uint32_t fs, uint32_t d, uint32_t fd) {
-    const uint64_t t = uint64_t{s} * fs + uint64_t{d} * fd;
-    return t >= 65535ull * 65535ull ? 65535 : static_cast<uint16_t>(div65535(static_cast<uint32_t>(t)));
-}
-
-void blend_span(volatile uint8_t* p, const Fmt2dInfo& f, CompOp op, const Px* s, uint32_t n) {
-    const uint32_t bytes = f.bytes();
-    const OpFactors o = kOps[static_cast<uint32_t>(op)];
-    if (o.s == Factor::kOne && o.d == Factor::kZero) {
-        for (uint32_t i = 0; i < n; ++i, p += bytes) store(p, bytes, pack(s[i], f));
-        return;
-    }
-    for (uint32_t i = 0; i < n; ++i, p += bytes) {
-        const Px d = unpack(load(p, bytes), f);
-        const uint32_t fs = factor(o.s, d.a), fd = factor(o.d, s[i].a);
-        const Px r = {blend_ch(s[i].r, fs, d.r, fd), blend_ch(s[i].g, fs, d.g, fd), blend_ch(s[i].b, fs, d.b, fd),
-                      blend_ch(s[i].a, fs, d.a, fd)};
-        store(p, bytes, pack(r, f));
-    }
-}
-
-void scale_span(Px* s, uint32_t n, const Px& c) {
-    for (uint32_t i = 0; i < n; ++i) s[i] = {mul(s[i].r, c.r), mul(s[i].g, c.g), mul(s[i].b, c.b), mul(s[i].a, c.a)};
-}
-#endif
 
 } // namespace
 
@@ -206,7 +137,6 @@ bool inside(const Quad& q, uint32_t& sx, uint32_t& sy) { return inside_axis(q.s,
 
 void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
     const uint32_t bytes = fmt2d(d.fmt).bytes();
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (w >= 16 && (bytes == 1 || bytes == 2 || bytes == 4)) {
         if (const jit::FillRowFn fn = jit::lookup_fill(static_cast<uint8_t>(bytes))) {
             const int nt = (uint64_t{w} * h >= 65536 && h >= 32) ? sw_pool::ncpus() : 1;
@@ -222,7 +152,6 @@ void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_
             return;
         }
     }
-#endif
     for (uint32_t r = 0; r < h; ++r) {
         volatile uint8_t* p = at(d, x, y + r);
         uint32_t i = 0;
@@ -246,7 +175,6 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
     const uintptr_t da0 = reinterpret_cast<uintptr_t>(at(d, dx, dy));
     const uintptr_t sa0 = reinterpret_cast<uintptr_t>(at(s, sx, sy));
     const bool back = da0 > sa0;
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     // Non-overlapping fast path using rivr JIT SIMD MemCopy.
     const uintptr_t dist0 = back ? da0 - sa0 : sa0 - da0;
     if (n >= 64 && dist0 >= n) {
@@ -270,7 +198,6 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
             return;
         }
     }
-#endif
     for (uint32_t i = 0; i < h; ++i) {
         const uint32_t r = back ? h - 1 - i : i;
         volatile uint8_t* dp = at(d, dx, dy + r);
@@ -304,7 +231,7 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
     }
 }
 
-bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n) {
+bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n, const Box* clip) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &sf = fmt2d(src.fmt);
     if (p.op == CompOp::kDst) return true;
     const bool straight = p.flags & abi::kCompStraight, linear = p.flags & abi::kCompLinear;
@@ -312,22 +239,26 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
     const bool clear = p.op == CompOp::kClear || (!p.has_src && !p.has_mask && p.op == CompOp::kSrc);
     const Px c = p.has_src || straight ? premultiply(p.color) : Px{widen(p.color, {16, 8}, 0), widen(p.color, {8, 8}, 0),
                                                                    widen(p.color, {0, 8}, 0), widen(p.color, {24, 8}, 0)};
-#if !defined(GPU_HAVE_RIVR_JIT) || !GPU_HAVE_RIVR_JIT
-    Vec<Tap> sx, mx;
-#endif
     for (; n; --n, ++q) {
+        // the part of the quad within clip from (cx, cy) on, positions sampled as for all of it
+        uint32_t cx = 0, cy = 0, cw = q->w, ch = q->h;
+        if (clip) {
+            const uint32_t x0 = q->x > clip->x0 ? q->x : clip->x0, y0 = q->y > clip->y0 ? q->y : clip->y0;
+            const uint32_t x1 = q->x + q->w < clip->x1 ? q->x + q->w : clip->x1, y1 = q->y + q->h < clip->y1 ? q->y + q->h : clip->y1;
+            if (x0 >= x1 || y0 >= y1) continue;
+            cx = x0 - q->x, cy = y0 - q->y, cw = x1 - x0, ch = y1 - y0;
+        }
         if (clear) {
-            fill(d, q->x, q->y, q->w, q->h, p.op == CompOp::kClear ? 0 : pack(c, df));
+            fill(d, q->x + cx, q->y + cy, cw, ch, p.op == CompOp::kClear ? 0 : pack(c, df));
             continue;
         }
         uint32_t ux = 0, uy = 0, mx0 = 0, my0 = 0;
         if (plain && inside(*q, ux, uy)) {
             if (p.op == CompOp::kSrc && fmt2d_same_layout(d.fmt, src.fmt) && (!df.a.bits || sf.a.bits)) {
-                copy(d, q->x, q->y, src, ux, uy, q->w, q->h);
+                copy(d, q->x + cx, q->y + cy, src, ux + cx, uy + cy, cw, ch);
                 continue;
             }
         }
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
         const bool mlin = linear && fmt2d(mask.fmt).bpp != 1;
         const bool src1to1 = p.has_src && !linear && inside_axis(q->s, q->w, q->h, ux, uy);
         const bool msk1to1 = p.has_mask && !mlin && inside_axis(q->m, q->w, q->h, mx0, my0);
@@ -359,26 +290,135 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
             else if (!msk1to1) jflags |= jit::kFlagMskSampled;
             if (!msk1to1 && axis_in_bounds(m_u0, m_du, q->m[0].lo, q->m[0].hi, mlin)) jflags |= jit::kFlagMskInBounds;
         }
-        const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
-        if (!span) return false;
+        // Separable L1 strip-tiled fast paths for scaled 8888 nearest-Src, nearest-Over, and bilinear Src/Over:
+        // caches horizontally scaled rows per unique source row and streams 16-byte SIMD rows vertically!
+        const bool isDst8888 = d.fmt == Fmt2d::kArgb8888 || d.fmt == Fmt2d::kXrgb8888;
+        const bool isSrc8888 = src.fmt == Fmt2d::kArgb8888 || src.fmt == Fmt2d::kXrgb8888;
+        const bool sepNearSrc = plain && !linear && !src1to1 && p.op == CompOp::kSrc && fmt2d_same_layout(d.fmt, src.fmt) &&
+                                (!df.a.bits || sf.a.bits) && df.bytes() == 4 && cw >= 16 &&
+                                q->s[1].du < 0.75 && q->s[1].du > -0.75;
+        const bool sepNearOver = plain && !linear && !src1to1 && p.op == CompOp::kOver && isDst8888 &&
+                                 src.fmt == Fmt2d::kArgb8888 && cw >= 16;
+        const bool sepLinear = plain && linear && (p.op == CompOp::kSrc || (p.op == CompOp::kOver && src.fmt == Fmt2d::kArgb8888)) &&
+                               isDst8888 && isSrc8888 && cw >= 16;
+        const jit::SpanFn spanNearSrc = sepNearSrc
+            ? jit::lookup_or_compile(CompOp::kSrc, d.fmt, src.fmt, Fmt2d::kNative,
+                                     static_cast<uint16_t>(jit::kFlagHasSrc | jit::kFlagSrcSampled | (jflags & jit::kFlagSrcInBounds)))
+            : nullptr;
+        const jit::CopyRowFn copyRow = sepNearSrc ? jit::lookup_copy() : nullptr;
+        const jit::SpanFn spanNear = sepNearOver
+            ? jit::lookup_or_compile(CompOp::kSrc, Fmt2d::kArgb8888, Fmt2d::kArgb8888, Fmt2d::kNative,
+                                     static_cast<uint16_t>(jit::kFlagHasSrc | jit::kFlagSrcSampled | (jflags & jit::kFlagSrcInBounds)))
+            : nullptr;
+        const jit::SpanFn spanOver1 = sepNearOver
+            ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kArgb8888, Fmt2d::kNative, jit::kFlagHasSrc)
+            : nullptr;
+        const jit::HLerpFn hLerp = sepLinear
+            ? jit::lookup_hlerp(src.fmt == Fmt2d::kArgb8888, (jflags & jit::kFlagSrcInBounds) != 0)
+            : nullptr;
+        const jit::VBlendFn vBlend = sepLinear ? jit::lookup_vblend(p.op, d.fmt == Fmt2d::kArgb8888) : nullptr;
+        const bool useSep = (spanNearSrc && copyRow) || (spanNear && spanOver1) || (hLerp && vBlend);
+        const jit::SpanFn span = useSep ? nullptr : jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
+        if (!useSep && !span) return false;
 
         const uint32_t col8 = px_to_argb8888(c);
         const Fmt2dInfo& mf = fmt2d(mask.fmt);
+
         auto run_rows = [&](uint32_t y0, uint32_t y1) {
+            constexpr uint32_t kTile = 512;
+            if (spanNearSrc && copyRow) {
+                constexpr uint32_t kNearTile = 1024;
+                alignas(16) uint32_t tmp[kNearTile];
+                for (uint32_t tx = 0; tx < cw; tx += kNearTile) {
+                    const uint32_t tw = cw - tx < kNearTile ? cw - tx : kNearTile;
+                    const size_t tbytes = size_t{tw} * 4u;
+                    uint32_t cached_sy = ~0u;
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, false);
+                        if (sy.i0 != cached_sy) {
+                            jit::SpanArgs na{};
+                            na.dst = reinterpret_cast<volatile uint8_t*>(tmp);
+                            na.src0 = src.p + size_t{sy.i0} * src.pitch;
+                            na.s_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                            na.s_du = s_du;
+                            na.s_lo = q->s[0].lo;
+                            na.s_hi = q->s[0].hi;
+                            na.n = tw;
+                            spanNearSrc(&na);
+                            cached_sy = sy.i0;
+                        }
+                        copyRow(at(d, q->x + cx + tx, q->y + y), reinterpret_cast<const volatile uint8_t*>(tmp), tbytes);
+                    }
+                }
+                return;
+            }
+            if (spanNear && spanOver1) {
+                alignas(16) uint32_t tmp[kTile];
+                for (uint32_t tx = 0; tx < cw; tx += kTile) {
+                    const uint32_t tw = cw - tx < kTile ? cw - tx : kTile;
+                    uint32_t cached_sy = ~0u;
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, false);
+                        if (sy.i0 != cached_sy) {
+                            jit::SpanArgs na{};
+                            na.dst = reinterpret_cast<volatile uint8_t*>(tmp);
+                            na.src0 = src.p + size_t{sy.i0} * src.pitch;
+                            na.s_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                            na.s_du = s_du;
+                            na.s_lo = q->s[0].lo;
+                            na.s_hi = q->s[0].hi;
+                            na.n = tw;
+                            spanNear(&na);
+                            cached_sy = sy.i0;
+                        }
+                        jit::SpanArgs oa{};
+                        oa.dst = at(d, q->x + cx + tx, q->y + y);
+                        oa.src0 = reinterpret_cast<const volatile uint8_t*>(tmp);
+                        oa.n = tw;
+                        spanOver1(&oa);
+                    }
+                }
+                return;
+            }
+            if (hLerp && vBlend) {
+                alignas(16) uint32_t rowBuf[2][kTile];
+                for (uint32_t tx = 0; tx < cw; tx += kTile) {
+                    const uint32_t tw = cw - tx < kTile ? cw - tx : kTile;
+                    uint32_t rowId[2] = {~0u, ~0u};
+                    const int64_t tile_u0 = s_u0 + int64_t{cx + tx} * s_du;
+                    auto ensure_row = [&](uint32_t sy_idx, uint32_t keep_idx) -> uint32_t {
+                        if (rowId[0] == sy_idx) return 0u;
+                        if (rowId[1] == sy_idx) return 1u;
+                        const uint32_t slot = rowId[0] == keep_idx ? 1u : 0u;
+                        jit::HLerpArgs ha{rowBuf[slot], src.p + size_t{sy_idx} * src.pitch, tile_u0, s_du, q->s[0].lo, q->s[0].hi, tw};
+                        hLerp(&ha);
+                        rowId[slot] = sy_idx;
+                        return slot;
+                    };
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        const Tap sy = tap(q->s[1], y, true);
+                        const uint32_t s0 = ensure_row(sy.i0, sy.i1);
+                        const uint32_t s1 = sy.i1 == sy.i0 ? s0 : ensure_row(sy.i1, sy.i0);
+                        jit::VBlendArgs va{at(d, q->x + cx + tx, q->y + y), rowBuf[s0], rowBuf[s1], sy.f, tw};
+                        vBlend(&va);
+                    }
+                }
+                return;
+            }
             for (uint32_t y = y0; y < y1; ++y) {
                 jit::SpanArgs args{};
-                args.dst = at(d, q->x, q->y + y);
+                args.dst = at(d, q->x + cx, q->y + y);
                 args.color = col8;
-                args.n = q->w;
+                args.n = cw;
                 if (p.has_src) {
                     if (src1to1) {
-                        args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux, uy + y);
-                        args.src_x0 = ux;
+                        args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux + cx, uy + y);
+                        args.src_x0 = ux + cx;
                     } else {
                         const Tap sy = tap(q->s[1], y, linear);
                         args.src0 = src.p + size_t{sy.i0} * src.pitch;
                         args.src1 = src.p + size_t{sy.i1} * src.pitch;
-                        args.s_u0 = s_u0;
+                        args.s_u0 = s_u0 + int64_t{cx} * s_du;
                         args.s_du = s_du;
                         args.s_lo = q->s[0].lo;
                         args.s_hi = q->s[0].hi;
@@ -387,13 +427,13 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 }
                 if (p.has_mask) {
                     if (msk1to1) {
-                        args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0, my0 + y);
-                        args.msk_x0 = mx0;
+                        args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0 + cx, my0 + y);
+                        args.msk_x0 = mx0 + cx;
                     } else {
                         const Tap my = tap(q->m[1], y, mlin);
                         args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
                         args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
-                        args.m_u0 = m_u0;
+                        args.m_u0 = m_u0 + int64_t{cx} * m_du;
                         args.m_du = m_du;
                         args.m_lo = q->m[0].lo;
                         args.m_hi = q->m[0].hi;
@@ -403,61 +443,39 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 span(&args);
             }
         };
-        const int nt = (uint64_t{q->w} * q->h >= 65536 && q->h >= 32) ? sw_pool::ncpus() : 1;
+        const int nt = (uint64_t{cw} * ch >= 65536 && ch >= 32) ? sw_pool::ncpus() : 1;
         if (nt > 1) {
             sw_pool::parallel(nt, [&](int tid) {
-                const uint32_t y0 = (uint32_t(tid) * q->h) / uint32_t(nt);
-                const uint32_t y1 = (uint32_t(tid + 1) * q->h) / uint32_t(nt);
+                const uint32_t y0 = cy + (uint32_t(tid) * ch) / uint32_t(nt);
+                const uint32_t y1 = cy + (uint32_t(tid + 1) * ch) / uint32_t(nt);
                 run_rows(y0, y1);
             });
         } else {
-            run_rows(0, q->h);
+            run_rows(cy, cy + ch);
         }
-#else
-        if ((p.has_src && !sx.resize(q->w)) || (p.has_mask && !mx.resize(q->w))) return false;
-        const bool mlin = linear && fmt2d(mask.fmt).bpp != 1;
-        for (uint32_t i = 0; i < q->w; ++i) {
-            if (p.has_src) sx[i] = tap(q->s[0], i, linear);
-            if (p.has_mask) mx[i] = tap(q->m[0], i, mlin);
-        }
-        for (uint32_t y = 0; y < q->h; ++y) {
-            const Tap sy = tap(q->s[1], y, linear), my = tap(q->m[1], y, mlin);
-            volatile uint8_t* row = at(d, q->x, q->y + y);
-            for (uint32_t x = 0; x < q->w; x += kSpan) {
-                const uint32_t k = q->w - x < kSpan ? q->w - x : kSpan;
-                Px s[kSpan], m[kSpan];
-                if (p.has_src) {
-                    (linear ? read_linear : read_span)(src, sx.data() + x, sy, k, s);
-                    if (straight && sf.a.bits)
-                        for (uint32_t i = 0; i < k; ++i)
-                            s[i] = {mul(s[i].r, s[i].a), mul(s[i].g, s[i].a), mul(s[i].b, s[i].a), s[i].a};
-                    if (p.color != 0xffffffffu) scale_span(s, k, c);
-                } else {
-                    for (uint32_t i = 0; i < k; ++i) s[i] = c;
-                }
-                if (p.has_mask) {
-                    (mlin ? read_linear : read_span)(mask, mx.data() + x, my, k, m);
-                    for (uint32_t i = 0; i < k; ++i)
-                        s[i] = {mul(s[i].r, m[i].a), mul(s[i].g, m[i].a), mul(s[i].b, m[i].a), mul(s[i].a, m[i].a)};
-                }
-                blend_span(row + size_t{x} * df.bytes(), df, p.op, s, k);
-            }
-        }
-#endif
     }
     return true;
 }
 
-void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n) {
+void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n, const Box* clip) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &af = fmt2d(atlas.fmt);
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (!n) return;
     // Hoist JIT span lookups out of the per-glyph loop (eliminates per-glyph cache lock).
-    const uint16_t bgFlag = background ? jit::kFlagTextBg : 0u;
-    const jit::SpanFn spanMask = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
+    const uint16_t bgFlag = background ? static_cast<uint16_t>(jit::kFlagTextBg) : uint16_t{0};
+    // The masked foreground over an opaque background covers every pixel.
+    // Avoid reading the scanout (often uncached VRAM) just to blend it away.
+    bool opaque = background;
+    for (size_t i = 0; opaque && i < n; ++i) opaque = (g[i].bg >> 24) == 255;
+    const jit::SpanFn spanMask = jit::lookup_or_compile(opaque ? CompOp::kSrc : CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
                                                         static_cast<uint16_t>(jit::kFlagHasMask | bgFlag));
     const jit::SpanFn spanBlank = background ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, bgFlag) : nullptr;
-    auto draw_glyph = [&](const Glyph& gl) {
+    auto draw_glyph = [&](Glyph gl) {
+        if (clip) { // the part within clip, atlas positions along
+            const uint32_t x0 = gl.x > clip->x0 ? gl.x : clip->x0, y0 = gl.y > clip->y0 ? gl.y : clip->y0;
+            const uint32_t x1 = gl.x + gl.w < clip->x1 ? gl.x + gl.w : clip->x1, y1 = gl.y + gl.h < clip->y1 ? gl.y + gl.h : clip->y1;
+            if (x0 >= x1 || y0 >= y1) return;
+            gl.ax += x0 - gl.x, gl.ay += y0 - gl.y, gl.x = x0, gl.y = y0, gl.w = x1 - x0, gl.h = y1 - y0;
+        }
         const Px fg = premultiply(gl.fg), bg = background ? premultiply(gl.bg) : Px{0, 0, 0, 0};
         const uint32_t bpx = pack(bg, df);
         const bool solid = background && bg.a == 65535;
@@ -505,44 +523,6 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
     } else {
         for (size_t i = 0; i < n; ++i) draw_glyph(g[i]);
     }
-#else
-    for (; n; --n, ++g) {
-        const Px fg = premultiply(g->fg), bg = background ? premultiply(g->bg) : Px{0, 0, 0, 0};
-        const uint32_t bpx = pack(bg, df);
-        const bool solid = background && bg.a == 65535;
-        if (g->blank) {
-            if (solid) fill(d, g->x, g->y, g->w, g->h, bpx);
-            if (!background || solid) continue;
-        }
-        const uint32_t bytes = df.bytes();
-        const uint32_t fpx = pack(fg, df);
-        const bool mono = af.bpp == 1 && fg.a == 65535 && (solid || !background) && !g->blank;
-        for (uint32_t y = 0; y < g->h; ++y) {
-            volatile uint8_t* row = at(d, g->x, g->y + y);
-            if (mono) {
-                const volatile uint8_t* bits = atlas.p + size_t{g->ay + y} * atlas.pitch;
-                for (uint32_t x = 0; x < g->w; ++x) {
-                    const uint32_t ax = g->ax + x;
-                    const bool on = bits[ax / 8] >> (7 - ax % 8) & 1;
-                    if (on || solid) store(row + size_t{x} * bytes, bytes, on ? fpx : bpx);
-                }
-                continue;
-            }
-            for (uint32_t x = 0; x < g->w; x += kSpan) {
-                const uint32_t k = g->w - x < kSpan ? g->w - x : kSpan;
-                Px s[kSpan];
-                for (uint32_t i = 0; i < k; ++i) {
-                    const uint32_t m = g->blank ? 0 : read_px(atlas, g->ax + x + i, g->ay + y).a;
-                    const Px f = {mul(fg.r, m), mul(fg.g, m), mul(fg.b, m), mul(fg.a, m)};
-                    const uint32_t ia = 65535u - f.a;
-                    s[i] = {blend_ch(f.r, 65535, bg.r, ia), blend_ch(f.g, 65535, bg.g, ia), blend_ch(f.b, 65535, bg.b, ia),
-                            blend_ch(f.a, 65535, bg.a, ia)};
-                }
-                blend_span(row + size_t{x} * bytes, df, CompOp::kOver, s, k);
-            }
-        }
-    }
-#endif
 }
 
 uint32_t read_argb(const Surf& s, uint32_t x, uint32_t y) {

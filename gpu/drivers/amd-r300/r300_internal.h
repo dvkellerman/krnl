@@ -1,4 +1,4 @@
-// AMD Radeon R300 / R400 / R500 (9500-9800, X300-X850, X1300-X1950) KMS, 2D/3D, US Shader & CP PM4 driver
+// AMD Radeon R300 / R400 / R500 (9500-9800, X300-X850, X1300-X1950) KMS, 2D & CP PM4 driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,16 +7,15 @@
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
+#include "drivers/amd-r300/mmio.h"
+#include "drivers/amd-r300/r300_regs.h"
 
 // Native AMD R300 / R400 / R500 (R300, R350, R360, RV350, RV360, RV370, RV380,
 // R420, R423, R430, R480, RV410, RS480, RS482, RV515, RV516, R520, RV530, RV560, RV570, R580) driver:
 // - Display / KMS: Legacy CRTC1 + PPLL + DDC2B (R300/R400) & AVIVO D1CRTC/D1GRPH/D1CUR + P1PLL + DDC1 (R500)
 // - 64x64 ARGB8888 Hardware Cursor (Legacy CRTC1 24+8 alpha on R300/R400, AVIVO D1CUR on R500)
 // - 32 KiB CP PM4 Ring Buffer in reserved VRAM tail + GEN_INT SW IRQ fence + RBBM_SOFT_RESET recovery
-// - Hardware 2D Blitter (fill, blit, 1bpp mono HOST_DATA expansion, Z16 & Z24S8 clears)
-// - Full 3D Pipeline (VAP TCL bypass, SC, RB3D, ZB, TX, RS, FG alpha/fog, 3D_DRAW_IMMD_2)
-// - Programmable Fragment Shaders: R300/R400 US (0x4600..0x49FF) & R500 Unified US (GA_US_VECTOR_INDEX/DATA)
-//   plus TGSI fragment shader compiler via tgsi_parse_line
+// - Hardware 2D Blitter (fill, blit, 1bpp mono HOST_DATA expansion)
 //
 // BAR0 = linear VRAM aperture (mapped write-combining, driver uses up to 32 MiB).
 // BAR2 = 64 KiB MMIO register aperture (0x0000..0xFFFF).
@@ -32,6 +31,19 @@ enum class R300Gen : uint8_t {
     kR300 = 0, // R300 / R350 / R360 / RV350 / RV360 / RV370 / RV380
     kR400 = 1, // R420 / R423 / R430 / R480 / RV410 / RS480 / RS482
     kR500 = 2, // RV515 / RV516 / R520 / RV530 / RV560 / RV570 / R580 (AVIVO + R500 US)
+};
+
+// Families (Linux include/drm/drm_pciids.h), in the order of the chip table
+enum class R300Family : uint8_t {
+    kR300, kR350, kRV350, kRV380, kRS480, kR420, kR423, kRV410, kRV515, kR520, kRV530, kRV560, kRV570, kR580,
+};
+struct R300Chip {
+    const char* name;
+    R300Family family;
+    R300Gen gen;
+    uint8_t vert_fpus; // vertex shader engines, 0: none (IGP)
+    uint16_t hiz_ram, zmask_ram; // dwords of the HiZ and zmask RAM of a pipe, 0: none (Mesa r300_chipset.c:44-122)
+    const char* fw;    // CP microcode radeon/<fw>_cp.bin
 };
 
 // --- MMIO Register Offsets (BAR2) ---
@@ -147,102 +159,6 @@ constexpr uintptr_t kRegHostData0           = 0x17C0;
 constexpr uintptr_t kRegHostDataLast        = 0x17E0;
 constexpr uintptr_t kRegRb2dDstCacheCtl     = 0x342C;
 
-// 3D VAP (Vertex Array Processor)
-constexpr uintptr_t kRegVapCntl             = 0x2080;
-constexpr uintptr_t kRegVapVfCntl           = 0x2084;
-constexpr uintptr_t kRegVapOutVtxFmt0       = 0x2090;
-constexpr uintptr_t kRegVapOutVtxFmt1       = 0x2094;
-constexpr uintptr_t kRegVapVportXscale      = 0x2098;
-constexpr uintptr_t kRegVapVportXoffset     = 0x209C;
-constexpr uintptr_t kRegVapVportYscale      = 0x20A0;
-constexpr uintptr_t kRegVapVportYoffset     = 0x20A4;
-constexpr uintptr_t kRegVapVportZscale      = 0x20A8;
-constexpr uintptr_t kRegVapVportZoffset     = 0x20AC;
-constexpr uintptr_t kRegVapVteCntl          = 0x20B0;
-constexpr uintptr_t kRegVapVtxSize          = 0x20B4;
-constexpr uintptr_t kRegVapCntlStatus       = 0x2140;
-constexpr uintptr_t kRegVapInputRoute0_0    = 0x2150;
-constexpr uintptr_t kRegVapInputCntl0       = 0x2180;
-constexpr uintptr_t kRegVapInputCntl1       = 0x2184;
-constexpr uintptr_t kRegVapInputRoute1_0    = 0x21E0;
-constexpr uintptr_t kRegVapClipCntl         = 0x221C;
-
-// 3D GB / GA / SU / SC
-constexpr uintptr_t kRegGbTileConfig        = 0x4018;
-constexpr uintptr_t kRegR500RsIp0           = 0x4074;
-constexpr uintptr_t kRegTxInvalTags         = 0x4100;
-constexpr uintptr_t kRegTxEnable            = 0x4104;
-constexpr uintptr_t kRegGaUsVectorIndex     = 0x4250;
-constexpr uintptr_t kRegGaUsVectorData      = 0x4254;
-constexpr uintptr_t kRegGaRoundMode         = 0x428C;
-constexpr uintptr_t kRegSuVtxCntl           = 0x42B0;
-constexpr uintptr_t kRegSuPolyOffsetEn      = 0x42B4;
-constexpr uintptr_t kRegSuCullMode          = 0x42B8;
-constexpr uintptr_t kRegRsCount             = 0x4300;
-constexpr uintptr_t kRegRsInstCount         = 0x4304;
-constexpr uintptr_t kRegR300RsIp0           = 0x4310;
-constexpr uintptr_t kRegR500RsInst0         = 0x4320;
-constexpr uintptr_t kRegR300RsInst0         = 0x4330;
-constexpr uintptr_t kRegScClip0A            = 0x43B0;
-constexpr uintptr_t kRegScClip0B            = 0x43B4;
-constexpr uintptr_t kRegScClipRule          = 0x43D0;
-constexpr uintptr_t kRegScScissor0          = 0x43E0;
-constexpr uintptr_t kRegScScissor1          = 0x43E4;
-
-// 3D Texture Units (0..1)
-constexpr uintptr_t kRegTxFilter0Base       = 0x4400;
-constexpr uintptr_t kRegTxFilter1Base       = 0x4440;
-constexpr uintptr_t kRegTxFormat0Base       = 0x4480;
-constexpr uintptr_t kRegTxFormat1Base       = 0x44C0;
-constexpr uintptr_t kRegTxFormat2Base       = 0x4500;
-constexpr uintptr_t kRegTxOffsetBase        = 0x4540;
-
-// 3D Unified Shader (R300/R400 & R500)
-constexpr uintptr_t kRegUsConfig            = 0x4600;
-constexpr uintptr_t kRegUsPixsize           = 0x4604;
-constexpr uintptr_t kRegR300UsCodeOffset    = 0x4608;
-constexpr uintptr_t kRegR300UsCodeAddr0     = 0x4610;
-constexpr uintptr_t kRegR300UsTexInst0      = 0x4620;
-constexpr uintptr_t kRegR500UsCodeAddr      = 0x4630;
-constexpr uintptr_t kRegR500UsCodeStart     = 0x4634;
-constexpr uintptr_t kRegR500UsCodeRange     = 0x4638;
-constexpr uintptr_t kRegR500UsCodeOffset    = 0x463C;
-constexpr uintptr_t kRegR500UsOutFmt0       = 0x46A4;
-constexpr uintptr_t kRegR300UsAluRgbInst0   = 0x46C0;
-constexpr uintptr_t kRegR300UsAluRgbAddr0   = 0x47C0;
-constexpr uintptr_t kRegR300UsAluAlphaInst0 = 0x48C0;
-constexpr uintptr_t kRegR300UsAluAlphaAddr0 = 0x49C0;
-constexpr uintptr_t kRegR300UsAluConstR0    = 0x4C00;
-
-// 3D Fog & Alpha Test (FG)
-constexpr uintptr_t kRegFgFogBlend          = 0x4BC0;
-constexpr uintptr_t kRegFgFogColorR         = 0x4BC8;
-constexpr uintptr_t kRegFgFogColorG         = 0x4BCC;
-constexpr uintptr_t kRegFgFogColorB         = 0x4BD0;
-constexpr uintptr_t kRegFgAlphaFunc         = 0x4BD4;
-
-// 3D Render Backend Color (RB3D)
-constexpr uintptr_t kRegRb3dCctl            = 0x4E00;
-constexpr uintptr_t kRegRb3dBlendCntl       = 0x4E04;
-constexpr uintptr_t kRegRb3dABlendCntl      = 0x4E08;
-constexpr uintptr_t kRegRb3dColorChanMask   = 0x4E0C;
-constexpr uintptr_t kRegRb3dRopCntl         = 0x4E18;
-constexpr uintptr_t kRegRb3dColorOffset0    = 0x4E28;
-constexpr uintptr_t kRegRb3dColorPitch0     = 0x4E38;
-constexpr uintptr_t kRegRb3dDstCacheCtl     = 0x4E4C;
-
-// 3D Depth & Stencil (ZB)
-constexpr uintptr_t kRegZbCntl              = 0x4F00;
-constexpr uintptr_t kRegZbZStencilCntl      = 0x4F04;
-constexpr uintptr_t kRegZbStencilRefMask    = 0x4F08;
-constexpr uintptr_t kRegZbFormat            = 0x4F10;
-constexpr uintptr_t kRegZbZCacheCtl         = 0x4F18;
-constexpr uintptr_t kRegZbDepthOffset       = 0x4F20;
-constexpr uintptr_t kRegZbDepthPitch        = 0x4F24;
-
-// PM4 Type-3 Opcode for R300/R500 Immediate Draw
-constexpr uint32_t kPm4DrawImmd2            = 0x35u;
-
 // Indirect Legacy PLL Register Indices
 constexpr uint8_t kPllPpllCntl              = 0x02;
 constexpr uint8_t kPllPpllRefDiv            = 0x03;
@@ -303,74 +219,23 @@ constexpr uint32_t kGmcClrCmpCntlDis        = 1u << 28;
 constexpr uint32_t kGmcAuxClipDis           = 1u << 29;
 constexpr uint32_t kDpBytePixOrder          = 1u << 24;
 
-// 3D VAP / VF flags
-constexpr uint32_t kVfPrimTriList           = 4u << 0;
-constexpr uint32_t kVfPrimWalkRing          = 3u << 4;
-constexpr uint32_t kVfRadeonMode            = 1u << 8;
-constexpr uint32_t kVapTclBypass            = 1u << 8;
-
-// R300 / R500 Blend Factors
-constexpr uint32_t kBlendZero               = 1u;
-constexpr uint32_t kBlendOne                = 2u;
-constexpr uint32_t kBlendSrcColor           = 3u;
-constexpr uint32_t kBlendOneMinusSrcColor   = 4u;
-constexpr uint32_t kBlendSrcAlpha           = 5u;
-constexpr uint32_t kBlendOneMinusSrcAlpha   = 6u;
-constexpr uint32_t kBlendDstAlpha           = 7u;
-constexpr uint32_t kBlendOneMinusDstAlpha   = 8u;
-constexpr uint32_t kBlendDstColor           = 9u;
-constexpr uint32_t kBlendOneMinusDstColor   = 10u;
-
 // --- Reserved VRAM Tail Layout (top 64 KiB of mapped VRAM) ---
 // [tail + 0x0000 .. +0x8000): 32 KiB CP PM4 Ring Buffer (8192 dwords)
 // [tail + 0x8000 .. +0xC000): 16 KiB 64x64 ARGB8888 HW Cursor Surface
-// [tail + 0xC000 .. +0xD000):  4 KiB RPTR Writeback fallback scratch
 constexpr uint32_t kTailReserveBytes        = 64u * 1024u;
 constexpr uint32_t kRingOffRel              = 0x0000u;
 constexpr uint32_t kRingBytes               = 32u * 1024u;
 constexpr uint32_t kRingDwords              = kRingBytes >> 2;
 constexpr uint32_t kRingMaskDw              = kRingDwords - 1u;
 constexpr uint32_t kCursorOffRel            = 0x8000u;
-constexpr uint32_t kWbFallbackRel           = 0xC000u;
+// [tail + 0xC000 .. +0xF000): 12 KiB of constant vertex attributes for the vertex fetcher
+// [tail + 0xF000 .. +0xFC00): the stipple patterns as R8 textures, polygon 32x32 at +0xF000, line 16x1 at +0xF800
+// [tail + 0xFC00 .. +0x10000): occlusion counts the pipes write, one dword each, until the CPU adds them up
+constexpr uint32_t kAttrOffRel              = 0xC000u, kAttrBytes = 0x3000u;
+constexpr uint32_t kPolyStippleOffRel       = 0xF000u, kLineStippleOffRel = 0xF800u;
+constexpr uint32_t kZpassOffRel             = 0xFC00u, kZpassSlots = 0x100u;
 
-constexpr uint32_t kDmaWbBytes              = 4096u;
-constexpr size_t   kMaxCustomShaders        = 16u;
-
-// --- Compiled Fragment Shader Representation ---
-struct R300UsProgram {
-    uint32_t tex_count = 0;
-    uint32_t alu_count = 0;
-    uint32_t max_temp = 0;
-    uint32_t tex_inst[16]{};
-    uint32_t alu_rgb_inst[32]{};
-    uint32_t alu_rgb_addr[32]{};
-    uint32_t alu_alpha_inst[32]{};
-    uint32_t alu_alpha_addr[32]{};
-};
-
-struct R500UsInst {
-    uint32_t w[6]{};
-};
-
-struct R500UsProgram {
-    uint32_t   count = 0;
-    uint32_t   max_temp = 0;
-    R500UsInst inst[48]{};
-};
-
-struct R300ShaderSlot {
-    uint32_t      id = 0;
-    bool          valid = false;
-    bool          is_r500 = false;
-    R300UsProgram r300{};
-    R500UsProgram r500{};
-};
-
-struct R300TexMeta {
-    uint8_t  fmt = 0;        // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
-    uint8_t  mip_levels = 1; // 1..5
-    uint32_t mip_off[4]{};
-};
+struct R300Pipe;
 
 struct R300Dev {
     FbDev          base{};
@@ -380,8 +245,12 @@ struct R300Dev {
     uint32_t       irq = 0;
     bool           irq_claimed = false;
     bool           cp_ucode_loaded = false;
+    const R300Chip* chip = nullptr;
     R300Gen        gen = R300Gen::kR300;
     bool           is_r500 = false;
+    uint32_t       gb_pipes = 1;
+    uint32_t       z_pipes = 1;    // pipes of the HiZ and zmask RAM
+    uint32_t       tile_config = 0;
 
     uint32_t       mc_fb_base = 0;
     uint32_t       scanout_vram_off = 0;
@@ -389,8 +258,6 @@ struct R300Dev {
     uintptr_t      ring_va = 0;
     uint32_t       cursor_vram_off = 0;
     uintptr_t      cursor_va = 0;
-    uint32_t       wb_mc = 0;
-    uintptr_t      wb_va = 0;
 
     // CP Ring state
     bool           cp_enabled = false;
@@ -412,64 +279,18 @@ struct R300Dev {
     // EDID preferred mode
     EdidModeInfo   edid{};
 
-    // 3D pipeline state
-    uint32_t       state_flags = 0u;
-    uint32_t       sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
-    uint32_t       alpha_func = 4u; // GL_GREATER
-    uint8_t        alpha_ref = 128u;
-    bool           fog_enabled = false;
-    uint32_t       fog_rgb = 0u;
-    bool           z_is_24s8 = false;
-    uint32_t       stencil_func = 7u; // GL_ALWAYS
-    uint8_t        stencil_ref = 0u;
-    uint8_t        stencil_mask = 0xFFu;
-    uint8_t        stencil_writemask = 0xFFu;
-    uint32_t       stencil_sfail = 0u;
-    uint32_t       stencil_zfail = 0u;
-    uint32_t       stencil_zpass = 0u;
-    R300TexMeta    tex_meta[2]{};
-
-    // Custom TGSI fragment shaders
-    R300ShaderSlot shaders[kMaxCustomShaders]{};
-    uint32_t       bound_fs_id = 0u;
-
-    // Dirty-state cache
-    bool           state_dirty = true;
-    bool           static_inited = false;
-    uint32_t       last_dst_off = 0xFFFFFFFFu;
-    uint32_t       last_dst_pitch = 0xFFFFFFFFu;
-    uint32_t       last_z_off = 0xFFFFFFFFu;
-    uint32_t       last_z_pitch = 0xFFFFFFFFu;
-    uint32_t       last_z_fmt = 0xFFFFFFFFu;
-    uint32_t       last_zb_cntl = 0xFFFFFFFFu;
-    uint32_t       last_zstencil = 0xFFFFFFFFu;
-    uint32_t       last_stencilref = 0xFFFFFFFFu;
-    uint32_t       last_blend = 0xFFFFFFFFu;
-    uint32_t       last_ablend = 0xFFFFFFFFu;
-    uint32_t       last_sc0 = 0xFFFFFFFFu;
-    uint32_t       last_sc1 = 0xFFFFFFFFu;
-    uint32_t       last_alpha = 0xFFFFFFFFu;
-    uint32_t       last_fog_blend = 0xFFFFFFFFu;
-    uint32_t       last_fog_rgb = 0xFFFFFFFFu;
-    uint32_t       last_tx_enable = 0xFFFFFFFFu;
-    uint32_t       last_shader_key = 0xFFFFFFFFu;
-    uint32_t       last_vtx_key = 0xFFFFFFFFu;
-    uint32_t       last_tx_filter0[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format0[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format1[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format2[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_offset[2]  = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    // 3D: what the card has of the draw state, and the fragment program it runs
+    R300Pipe*      pipe = nullptr;
 };
 
 extern R300Dev g_r300;
-extern const i2c::BitBangOps kR300DdcOps;
 
-uintptr_t r300_dma_va_base();
-void r300_invalidate_cache(R300Dev* d);
-const char* r300_classify(uint16_t dev_id, R300Gen* out_gen);
-void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi);
-bool r300_ddc_get_sda(void* ctx);
-bool r300_ddc_get_scl(void* ctx);
+const R300Chip& r300_chip(uint16_t dev_id);
+const R300Chip& r300_chip_of(R300Family f);
+bool r300_cp_load(R300Dev* d, const uint8_t* fw, size_t len);
+void r300_gpu_init(R300Dev* d);
+void r300_ring_start(R300Dev* d);
+bool r300_init_pipe(R300Dev* d);
 bool r300_probe_edid(R300Dev* d);
 void r300_wait_fifo(R300Dev* d, uint32_t entries);
 void r300_flush_caches_mmio(R300Dev* d);
@@ -498,90 +319,16 @@ bool r300_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            uint32_t fg_rgb, uint32_t bg_rgb,
                            const uint8_t* bits, size_t bits_len);
-bool r300_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16);
-bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
-void r300_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
-void r300_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
-void r300_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass);
-void r300_hw_set_z_format(FbDev* self, bool z24s8);
-void r300_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                          uint8_t mip_levels, const uint32_t* mip_off);
-bool r300_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                        const uint32_t* pixels);
-uint32_t r300_map_tgsi_reg(const TgsiReg& reg);
-uint32_t r300_rgb_swiz_from_tgsi(const TgsiReg& r);
-bool r300_compile_tgsi(bool is_r500, const char* tgsi, size_t len, R300ShaderSlot* slot);
-bool r300_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
-                           const char* tgsi, size_t len);
-bool r300_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id);
-void r300_emit_r300_us(R300Dev* d, const R300UsProgram& p);
-void r300_emit_r500_us(R300Dev* d, const R500UsProgram& p);
-void r300_emit_static_3d(R300Dev* d);
-void r300_emit_tex_unit(R300Dev* d, uint32_t unit, uint32_t tex_vram_off,
-                        uint32_t tex_w, uint32_t tex_h,
-                        bool linear, bool clamp_u, bool clamp_v,
-                        bool mirror_u, bool mirror_v, bool mipmap);
-void r300_emit_rs_and_vap(R300Dev* d, uint32_t tex_count, bool has_color1);
-void r300_emit_3d_state(R300Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
-                        uint32_t z_vram_off, bool z_write,
-                        uint32_t tex_count,
-                        uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
-                        uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
-                        uint32_t tex1_flags, bool has_color1);
-void r300_begin_draw_immd2(R300Dev* d, uint32_t vcount, uint32_t vtx_dwords);
-bool r300_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                              uint32_t z_vram_off, bool z_write,
-                              int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                              int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                              int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2);
-bool r300_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t z_vram_off, bool z_write,
-                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                          int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2);
-bool r300_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                           uint32_t z_vram_off, bool z_write,
-                           uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                           const abi::GpuTexVertex3dZ* verts, uint32_t tri_count);
-bool r300_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                uint32_t tex1_flags,
-                                const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count);
-bool r300_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuWarpVtx1F* verts, uint32_t tri_count);
-bool r300_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
 
 
-inline void r300_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-
-inline uint32_t r32(const R300Dev* d, uintptr_t reg) { return mmio_r32(d->mmio, reg); }
-inline void     w32(const R300Dev* d, uintptr_t reg, uint32_t v) { mmio_w32(d->mmio, reg, v); r300_mb(); }
+inline uint32_t r32(const R300Dev* d, uintptr_t reg) { return mmio_rd(d->mmio, reg); }
+inline void     w32(const R300Dev* d, uintptr_t reg, uint32_t v) { mmio_wr(d->mmio, reg, v); }
 
 inline void r300_cp_push(R300Dev* d, uint32_t dw) {
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     rb[d->cp_wptr] = abi::cpu_to_le32(dw);
     d->cp_wptr = (d->cp_wptr + 1u) & kRingMaskDw;
     ++d->cp_pending;
-}
-
-inline void r300_set_cached(R300Dev* d, uint32_t& slot, uintptr_t reg, uint32_t val) {
-    if (!d->state_dirty && slot == val) return;
-    slot = val;
-    r300_emit_reg(d, reg, val);
 }
 
 // --- Legacy Indirect PLL (R300 / R400) ---
@@ -601,45 +348,11 @@ inline uint64_t r300_hw_pitch_bytes(uint32_t pitch_px, uint32_t bpp_bytes) {
     return (static_cast<uint64_t>(pitch_px) * bpp_bytes + 63u) & ~uint64_t(63u);
 }
 
-inline uint32_t r300_pitch_offset_bpp(uint32_t mc_base, uint32_t vram_off, uint32_t pitch_px, uint32_t bpp_bytes) {
-    const uint32_t pitch_64b = ((pitch_px * bpp_bytes) + 63u) >> 6;
-    const uint32_t off_1k    = (mc_base + vram_off) >> 10;
-    return (pitch_64b << 22) | (off_1k & 0x3FFFFFu);
-}
-
-// --- 3D Pipeline Helpers & State Emission ---
-inline uint32_t r300_map_cmp(uint32_t abi_func) {
-    // ABI: 0=NEVER, 1=LESS, 2=EQUAL, 3=LEQUAL, 4=GREATER, 5=NOTEQUAL, 6=GEQUAL, 7=ALWAYS
-    // R300/R500: 0=NEVER, 1=LESS, 2=LEQUAL, 3=EQUAL, 4=GEQUAL, 5=GREATER, 6=NEQUAL, 7=ALWAYS
-    static constexpr uint32_t kMap[8] = {0u, 1u, 3u, 2u, 5u, 6u, 4u, 7u};
-    return kMap[abi_func & 7u];
-}
-
-inline uint32_t r300_depth_func(uint32_t sf) {
-    if (sf & abi::k3dStateDepthAlways) return 7u;
-    if (sf & abi::k3dStateDepthGeq)    return 4u;
-    if (sf & abi::k3dStateDepthGt)     return 5u;
-    if (sf & abi::k3dStateDepthEq)     return 3u;
-    if (sf & abi::k3dStateDepthNeq)    return 6u;
-    if (sf & abi::k3dStateDepthLeq)    return 2u;
-    return 1u; // LESS
-}
-
-inline void r300_push_vtx_dw(R300Dev* d, uint32_t dw) {
-    if (d->cp_enabled) {
-        r300_cp_push(d, dw);
-    } else {
-        // Direct MMIO fallback via VAP_VF_CNTL / port data (0x2000)
-        r300_wait_fifo(d, 1u);
-        w32(d, 0x2000u, dw);
-    }
-}
-
-namespace r300_us {
-void build_fixed_func(R300UsProgram& p, uint32_t tex_count, uint32_t state_flags, uint32_t tex1_flags);
-}
-namespace r500_us {
-void build_fixed_func(R500UsProgram& p, uint32_t tex_count, uint32_t state_flags, uint32_t tex1_flags);
+// Pitch in units of 64 bytes and address in units of 1 KiB; what the address has below that is added to x
+inline uint32_t r300_pitch_offset_bpp(uint32_t mc_base, uint32_t vram_off, uint32_t pitch_px, uint32_t bpp_bytes, uint32_t& x) {
+    const uint32_t pitch_64b = ((pitch_px * bpp_bytes) + 63u) >> 6, at = mc_base + vram_off;
+    x += (at & 1023u) / bpp_bytes;
+    return (pitch_64b << 22) | (at >> 10 & 0x3FFFFFu);
 }
 
 } // namespace fb::r300

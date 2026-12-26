@@ -2,12 +2,14 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-// bench_disk <device> fill|check|run <seed> [<processes> <blocks> <KiB per block>]: "run" reads the blocks of <seed> and
-// writes those of <seed> + 1 behind them, after a line on stdin. Overwrites the device.
+// bench_disk <device> fill|check|run|batch <seed> [<processes> <blocks> <KiB per block> <sector of the page the data starts at>
+// <1: no two pages in a row>]: "run" reads the blocks of <seed> and writes those of <seed> + 1 behind them, after a line on
+// stdin. Overwrites the device.
 
 #include "bench/bench_util.h"
 #include "libc/fcntl.h"
 #include "libc/stdlib.h"
+#include "libc/sys/mman.h"
 #include "libc/sys/wait.h"
 #include "libc/time.h"
 
@@ -37,18 +39,20 @@ uint64_t now_ms() {
     return static_cast<uint64_t>(t.tv_sec) * 1000u + static_cast<uint64_t>(t.tv_nsec) / 1000000u;
 }
 
-// Requests of any size up to 64 KiB through shared memory, as the file systems send them; libc would split them
+// Requests of any size up to 256 KiB through shared memory, as the file systems send them; libc would split them
 class Disk {
 public:
-    explicit Disk(const char* path) : path_(path) {}
+    Disk(const char* path, size_t skew, bool scattered) : path_(path), skew_(skew), scattered_(scattered) {}
 
     bool open(size_t bytes) { // in the process that uses it
         usr::ring_init(ring_);
         fd_ = usr::p9_open(ring_, path_, abi::kOpenRead | abi::kOpenWrite);
         ctl_ = usr::p9_open(ring_, "/dev/blk0.ctl", abi::kOpenWrite);
-        const int32_t id = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), 0, 0));
+        if (scattered_ && !make_holes(bytes + skew_)) return false;
+        const int32_t id = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes + skew_), 0, 0));
         shm_ = id > 0 ? static_cast<uint32_t>(id) : 0u;
-        data_ = shm_ ? reinterpret_cast<uint64_t*>(usr::shm_map(ring_, shm_, static_cast<uint32_t>(bytes))) : nullptr;
+        const uintptr_t at = shm_ ? usr::shm_map(ring_, shm_, static_cast<uint32_t>(bytes + skew_)) : 0u;
+        data_ = at ? reinterpret_cast<uint64_t*>(at + skew_) : nullptr;
         return fd_ >= 0 && ctl_ >= 0 && data_;
     }
     uint64_t* data() { return data_; }
@@ -57,9 +61,33 @@ public:
         abi::Sqe q = usr::make_sqe(writes ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(fd_), 0,
                                    static_cast<uint32_t>(bytes), 0, 0);
         q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        q.offset = skew_;
         q.aux[0] = shm_;
         q.aux[1] = at;
         return usr::call_service(ring_, q) == static_cast<int32_t>(bytes);
+    }
+
+    bool transfer_batch(bool writes, uint64_t base_at, size_t bytes, unsigned qd) {
+        for (unsigned i = 0; i < qd; ++i) {
+            abi::Sqe q = usr::make_sqe(writes ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(fd_), 0,
+                                       static_cast<uint32_t>(bytes), 0, static_cast<uint64_t>(i + 1u));
+            q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            q.offset = skew_ + static_cast<uint64_t>(i) * bytes;
+            q.aux[0] = shm_;
+            q.aux[1] = base_at + static_cast<uint64_t>(i) * bytes;
+            usr::ring_push(ring_, q);
+        }
+        unsigned got = 0;
+        bool ok = true;
+        while (got < qd) {
+            abi::sys_ring_enter(&ring_, 0);
+            abi::Cqe cqe;
+            while (usr::ring_pop_cqe(ring_, cqe)) {
+                if (cqe.result != static_cast<int32_t>(bytes)) ok = false;
+                ++got;
+            }
+        }
+        return ok;
     }
 
     bool flush() {
@@ -70,7 +98,20 @@ public:
     }
 
 private:
+    // Frees every other page of a mapping, for the shared memory that comes next.
+    static bool make_holes(size_t bytes) {
+        const size_t all = 2u * bytes + 64u * 4096u;
+        void* const m = mmap(nullptr, all, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return false;
+        memset(m, 1, all);
+        for (size_t at = 0; at < all; at += 8192u)
+            if (munmap(static_cast<char*>(m) + at, 4096u) != 0) return false;
+        return true;
+    }
+
     const char* path_;
+    size_t skew_; // bytes before the data in the shared memory
+    bool scattered_;
     abi::IoRing ring_{};
     int32_t fd_ = -1, ctl_ = -1;
     uint32_t shm_ = 0;
@@ -105,12 +146,55 @@ bool run(Disk& disk, bool writes, uint64_t seed, unsigned who, unsigned procs, u
 extern "C" int main(int argc, char** argv) {
     const unsigned procs = argc > 4 ? static_cast<unsigned>(atoi(argv[4])) : 2u, blocks = argc > 5 ? static_cast<unsigned>(atoi(argv[5])) : 3u;
     const size_t bytes = (argc > 6 ? static_cast<size_t>(atoi(argv[6])) : 64u) * 1024u;
-    if (argc < 4 || !procs || !blocks || !bytes || bytes > 65536u) {
-        printf("usage: bench_disk <device> fill|check|run <seed> [<processes> <blocks> <KiB per block, at most 64>]\n");
+    const size_t skew = (argc > 7 ? static_cast<size_t>(atoi(argv[7])) : 0u) * 512u;
+    if (argc < 4 || !procs || !blocks || !bytes || bytes > 262144u || skew >= 4096u) {
+        printf("usage: bench_disk <device> fill|check|run|batch <seed> [<processes> <blocks> <KiB, at most 256> <sector of the page, 0 to 7> <1: scattered pages>]\n");
         return 2;
     }
     const uint64_t seed = static_cast<uint64_t>(atoi(argv[3]));
-    Disk disk(argv[1]);
+    Disk disk(argv[1], skew, argc > 8 && atoi(argv[8]) != 0);
+    if (argv[2][0] == 'b') {
+        const unsigned qd = procs > (abi::kRingCapacity - 1u) ? (abi::kRingCapacity - 1u) : procs;
+        const size_t total_shm = static_cast<size_t>(qd) * bytes;
+        if (total_shm + skew > 1024u * 1024u || !disk.open(total_shm)) return 2;
+        unsigned failed = 0, wrong = 0;
+        const uint64_t total_bytes = static_cast<uint64_t>(blocks) * total_shm;
+        const uint64_t tw0 = bench::now_us();
+        for (unsigned b = 0; b < blocks; ++b) {
+            const uint64_t base = static_cast<uint64_t>(b) * total_shm;
+            for (unsigned i = 0; i < qd; ++i) {
+                fill(disk.data() + (static_cast<size_t>(i) * bytes) / 8u, bytes, seed, (base + static_cast<uint64_t>(i) * bytes) / 512u);
+            }
+            if (!disk.transfer_batch(true, base, bytes, qd)) ++failed;
+        }
+        if (!disk.flush()) ++failed;
+        const uint64_t tw_us = bench::now_us() - tw0;
+
+        const uint64_t tr0 = bench::now_us();
+        for (unsigned b = 0; b < blocks; ++b) {
+            const uint64_t base = static_cast<uint64_t>(b) * total_shm;
+            if (!disk.transfer_batch(false, base, bytes, qd)) {
+                ++failed;
+            } else {
+                for (unsigned i = 0; i < qd; ++i) {
+                    if (!same(disk.data() + (static_cast<size_t>(i) * bytes) / 8u, bytes, seed, (base + static_cast<uint64_t>(i) * bytes) / 512u)) {
+                        ++wrong;
+                    }
+                }
+            }
+        }
+        const uint64_t tr_us = bench::now_us() - tr0;
+        const uint64_t w_x10 = tw_us ? ((total_bytes >> 10) * 9766ULL) / tw_us : 0ULL;
+        const uint64_t r_x10 = tr_us ? ((total_bytes >> 10) * 9766ULL) / tr_us : 0ULL;
+        printf("batch qd=%u %lluKiB (%zuKiB/req): write=%llu.%llums (%llu.%llu MiB/s) read=%llu.%llums (%llu.%llu MiB/s) failed=%u wrong=%u\n",
+               qd, static_cast<unsigned long long>(total_bytes >> 10), bytes >> 10,
+               static_cast<unsigned long long>(tw_us / 1000u), static_cast<unsigned long long>((tw_us % 1000u) / 100u),
+               static_cast<unsigned long long>(w_x10 / 10u), static_cast<unsigned long long>(w_x10 % 10u),
+               static_cast<unsigned long long>(tr_us / 1000u), static_cast<unsigned long long>((tr_us % 1000u) / 100u),
+               static_cast<unsigned long long>(r_x10 / 10u), static_cast<unsigned long long>(r_x10 % 10u),
+               failed, wrong);
+        return failed || wrong ? 1 : 0;
+    }
     if (argv[2][0] != 'r') {
         if (!disk.open(bytes)) return 2;
         const bool writes = argv[2][0] == 'f';

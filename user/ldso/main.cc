@@ -8,6 +8,7 @@
 #include "abi/dyn.h"
 #include "abi/ring.h"
 #include "../common/ring_client.h"
+#include "usr/usr.h"
 
 extern "C" void* memset(void* dst, int c, size_t n) {
     auto* d = static_cast<volatile uint8_t*>(dst);
@@ -86,6 +87,12 @@ constexpr int64_t kDtFiniArray   = 26;
 constexpr int64_t kDtInitArraysz = 27;
 constexpr int64_t kDtFiniArraysz = 28;
 constexpr int64_t kDtGnuHash     = 0x6ffffef5LL;
+#if defined(__mips__)
+constexpr int64_t kDtPltgot           = 3;
+constexpr int64_t kDtMipsLocalGotno   = 0x7000000aLL;
+constexpr int64_t kDtMipsSymtabno     = 0x70000011LL;
+constexpr int64_t kDtMipsGotsym       = 0x70000013LL;
+#endif
 
 constexpr uint8_t kStbLocal  = 0;
 constexpr uint8_t kStbWeak   = 2;
@@ -219,6 +226,7 @@ struct Module {
     uintptr_t rela, relasz, relaent;
     uintptr_t rel, relsz, relent;
     uintptr_t jmprel, pltrelsz, pltrel;
+    uintptr_t pltgot, mips_local_gotno, mips_symtabno, mips_gotsym;
     uintptr_t init_fn, init_array, init_arraysz;
     uintptr_t fini_fn, fini_array, fini_arraysz;
     uintptr_t tls_image;
@@ -514,6 +522,12 @@ static void parse_dynamic(Module& m) {
             case kDtRelsz:       m.relsz = val; break;
             case kDtRelent:      m.relent = val; break;
             case kDtJmprel:      m.jmprel = dyn_ptr(m, val); break;
+#if defined(__mips__)
+            case kDtPltgot:           m.pltgot = dyn_ptr(m, val); break;
+            case kDtMipsLocalGotno:   m.mips_local_gotno = val; break;
+            case kDtMipsSymtabno:     m.mips_symtabno = val; break;
+            case kDtMipsGotsym:       m.mips_gotsym = val; break;
+#endif
             case kDtPltrelsz:    m.pltrelsz = val; break;
             case kDtPltrel:      m.pltrel = val; break;
             case kDtInit:        m.init_fn = dyn_ptr(m, val); break;
@@ -598,7 +612,7 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
 
     ElfEhdr eh{};
     if (!sys_read_exact(ring, fd, 0, &eh, sizeof(eh)) ||
-        eh.e_ident[0] != 0x7Fu || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+        !usr::starts_with(reinterpret_cast<const char*>(eh.e_ident), "\x7F" "ELF") ||
         eh.e_phnum == 0 || eh.e_phnum > 32 || eh.e_phentsize < sizeof(ElfPhdr)) {
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
         set_err("invalid ELF header", name);
@@ -788,7 +802,7 @@ static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global) 
 // ---- Static TLS layout across all startup modules ----
 
 static void assign_static_tls() {
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     // Variant II: TLS blocks sit below TP (negative offsets).
     // Respect each module's exact PT_TLS alignment so module 0's local-exec offsets match the linker.
     uintptr_t off = 0;
@@ -844,7 +858,7 @@ static size_t ld_tls_size() {
 
 static uintptr_t ld_tls_init(uintptr_t at) {
     at = align_up(at, kTlsAlign);
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     const uintptr_t tp = at + align_up(g_static_tls_total, kTlsAlign);
     mzero(reinterpret_cast<void*>(at), tp - at + kTlsAlign);
     *reinterpret_cast<uintptr_t*>(tp) = tp;
@@ -855,7 +869,7 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__ia64__)
+#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__ia64__) || defined(__alpha__) || defined(__hppa__)
     const uintptr_t tp = at;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -865,7 +879,7 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__powerpc__) || defined(__mips__)
+#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
     const uintptr_t tp = at + 0x7000u;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -1033,6 +1047,125 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         }
         default: break;
     }
+#elif defined(__alpha__)
+    switch (r_type) {
+        case 27u: // R_ALPHA_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:  // R_ALPHA_REFQUAD
+        case 25u: // R_ALPHA_GLOB_DAT
+        case 26u: { // R_ALPHA_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 38u: { // R_ALPHA_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__hppa__)
+    switch (r_type) {
+        case 1u:  // R_PARISC_DIR32 (sym=0 -> relative)
+        case 65u: { // R_PARISC_PLABEL32
+            if (r_sym == 0u) {
+                *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+                return true;
+            }
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 129u: { // R_PARISC_IPLT (2-word function descriptor: { code_addr, gp })
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            if (r_sym != 0u) {
+                if (!resolve(false, &s, &sm, nullptr)) return false;
+            } else {
+                s = m.base;
+                sm = &m;
+            }
+            where[0] = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            where[1] = sm ? sm->base : m.base;
+            return true;
+        }
+        case 153u: { // R_PARISC_TPREL32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__m68k__)
+    switch (r_type) {
+        case 22u: // R_68K_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:  // R_68K_32
+        case 20u: // R_68K_GLOB_DAT
+        case 21u: { // R_68K_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__i860__)
+    switch (r_type) {
+        case 5u: // R_860_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:   // R_860_32
+        case 3u:   // R_860_GLOB_DAT
+        case 4u: { // R_860_JUMP_SLOT (the PLT has no resolver entry: every slot is bound here)
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 2u: { // R_860_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 6u:   // R_860_TLS_DTPMOD32
+        case 7u:   // R_860_TLS_DTPOFF32
+        case 8u: { // R_860_TLS_TPOFF32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            if (!sm) { // undefined weak
+                *where = 0;
+                return true;
+            }
+            if (r_type != 7u && sm->tls_offset == 0) {
+                set_err("no static TLS block", sm->name);
+                return false;
+            }
+            if (r_type == 6u) *where = static_cast<uintptr_t>(sm - g_mods) + 1u;
+            else if (r_type == 7u) *where = static_cast<uintptr_t>(sv + A);
+            else *where = static_cast<uintptr_t>(sm->tls_offset + sv + A);
+            return true;
+        }
+        default: break;
+    }
 #elif defined(__ia64__)
     switch (r_type) {
         case 0x6fu: // R_IA64_REL64LSB
@@ -1100,6 +1233,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 3u: // R_RISCV_RELATIVE
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
             return true;
+        case 1u: // R_RISCV_32
         case 2u: // R_RISCV_64
         case 5u: { // R_RISCV_JUMP_SLOT
             uintptr_t s = 0;
@@ -1114,6 +1248,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
             return true;
         }
+        case 10u: // R_RISCV_TLS_TPREL32
         case 11u: { // R_RISCV_TLS_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1187,6 +1322,48 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         }
         default: break;
     }
+#elif defined(__sparc__) && !defined(__arch64__)
+    switch (r_type) {
+        case 22u: // R_SPARC_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 3u:  // R_SPARC_32
+        case 20u: // R_SPARC_GLOB_DAT
+        case 23u: { // R_SPARC_UA32
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 21u: { // R_SPARC_JMP_SLOT (patch 12-byte SPARC32 PLT stub: sethi %hi(t),%g1; jmpl %g1+%lo(t),%g0; nop)
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            const uint32_t target = static_cast<uint32_t>(static_cast<intptr_t>(s) + A);
+            auto* insn = reinterpret_cast<uint32_t*>(where);
+            insn[0] = 0x03000000u | ((target >> 10) & 0x3FFFFFu);
+            insn[1] = 0x81C06000u | (target & 0x3FFu);
+            insn[2] = 0x01000000u;
+            asm volatile("flush %0; flush %1; flush %2" : : "r"(insn), "r"(insn + 1), "r"(insn + 2) : "memory");
+            return true;
+        }
+        case 19u: { // R_SPARC_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 78u: { // R_SPARC_TLS_TPOFF32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
 #elif defined(__mips__)
     switch (r_type) {
         case 3u: { // R_MIPS_REL32
@@ -1209,7 +1386,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
             return true;
         }
-        case 47u: { // R_MIPS_TLS_TPREL64
+        case 47u:   // R_MIPS_TLS_TPREL32
+        case 48u: { // R_MIPS_TLS_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;
@@ -1225,8 +1403,39 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
     return false;
 }
 
+#if defined(__mips__)
+// The GOT has no relocation entries: its local part moves with the module, then follows one entry for each
+// dynamic symbol from DT_MIPS_GOTSYM on. All of them are bound now, the lazy stubs stay unused.
+static bool relocate_mips_got(const Module& m) {
+    if (!m.pltgot) return true;
+    auto* got = reinterpret_cast<uintptr_t*>(m.pltgot);
+    constexpr uintptr_t kModulePointer = ~(~uintptr_t{0} >> 1); // marks got[1] as reserved, too
+    for (size_t i = (got[1] & kModulePointer) ? 2 : 1; i < m.mips_local_gotno; ++i) got[i] += m.base;
+    constexpr uint8_t kSttTls = 6;
+    for (size_t i = m.mips_gotsym; i < m.mips_symtabno; ++i) {
+        const ElfSym& sym = m.symtab[i];
+        uintptr_t& slot = got[m.mips_local_gotno + (i - m.mips_gotsym)];
+        if ((sym.st_info & 0xFu) == kSttTls) continue;
+        const char* name = m.strtab + sym.st_name;
+        uintptr_t s = 0;
+        if (lookup_symbol(name, nullptr, &m, &s, nullptr, nullptr)) {
+            slot = s;
+        } else if (static_cast<uint8_t>(sym.st_info >> 4) == kStbWeak) {
+            slot = 0;
+        } else {
+            set_err("undefined symbol", name);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static bool relocate_module(abi::IoRing& ring, Module& m) {
     if (m.relocated) return true;
+#if defined(__mips__)
+    if (!relocate_mips_got(m)) return false;
+#endif
     if (m.rela && m.relasz) {
         const size_t ent = m.relaent ? m.relaent : sizeof(ElfRela);
         for (size_t off = 0; off + sizeof(ElfRela) <= m.relasz; off += ent) {
@@ -1374,6 +1583,11 @@ static const char* ld_dlerror() {
     return g_last_err;
 }
 
+// Module ids of the general dynamic TLS model are g_mods indices + 1; all blocks are in the static layout.
+static intptr_t ld_tls_offset(uintptr_t module) {
+    return (module - 1u < g_mod_count) ? g_mods[module - 1u].tls_offset : 0;
+}
+
 static abi::DlRuntimeOps g_dl_ops = {
     &ld_dlopen,
     &ld_dlsym,
@@ -1381,6 +1595,7 @@ static abi::DlRuntimeOps g_dl_ops = {
     &ld_dlerror,
     &ld_tls_size,
     &ld_tls_init,
+    &ld_tls_offset,
 };
 
 } // namespace

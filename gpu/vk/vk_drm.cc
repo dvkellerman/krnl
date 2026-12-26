@@ -1,9 +1,10 @@
-// libvk transport: /dev/dri/card0 requests through shared memory windows, one per concurrent caller
+// libvk transport: /dev/dri/card$GPU_CARD requests through shared memory windows, one per concurrent caller
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "vk/vk_int.h"
 #include "abi/endian.h"
+#include "common/gpu_card.h"
 #include "common/mem.h"
 #include "common/ring_client.h"
 #include "usr/usr.h"
@@ -129,10 +130,12 @@ bool slot_call(Slot& s, DrmFile& f, const abi::DrmReq& req, abi::DrmResp* out) {
     return r.status == 0;
 }
 
-bool slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes) {
-    if (f.fd < 0 || sizeof(abi::DrmReq) + cs_bytes > kShmBytes) return false;
+int32_t slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes, uint32_t losses) {
+    if (f.fd < 0) return abi::kErrBadFd;
+    if (sizeof(abi::DrmReq) + cs_bytes > kShmBytes) return abi::kErrTooBig;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.flags = abi::kCsSubmitLosses, req.handle = losses;
     req.cs_bytes = cs_bytes;
     __builtin_memcpy(s.shm, &req, sizeof(req));
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(f.fd), 0,
@@ -142,7 +145,7 @@ bool slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes) {
     f.lock.lock();
     const int32_t r = ring_retry(s.ring, wr);
     f.lock.unlock();
-    return r >= 0;
+    return r;
 }
 
 // "[libvk] <what> <code>" on the console: why no device is available.
@@ -170,8 +173,9 @@ void log_fail(abi::IoRing& ring, const char* what, int32_t code) {
 }
 
 int32_t open_card(abi::IoRing& ring) {
-    int32_t fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
-    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+    const usr::GpuPaths paths(usr::gpu_card(ring));
+    int32_t fd = usr::p9_open(ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
+    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, paths.drm, abi::kOpenRead | abi::kOpenWrite);
     return fd;
 }
 
@@ -195,8 +199,8 @@ bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* r
     return slot && slot_call(*static_cast<Slot*>(slot), f ? *f : g_tp.file, req, resp);
 }
 
-bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes) {
-    return slot && slot_submit_inline(*static_cast<Slot*>(slot), f ? *f : g_tp.file, cs_bytes);
+int32_t window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes, uint32_t losses) {
+    return slot ? slot_submit_inline(*static_cast<Slot*>(slot), f ? *f : g_tp.file, cs_bytes, losses) : abi::kErrNoMem;
 }
 
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* out, DrmFile* f) {
@@ -259,7 +263,7 @@ bool drm_open(Conn& c) {
     Slot* s = slot_get();
     if (!s) return log_fail(g_tp.ring, "shared memory window failed:", 0), false;
     const int32_t fd = open_card(s->ring);
-    if (fd < 0) return log_fail(s->ring, "open /dev/dri/card0 failed:", fd), teardown(s), false;
+    if (fd < 0) return log_fail(s->ring, "open of the DRM device failed:", fd), teardown(s), false;
     g_tp.file.fd = fd;
 
     Conn n;

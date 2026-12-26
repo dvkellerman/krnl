@@ -3,41 +3,42 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "radeon_internal.h"
+#include "drivers/amd-common/ddc_gpio.h"
+#include "drivers/amd-common/legacy_pll.h"
 
 namespace fb::radeon {
 
 
-void radeon_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
-    // Active-low open-drain: EN=1 drives 0, EN=0 releases line high (pull-up).
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    uint32_t v = (1u << 24) | (1u << 25); // GPIO_MASK_0 | GPIO_MASK_1
-    if (!sda_hi) v |= (1u << 16);
-    if (!scl_hi) v |= (1u << 17);
-    w32(c->mmio, c->reg, v);
-}
+namespace {
+uint32_t ddc_read(void* io, uint32_t reg) { return r32(reinterpret_cast<uintptr_t>(io), reg); }
+void ddc_write(void* io, uint32_t reg, uint32_t v) { w32(reinterpret_cast<uintptr_t>(io), reg, v); }
+} // namespace
 
-bool radeon_ddc_get_sda(void* ctx) {
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    return (r32(c->mmio, c->reg) & (1u << 8)) != 0u;
-}
-
-bool radeon_ddc_get_scl(void* ctx) {
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    return (r32(c->mmio, c->reg) & (1u << 9)) != 0u; // GPIO_Y_1
-}
-
-// VGA connector DDC first, then the DVI DDC lines (as the Linux combios defaults for R100/RV100).
+// VGA connector DDC first, then the DVI DDC lines (as the Linux combios defaults for R100/RV100): data on pin 0, clock on 1
 bool radeon_probe_edid(uintptr_t mmio, EdidModeInfo* out) {
-    static constexpr uintptr_t kPorts[] = {kRegGpioVgaDdc, kRegGpioDviDdc};
-    for (const uintptr_t reg : kPorts) {
-        RadeonDdcCtx ctx{mmio, reg};
+    static constexpr uint32_t kPorts[] = {static_cast<uint32_t>(kRegGpioVgaDdc), static_cast<uint32_t>(kRegGpioDviDdc)};
+    for (const uint32_t reg : kPorts) {
+        amd_common::GpioPinDdc pins{ddc_read, ddc_write, reinterpret_cast<void*>(mmio), reg, 0, 1};
+        amd_common::gpio_pin_ddc_begin(pins);
         i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kRadeonDdcOps, &ctx, reg == kRegGpioVgaDdc ? "radeon VGA DDC" : "radeon DVI DDC");
+        edid_ddc_init(ddc, &amd_common::kGpioPinDdcOps, &pins, reg == kRegGpioVgaDdc ? "radeon VGA DDC" : "radeon DVI DDC");
         const bool ok = edid_read(ddc.ad, out);
         w32(mmio, reg, 0u); // release both lines
         if (ok) return true;
     }
     return false;
+}
+
+// R200 family: the reference divider as found, the Linux defaults for the clocks without the BIOS tables (27 MHz, 14.318
+// MHz on the IGP, VCO 125 to 350 MHz)
+bool r200_pll(const RadeonDev* r, uint32_t khz, RadeonPllParams& out) {
+    const bool igp = r->chipset == RadeonChipset::kRs300;
+    uint32_t ref_div = r_pll(r->mmio, kPllPpllRefDiv) >> (igp ? 18u : 0u) & 0x3FFu;
+    if (ref_div < 2u) ref_div = 12u;
+    amd_common::LegacyPll p;
+    if (!amd_common::legacy_ppll(igp ? 14318u : 27000u, ref_div, khz, 125000u, 350000u, 4u, 0x7FFu, p)) return false;
+    out = {khz, ref_div, p.fb, p.code};
+    return true;
 }
 
 bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
@@ -46,8 +47,13 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     const VesaModeTiming* m = find_vesa_mode(width, height);
     if (!m) return false;
     const RadeonPllParams* pll = nullptr;
+    RadeonPllParams r200{};
+    if (radeon_is_r200(r->chipset)) {
+        if (!r200_pll(r, m->dotclk_khz, r200)) return false;
+        pll = &r200;
+    }
     for (const auto& cand : kRadeonPllTable) {
-        if (cand.dotclk_khz == m->dotclk_khz) { pll = &cand; break; }
+        if (!pll && cand.dotclk_khz == m->dotclk_khz) { pll = &cand; break; }
     }
     if (!pll) return false;
 
@@ -95,7 +101,8 @@ bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t b
     // 4. Program Primary Pixel PLL (PPLL_DIV_3) for target VESA dot clock.
     w_pll(r->mmio, kPllVclkEcpCntl, (r_pll(r->mmio, kPllVclkEcpCntl) & ~3u) | 0u); // CPU clock during switch
     w_pll(r->mmio, kPllPpllCntl, r_pll(r->mmio, kPllPpllCntl) | kPpllReset | kPpllAtomicUpdateEn | kPpllVgaAtomicUpdateEn);
-    w_pll(r->mmio, kPllPpllRefDiv, (r_pll(r->mmio, kPllPpllRefDiv) & ~0x3FFu) | (pll->ref_div & 0x3FFu));
+    const uint32_t ref_at = r->chipset == RadeonChipset::kRs300 ? 18u : 0u; // the IGP's divider in REF_DIV_ACC, as on the R300
+    w_pll(r->mmio, kPllPpllRefDiv, (r_pll(r->mmio, kPllPpllRefDiv) & ~(0x3FFu << ref_at)) | (pll->ref_div & 0x3FFu) << ref_at);
     w_pll(r->mmio, kPllPpllDiv3, (pll->fb_div & 0x7FFu) | ((pll->post_code & 0x7u) << 16));
     w_pll(r->mmio, kPllHTotalCntl, 0u);
     w32(r->mmio, kRegClockCntlIndex, (r32(r->mmio, kRegClockCntlIndex) & ~0x300u) | kPllDivSel3);

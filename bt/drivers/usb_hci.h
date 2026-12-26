@@ -35,6 +35,7 @@ public:
     // Verify the currently attached USB device is still present; detaches if unplugged.
     // Returns true if still connected.
     bool check_present();
+    void start_acl_rx();
 
     // Release pipes, interface, and USB device handle.
     void detach();
@@ -70,6 +71,9 @@ private:
                                    uint16_t len, BtEndpoints* out);
 
     bool open_device(const abi::UsbDevInfo& info, const BtEndpoints& eps);
+    size_t intel_wait_event(uint16_t opcode, uint8_t event, uint8_t* reply, size_t cap);
+    size_t intel_command(const uint8_t* cmd, size_t len, uint8_t event, uint8_t* reply, size_t cap);
+    bool prepare_intel_7260();
     void reap_tx();
 
     bool          usb_attached_ = false;

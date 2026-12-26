@@ -15,7 +15,7 @@
  *   3. Copies Linux boot_params cmd_line_ptr (if present) and selects a 32-bit VBE
  *      linear framebuffer for vbe=WIDTHxHEIGHT or vbe=1 (1024x768).
  *   4. Switches to 32-bit flat protected mode and jumps to code32_start
- *      (_start at 0x00100030) with eax = 0x2BADB002, ebx = 0x00005000.
+ *      (_start) with eax = 0x2BADB002, ebx = 0x00005000.
  */
 
 .section .text, "ax"
@@ -90,6 +90,16 @@ hdr_hardware_subarch:
     .long 0                     /* 0x23C */
 hdr_hardware_subarch_data:
     .quad 0                     /* 0x240 */
+hdr_payload:
+    .long 0, 0                  /* 0x248: offset, length */
+hdr_setup_data:
+    .quad 0                     /* 0x250 */
+hdr_pref_address:
+    .quad 0                     /* 0x258: protocol 2.10, set by mk_bzimage64.py */
+hdr_init_size:
+    .long 0                     /* 0x260 */
+hdr_handover_offset:
+    .long 0                     /* 0x264 */
 
 setup_start:
     cli

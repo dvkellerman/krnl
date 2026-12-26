@@ -209,8 +209,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ## 6. Audio Subsystem (`snd/`: Intel HDA + USB Audio Class 1.0)
 
-- **Audio ABI & Server (`include/abi/audio.h`, `snd/drivers/snd_drv.h`, `snd/snd-srv/main.cc`)**:
-  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) probing up to 4 cards and serving ALSA-style `/dev/snd/pcmC<N>D0p` (interleaved `S16_LE` PCM playback), `/dev/snd/controlC<N>` (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, `beep`), and `/dev/snd/seq` (`card <N>`, `note <freq_hz> <dur_ms>`).
+- **Audio ABI & Server (`include/abi/audio.h`, `snd/snd-srv/`, described in `docs/sound.md`)**:
+  - Isolated user-space `snd-srv` serving `/dev/snd/pcmC<N>D0p`, `/dev/snd/controlC<N>`, `/dev/snd/seq` and `/dev/snd/opl3`. Every open of the playback device is a stream with a format of its own.
+  - A stream plays from its own ring by DMA, without a copy, as long as the card has a free hardware stream; the server only mixes when it has none, or for a format or volume that the hardware lacks.
+  - Each program that opens `/dev/snd/opl3` has an FM chip: the real one if it is free, else an emulated one.
 - **Intel HDA Driver (`snd/drivers/hda/driver.cc`, PCI `cls=04:03`, BAR0 16 KiB MMIO)**:
   - Full CORB/RIRB 256-entry codec command ring (with `RIRBSTS` ack), AFG/DAC/Pin Complex widget graph discovery, EAPD + amp unmute, hardware volume control, and Output Stream 0 (`OSD0`) 2 × 4 KiB BDL circular DMA ring (`48 kHz` `16-bit` stereo).
 - **USB Audio Class 1.0 Driver (`snd/drivers/usb-audio/driver.cc` + OHCI/UHCI `isoc_out`)**:
@@ -300,10 +302,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     - 4 KiB `ext2` (`mke2fs -t ext2 -b 4096`: `cat`, `cp`, `sync`, `cat`, `stat`) — **PASS**.
     - 4 KiB `ext4` (`mke2fs -t ext4 -b 4096`: `mkdir`, 42 KiB ELF `cp` across 11 × 4K extent blocks, `sync`, `stat`, `exec /ext2/ext4dir/uname_copy uname -m` → `x86_64` `exit=0`, `rm`) — **PASS**.
 - **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted on request)**:
-  - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
+  - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, a write-back sector cache sized by the memory, `.ctl sync`, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
 - **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted on request)**:
-  - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
+  - Read-only ISO 9660 server with Primary Volume Descriptor parsing, the Rock Ridge fields `NM` (names), `PX` (mode, owner), `SL` (links), `TF` (times), `SP` and `CE`, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
 - **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:
   - Native VirtIO 1.0 Modern PCI transport (`1af4:1009` / `1af4:1049`, whitelisted in `kern/main.cc` for `kCapBlk`) and 9P2000.L client (`Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tlcreate`, `Tread`, `Twrite`, `Treaddir`, `Tgetattr`, `Tmkdir`, `Tunlinkat`, `Trenameat`, `Tclunk`) with linked IPC batching (`op_flags=3`).
@@ -413,8 +415,8 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
 - **Multi-Card ALSA-Style Audio Server (`snd/snd-srv/main.cc`, `snd/drivers/probe.cc`) & Native `rivr` Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
   - Upgraded `snd::probe_all_snd()` to enumerate up to `kMaxSndCards = 4` hardware audio controllers (Intel HDA + USB Audio; exits cleanly if no audio hardware is present) and expose a clean ALSA-style `/dev/snd/` hierarchy without legacy OSS aliases:
-    - `/dev/snd/pcmC<N>D0p` — per-card PCM playback stream with software S16_LE volume/mute scaling (`write_pcm_scaled`).
-    - `/dev/snd/controlC<N>` — per-card mixer & telemetry (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol`, `mute`, `rate`, `beep`).
+    - `/dev/snd/pcmC<N>D0p` — playback, a stream for each open.
+    - `/dev/snd/controlC<N>` — per-card mixer & telemetry.
     - `/dev/snd/seq` — sequencer / note synthesizer (`card <N>`, `note <freq_hz> <dur_ms>`, reporting `cards=`, `active_card=`, `events=`).
   - Native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supports `-c <card>`, real RIFF/WAVE `.wav` playback, `--tone [freq] [ms]`, `--ctl [vol]`, `--seq <freq> <ms>`, and `--selftest`.
   - **Live `x86_64` QEMU Verification (Intel HDA `-device intel-hda -device hda-duplex`)**:
@@ -445,7 +447,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **N-Core SMP & TLB Shootdown IPIs (`kern/main.cc`)**:
   - Added `tlb_shootdown_broadcast()` (`InterCoreMsg::kind = 9`) invoked on `handle_unmap` and `handle_advise(kAdvDontNeed)`, handled on Core 1 and all worker CPUs `2..N-1`, round-robin worker CPU dispatch (`g_worker_rr`), and `tlb_shootdowns=` + per-CPU `tlb=` counters in `/proc/cpuinfo`.
 - **Live `-smp 4` `x86_64` QEMU Verification**:
-  - `/ext2/bin/mount` → lists all mounted services (`ext2-srv on /ext2 type ext2 (rw)`, `blk-srv on /dev/blk0.ctl type devfs (rw)`, `proc on /proc type procfs (ro)`, `exit=0`) — **PASS**.
+  - `/ext2/bin/mount` → lists all mounted services (`ext2-srv on /ext2 type ext2 (rw)`, `dev on /dev type devfs (rw)`, `proc on /proc type procfs (ro)`, `exit=0`) — **PASS**.
   - `/ext2/bin/ssh ssh --help` → runs shared OpenSSH-compatible `rivr` SSH-2 client (`bytes=101496, exit=0`) — **PASS**.
   - `/dev/blk0.ctl` → `hits=8 misses=431 dirty=17 flushes=4 evictions=367 slots=64` — **PASS**.
   - `/ext2/bin/vmmtest` + `/proc/cpuinfo` (`-smp 4`) → `vmmtest OK`, `cpus=4 online=4 ... tlb_shootdowns=7`, `cpu1: tlb=7` — **PASS**.
@@ -639,7 +641,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
   - The HAL reports the ranges the CPU routes to PCI (`pci_host_window`; x86_64: the AMD Zen data fabric MMIO sets at D18F0x200, `hal/common/amd_df.h`) and the ranges in use inside them (`pci_host_reserved`: ECAM, fixed platform devices, EFI memory map).
   - BARs are placed largest first: 64-bit prefetchable above 4 GiB, prefetchable below 4 GiB, then the 32-bit window. The windows of all bridges on the path are opened or extended; nothing that already has an address moves.
   - Every register is read back. A placement that does not stick is rolled back on the whole path.
-  - Without host windows (other CPUs, other HALs) only the former small-BAR0 placement at `0xE0000000` applies.
+  - Without a host window description, only memory BAR0 up to 16 MiB is eligible. Search `0xE0000000–0xEFFFFFFF` after enumeration, respecting existing BARs, bridge windows and platform reservations without expanding bridge windows.
   - Every change is logged: `[kern] pci write bb:ss.f +0xREG OLD -> NEW ok`, the result as `barN SIZE assigned ADDR` or the reason it was not, plus `pci host window`, `pci host reserved` and `bridge bus=.. mem=.. pref=..` lines. BARs still at 0 show `,unassigned`.
 - **Logging**: one `[kern] pci bb:ss.f vvvv:dddd barN=ADDR/SIZE,mem64,pref ... pcie rebar@0x...` line per function with BARs. The size of the kernel log follows the RAM (section 37). `/dev/klog` is writable, so servers can log into it.
 - **Remaining work**:
@@ -667,10 +669,11 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
 
 - **Core**: an `Adapter` carries `Algorithm` hooks (`master_xfer` for raw I2C, `smbus_xfer` for SMBus-only hosts) plus a functionality mask. `smbus_xfer()` uses the native SMBus path when present and otherwise emulates it with combined messages (Linux `i2c_smbus_xfer_emulated` semantics). `read_reg_block()` uses I2C block reads in 32-byte chunks and falls back to byte reads. No STL, no fixed adapter count: adapters, sensors and DIMMs live in growable `Vec`s.
 - **`algo_bit`**: open-drain bit-banging via `BitBangOps{set_lines, get_sda, get_scl?}`, START/repeated START/STOP, ACK/NACK, clock stretching with a limit, optional multi-master arbitration, 9-clock bus recovery (I2C spec 3.1.16). Host test: `i2c/tools/bitbang_test.cc` simulates a bus with EEPROM and stretching slaves (41 checks).
-- **SMBus hosts**: `smbus_host.cc` implements the common Intel/AMD register model (HST_STS/CNT/CMD/ADD/DAT0/DAT1/BLOCK_DB, AUX for PEC/E32B) once. `i801` and `piix4` only provide hooks: enable, port select (SB800/FCH SMBus0 port mux via the CD6h/CD7h PM index/data ports, previous selection restored), I2C-mode block read toggle (`I2C_EN`), SB800 host semaphore (SMBSLVCNT) plus KERNCZ IMC mailbox sleep/wake around block transfers, i801 `INUSE_STS` firmware semaphore, and feature flags. ID tables are generated by `i2c/tools/gen_ids.cc` from Linux `i2c-i801.c` / `i2c-piix4.c` (attributed). As on Linux, i801 sets `HST_EN` when firmware leaves the host disabled (OVMF on q35) and clears `I2C_EN` for normal SMBus operation.
-- **Kernel**: `kDevMap` op 3 grants port I/O to a driver bound to an SMBus function (class 0C:05) or an ISA/other bridge (06:80, SB800 PM ports). `kDevMapPciCfgWrite` (op 10) is an owner-only masked config-space write32 (`abi::PciCfgWrite{value, mask}`) for offsets ≥ 0x40 (`kPciCfgDevSpecific`), so standard header fields stay kernel-owned. Op 5 stays the legacy console I/O port grant; the EHCI USBLEGSUP handoff is `kDevMapEhciHandoff` (op 11).
+- **SMBus hosts**: `smbus_host.cc` implements the common Intel/AMD register model (HST_STS/CNT/CMD/ADD/DAT0/DAT1/BLOCK_DB, AUX for PEC/E32B) once. `i801` and `piix4` only provide hooks: enable, port select (SB800/FCH SMBus0 port mux in a PM register, through the kernel's `kDevMapSmbusPm`, previous selection restored), I2C-mode block read toggle (`I2C_EN`), SB800 host semaphore (SMBSLVCNT) plus KERNCZ IMC mailbox sleep/wake around block transfers, i801 `INUSE_STS` firmware semaphore, and feature flags. ID tables are generated by `i2c/tools/gen_ids.cc` from Linux `i2c-i801.c` / `i2c-piix4.c` (attributed). As on Linux, i801 sets `HST_EN` when firmware leaves the host disabled (OVMF on q35) and clears `I2C_EN` for normal SMBus operation.
+- **Kernel**: `kDevMap` op 3 grants a driver bound to an SMBus function (class 0C:05) or an ISA/other bridge (06:80) its I/O BARs plus the SMBus ports outside BARs: the PIIX4 SMBus base, and on SB800/FCH the SMBus bases and, on KERNCZ with an active IMC, the IMC mailbox. The PM index 0xCD6/0xCD7 stays with the kernel: `kDevMapSmbusPm` (op 26) lets the driver read the SMBus base registers and set the port select bits (docs/device-model.md). `kDevMapPciCfgWrite` (op 10) is an owner-only masked config-space write32 (`abi::PciCfgWrite{value, mask}`) for offsets ≥ 0x40 (`kPciCfgDevSpecific`), so standard header fields stay kernel-owned. Op 5 stays the legacy console I/O port grant; the EHCI USBLEGSUP handoff is `kDevMapEhciHandoff` (op 11).
 - **`devmgr`**: `kSmbusRule` (class 0C:05) is matched first. `i2c/busses/match.h` is shared between devmgr and i2c-srv so one ID table decides both binding and driver selection. i2c-srv is spawned on demand when a matching function or ACPI device appears; when it already runs, devmgr writes `scan` to `/dev/i2c/ctl`.
 - **i2c-srv nodes**:
+  - `/dev/i2c` is a directory of `ctl`, `spd` and the adapter numbers.
   - `/dev/i2c/ctl` lists adapters (`i2c-N name func=0x...`); writing `scan` (superuser) looks for new controllers.
   - `/dev/i2c/spd` holds a decoded DIMM snapshot.
   - `/dev/i2c/<n>` carries binary `I2cReq` + payload writes, then reads `I2cResp` + data, with sizes up to `kI2cIoMax`.
@@ -898,7 +901,7 @@ pseudo-terminal: line editing, history, tab completion, external programs with t
 on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: `docs/remote-login.md`.
 
 ### 31.1 PTYs (`srv/cons-srv`, `/dev/pts`)
-- `PtyTable` is a growable `gpu::Vec<Pty*>`. `pts/0` and `pts/1` are fixed (term, self-tests). Opening
+- `PtyTable` is a growable `gpu::Vec<Pty*>`. `pts/0` and `pts/1` are fixed for the self-tests; term and rshd take dynamic ones. Opening
   `/dev/pts/ptmx` allocates (or recycles) a dynamic PTY and returns its ctl fid. A ctl read reports
   `pty=N fg=PID raw=R echo=E hup=H`. Only the allocating task may open a dynamic PTY's `master`.
 - Queues are `ByteQueue`s (power-of-two ring growing on demand): input up to 64 KiB, output up to 1 MiB.
@@ -922,7 +925,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - `kSigHup` (1). Tasks holding `kCapConsole` may send it like `SIGINT`, so cons-srv can hang up a session.
 - x86_64 now passes a kernel command line to `/proc/cmdline`: UEFI `LoadedImage` load options
   (UCS-2, read before `ExitBootServices`), Multiboot (`flags` bit 2), and the Linux boot protocol
-  (`cmd_line_ptr` / `ext_cmd_line_ptr`). Only printable ASCII is kept, 255 bytes at most.
+  (`cmd_line_ptr` / `ext_cmd_line_ptr`). It is kept in UTF-8, 255 bytes at most.
 
 ### 31.3 net-srv: passive open from the wire
 - A SYN to a port announced by a listener creates a `kSynRcvd` conn (ISN, MSS/window scale) and is
@@ -1017,6 +1020,14 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 
 ## 34. Terminals, Pipelines & Storage Robustness (PRs #14–#24)
 
+- **Controlling terminal**: Opening `/dev/tty` uses the caller's terminal independently of
+  descriptors 0–2. The shell launcher sets `kSpawnTty` with the read/write terminal fd in
+  `offset`. Ordinary spawns and forks inherit the association, exec preserves it, and
+  `kSpawnDetach` clears it for a new child. A process can attach or detach with
+  `TIOCSCTTY` or `TIOCNOTTY` on the terminal. This is per process, without POSIX job control.
+  The association does not hold a slave open. The kernel checks the server epoch and
+  cons-srv checks the PTY generation and hangup state before each reopen. A missing or
+  revoked terminal gives `ENXIO`. Use `/dev/cons` for the system console.
 - **Terminal query** (`abi::OpCode::kIsatty` = 53, `abi::kServeTerminal`): servers registered with
   `kServeTerminal` answer `kIsatty` per descriptor (PTY slave 1, master 0; console and UART 1). The kernel
   answers 0 for files, pipes and services without the flag, and 1 for the unbound stdio of a console
@@ -1130,7 +1141,7 @@ Tested in QEMU:
 
 Not scaled yet:
 - One kernel lock serializes all system calls.
-- A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
+- A process has 256 GiB of address space on x86_64 and aarch64, 128 GiB on riscv64 (the lower half of Sv39 ends at 256 GiB), 1 GiB on ppc64 and sparc64, whatever the RAM, and 4 MiB on mips64.
 - All interrupt lines go to the boot CPU, which has vectors for 191 of them. MSI needs APIC ids up to 254. On 32-bit x86 only I/O APICs at `0xFEC00000..0xFEFFF000` are used.
 - Number of ISA devices, boot modules and partitions per disk.
 - ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.

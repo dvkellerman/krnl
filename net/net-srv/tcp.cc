@@ -9,6 +9,7 @@ namespace net {
 struct Conn {
     TcpState state = TcpState::kClosed;
     int32_t err = abi::kErrOk;
+    bool single_family = false;
     bool used = false;     // connected or announced before
     bool released = false; // no files: what arrives is discarded
     bool builtin = false;  // the web server of 127.0.0.1
@@ -38,7 +39,7 @@ struct Conn {
     uint32_t irs = 0, rcv = 0, adv = 0; // `adv` = end of the window told to the peer
     Spans later;
     bool fin_known = false, peer_fin = false, ack_due = false;
-    uint8_t ack_segs = 0; // unacked in-order segments for RFC 5681 delayed ACK
+    uint8_t ack_segs = 0; // unacknowledged in-order segments
     uint32_t ack_at = 0;
     uint32_t fin_seq = 0;
     uint32_t die_at = 0; // of a released connection
@@ -57,11 +58,11 @@ namespace {
 
 constexpr uint8_t kFin = 1, kSyn = 2, kRst = 4, kPsh = 8, kAck = 16;
 constexpr size_t kHdr = 20;
-constexpr uint32_t kMinRto = 200, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
+constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
 constexpr uint32_t kSynTries = 4, kBacklog = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
-constexpr uint32_t kMaxRecv = kSmall ? 131072u : 262144u;
-constexpr uint32_t kSendLimit = kSmall ? 131072u : 262144u; // a blocking write returns at this backlog
+constexpr uint32_t kMaxRecv = kSmall ? 131072u : 1048576u;
+constexpr uint32_t kSendLimit = kSmall ? 131072u : 1048576u; // a blocking write returns at this backlog
 constexpr uint32_t kSendMax = kSendLimit * 16u;
 constexpr uint16_t kFirstPort = 32768, kPorts = 28232;
 
@@ -129,7 +130,7 @@ Conn* lookup(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) 
 }
 
 Conn* listener(const Ip& ip, uint16_t port) {
-    for (Conn* c : g_listen) if (c->lport == port && (c->local.any() || c->local == ip)) return c;
+    for (Conn* c : g_listen) if (c->lport == port && (!c->single_family || c->local.v4() == ip.v4()) && (c->local.any() || c->local == ip)) return c;
     return nullptr;
 }
 
@@ -214,13 +215,14 @@ void ring_in(uint8_t* ring, uint32_t cap, uint32_t at, const uint8_t* src, uint3
 void finish(const Hop& hop, const Ip& dst, uint8_t* t, size_t len) {
     t[16] = t[17] = t[18] = t[19] = 0;
     // Nothing can alter a packet on the loopback interface.
-    if (hop.ifc->nic) csum_store(t + 16, csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoTcp, len), t, len)));
+    if (!hop.ifc->loopback()) csum_store(t + 16, csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoTcp, len), t, len)));
     (void)ip_output(hop, dst, kProtoTcp, len, 64, true);
 }
 
-void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags) {
+void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags, bool control = false) {
     Hop hop;
     if (!route_find(rx.src, rx.dst, rx.src.link_local() ? rx.ifc : nullptr, &hop)) return;
+    hop.control = control;
     uint8_t* t = tx_l4(rx.src.v4());
     wr_be16(t, lport);
     wr_be16(t + 2, rport);
@@ -249,13 +251,15 @@ uint16_t window(Conn* c, bool syn) {
 
 bool hop_of(const Conn* c, Hop* hop) { return route_find(c->remote, c->local, c->ifc, hop); }
 
-void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags) {
+void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop = nullptr, uint32_t gso_mss = 0) {
     Hop hop;
-    if (!hop_of(c, &hop)) return;
-    uint8_t* t = tx_l4(c->remote.v4());
+    if (pre_hop) hop = *pre_hop;
+    else if (!hop_of(c, &hop)) return;
+    const bool v4 = c->remote.v4();
+    alignas(8) uint8_t t[60];
     size_t hl = kHdr;
     if (flags & kSyn) {
-        const uint32_t mtu = hop.ifc->ip_mtu(c->remote.v4()) - (c->remote.v4() ? 40u : 60u);
+        const uint32_t mtu = hop.ifc->ip_mtu(v4) - (v4 ? 40u : 60u);
         t[20] = 2, t[21] = 4;
         wr_be16(t + 22, static_cast<uint16_t>(mtu));
         hl += 4;
@@ -271,10 +275,66 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags) {
     t[12] = static_cast<uint8_t>((hl / 4u) << 4);
     t[13] = flags;
     wr_be16(t + 14, window(c, flags & kSyn));
-    if (n) ring_out(c->sbuf, c->scap, c->sat + (seq - c->una), t + hl, n);
+    t[16] = t[17] = t[18] = t[19] = 0;
+
+    const uint8_t* p1 = nullptr;
+    const uint8_t* p2 = nullptr;
+    uint32_t len1 = 0, len2 = 0;
+    if (n) {
+        const uint32_t at = (c->sat + (seq - c->una)) & (c->scap - 1u);
+        len1 = n < c->scap - at ? n : c->scap - at;
+        p1 = c->sbuf + at;
+        len2 = n - len1;
+        p2 = len2 ? c->sbuf : nullptr;
+    }
+
     if (flags & kFin) c->fin_sent = true;
     if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
-    finish(hop, c->remote, t, hl + n);
+
+    NicDev* nic = hop.ifc->nic;
+    const bool can_sg = nic && !hop.ifc->watched() && nic->tx_frame_iov &&
+                        (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr);
+    const bool can_csum = can_sg && (nic->offloads & (v4 ? kNicOffloadTxCsum4 : kNicOffloadTxCsum6)) != 0u;
+    const bool do_tso = can_csum && gso_mss > 0u && n > gso_mss &&
+                        (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u;
+
+    if (can_csum) {
+        const size_t pseudo_len = do_tso ? 0u : (hl + n);
+        csum_store(t + 16, static_cast<uint16_t>(~csum_end(csum_pseudo(hop.src, c->remote, kProtoTcp, pseudo_len))));
+        TxOffload off;
+        off.flags = static_cast<uint8_t>(TxOffload::kCsumL4 | (do_tso ? TxOffload::kTso : 0u) | (v4 ? 0u : TxOffload::kIpv6));
+        off.l2_len = kEthHdr;
+        off.l3_len = v4 ? 20u : 40u;
+        off.l4_len = static_cast<uint16_t>(hl);
+        off.gso_size = do_tso ? static_cast<uint16_t>(gso_mss) : 0u;
+        off.csum_start = static_cast<uint16_t>(kEthHdr + off.l3_len);
+        off.csum_offset = 16u;
+        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, &off);
+        return;
+    }
+
+    if (can_sg) {
+        uint32_t sum = csum_add(csum_pseudo(hop.src, c->remote, kProtoTcp, hl + n), t, hl);
+        if (len1 && len2 && (len1 & 1u)) {
+            sum = csum_add(sum, p1, len1 - 1u);
+            const uint8_t bridge[2] = {p1[len1 - 1u], p2[0]};
+            sum = csum_add(sum, bridge, 2u);
+            if (len2 > 1u) sum = csum_add(sum, p2 + 1, len2 - 1u);
+        } else {
+            if (len1) sum = csum_add(sum, p1, len1);
+            if (len2) sum = csum_add(sum, p2, len2);
+        }
+        csum_store(t + 16, csum_end(sum));
+        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, nullptr);
+        return;
+    }
+
+    // Fallback: loopback, unresolved neighbour, packet capture, or legacy NIC driver.
+    uint8_t* dst = tx_l4(v4);
+    copy_bytes(dst, t, hl);
+    if (len1) copy_bytes(dst + hl, p1, len1);
+    if (len2) copy_bytes(dst + hl + len1, p2, len2);
+    finish(hop, c->remote, dst, hl + n);
 }
 
 void send_ack(Conn* c) { send(c, c->nxt, 0, kAck); }
@@ -291,21 +351,36 @@ void sent_to(Conn* c, uint32_t end) {
 
 void output(Conn* c) {
     if (!sending(c)) return;
+    Hop hop;
+    if (!hop_of(c, &hop)) return;
+    const bool v4 = c->remote.v4();
+    const NicDev* nic = hop.ifc->nic;
+    const bool can_tso = nic && !hop.ifc->watched() && nic->tx_frame_iov &&
+                         nic->max_tso > c->mss &&
+                         (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u &&
+                         neigh_mac(hop.ifc, hop.next) != nullptr;
+    const uint32_t tso_cap = can_tso ? (nic->max_tso < 65000u ? nic->max_tso : 65000u) : c->mss;
     const uint32_t limit = c->wnd < c->cwnd ? c->wnd : c->cwnd;
     const uint32_t fin_at = c->una + c->slen; // sequence number of our FIN
     for (;;) {
         const uint32_t off = c->nxt - c->una;
         const uint32_t avail = c->slen > off ? c->slen - off : 0;
         const uint32_t room = limit > off ? limit - off : 0;
+        const bool retx = before(c->nxt, c->max);
+        const uint32_t max_n = (can_tso && !retx) ? tso_cap : c->mss;
         uint32_t n = avail < room ? avail : room;
-        if (n > c->mss) n = c->mss;
+        if (n > max_n) n = max_n;
         // Wait for a larger window rather than sending small pieces (RFC 1122 4.2.3.4).
         if (n && n < avail && n < c->mss && off && n < c->max_wnd / 2) break;
-        const bool fin = c->fin_queued && off + n == c->slen && c->nxt != fin_at + 1;
+        const bool fin = c->fin_queued && off + n == c->slen && c->nxt != fin_at + 1 && n <= c->mss;
         if (!n && !fin) break;
+        // ACK processing will resume output. Keep the first segment and
+        // retransmissions eligible so progress never depends on a new ACK.
+        if (n && off && !retx && nic && nic->tx_congested && nic->tx_congested(nic)) break;
         const uint32_t end = c->nxt + n + (fin ? 1 : 0);
-        if (before(c->nxt, c->max)) c->resent += 1;
-        send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)));
+        if (retx) c->resent += 1;
+        send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
+             n > c->mss ? c->mss : 0u);
         if (c->nxt == c->una) c->progress = g_now;
         c->nxt = end;
         sent_to(c, end);
@@ -328,7 +403,7 @@ void set_mss(Conn* c, uint32_t peer) {
 bool receive_buffer(Conn* c, const Hop& hop) {
     uint32_t want = kMaxRecv;
     if (hop.ifc->nic) {
-        want = 32768;
+        want = hop.ifc->nic->defer_bulk_ack && !kSmall ? 524288u : 32768u;
         while (want < kMaxRecv && want < hop.ifc->nic->rx_ring_size * 4096u) want *= 2;
     }
     for (; want >= 4096; want /= 2) {
@@ -458,7 +533,10 @@ void time_wait(Conn* c) {
     set_timer(c, c->local.loopback() ? 0 : kTimeWait);
 }
 
-void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n) {
+void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDev* nic) {
+    // Coalesce across polls only during sustained, in-order Wi-Fi downloads.
+    const bool bulk = nic && nic->defer_bulk_ack && seq == c->rcv && c->rx >= 65536u && n >= 1200u &&
+                      nic->defer_bulk_ack(nic);
     c->rx += n;
     if (before(seq, c->rcv)) {
         const uint32_t old = c->rcv - seq;
@@ -485,13 +563,16 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n) {
     }
     if (!c->released) c->rlen += end - c->rcv;
     c->rcv = end;
-    if (filled) {
-        send_ack(c);
-    } else if (++c->ack_segs >= 2u) {
+    if (filled) return send_ack(c);
+    // Leave startup, short segments and tight windows on the normal policy.
+    // Continue bulk ACK batching for at most two ticks. Never slide its deadline.
+    const bool batch = bulk && room - n >= 16384u && (!c->ack_segs || (!due(c->ack_at) && c->ack_at - g_now <= 2u));
+    if (++c->ack_segs >= (batch ? 64u : 2u)) {
         c->ack_due = true;
     } else if (!c->ack_at) {
-        c->ack_at = g_now + 40u;
-        wake_at(c->ack_at);
+        c->ack_at = g_now + (batch ? 2u : 40u);
+        if (!c->ack_at) c->ack_due = true; // zero denotes an unarmed timer
+        else wake_at(c->ack_at);
     }
 }
 
@@ -633,7 +714,7 @@ void segment(Conn* c, const Rx& rx, uint32_t seq, uint32_t ack, uint8_t flags, u
         if (len) send_ack(c);
         return;
     }
-    if (n && !c->peer_fin) data_input(c, seq, d, n);
+    if (n && !c->peer_fin) data_input(c, seq, d, n, rx.ifc->nic);
     else if (n) send_ack(c);
     if (flags & kFin) {
         if (c->peer_fin) return send_ack(c);
@@ -672,11 +753,12 @@ void tcp_release(Conn* c) {
     if (c->state != TcpState::kFinWait2) tcp_shutdown(c);
 }
 
-int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc) {
+int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc, const Ip& local) {
     if (c->state != TcpState::kClosed) return abi::kErrBusy;
     if (!port || ip.any() || ip.multicast() || ip.broadcast()) return abi::kErrInval;
     Hop hop;
-    if (!route_find(ip, Ip{}, ifc, &hop)) return abi::kErrNoEnt;
+    if (!local.any() && (local.v4() != ip.v4() || !iface_of(local))) return abi::kErrInval;
+    if (!route_find(ip, local, ifc, &hop)) return abi::kErrNoEnt;
     drop_buffers(c);
     Conn fresh;
     fresh.dirty = c->dirty;
@@ -709,11 +791,12 @@ int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface*
     return abi::kErrOk;
 }
 
-int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port) {
+int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port, bool single_family) {
     if (c->state != TcpState::kClosed) return abi::kErrBusy;
     if (!ip.any() && !iface_of(ip)) return abi::kErrInval;
     const auto taken = [&](uint16_t p) {
-        for (const Conn* l : g_listen) if (l->lport == p && (l->local.any() || ip.any() || l->local == ip)) return true;
+        for (const Conn* l : g_listen) if (l->lport == p &&
+            !(single_family && l->single_family && l->local.v4() != ip.v4()) && (l->local.any() || ip.any() || l->local == ip)) return true;
         return false;
     };
     for (uint32_t tries = 0; !port && tries < 4u * kPorts; ++tries) {
@@ -726,6 +809,7 @@ int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port) {
     c->err = abi::kErrOk;
     c->local = ip;
     c->lport = port;
+    c->single_family = single_family;
     c->state = TcpState::kListen;
     return abi::kErrOk;
 }
@@ -809,7 +893,7 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     if (len < kHdr) return;
     const size_t hl = (t[12] >> 4) * 4u;
     if (hl < kHdr || hl > len) return;
-    if (rx.ifc->nic && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
+    if (!rx.ifc->loopback() && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
     const uint16_t sport = rd_be16(t), dport = rd_be16(t + 2);
     const uint32_t seq = rd_be32(t + 4), ack = rd_be32(t + 8);
     const uint8_t flags = t[13];
@@ -828,9 +912,20 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     if (flags & kRst) return;
     Conn* l = listener(rx.dst, dport);
     if ((flags & (kSyn | kAck)) == kSyn && (l || (dport == 80 && rx.dst.loopback()))) return accept_syn(l, rx, t, hl);
-    if (flags & kAck) send_reset(rx, dport, sport, ack, 0, kRst);
-    else send_reset(rx, dport, sport, 0, seq + n + (flags & kSyn ? 1u : 0u) + (flags & kFin ? 1u : 0u), kRst | kAck);
+    tcp_refuse(rx, t, len);
 }
+
+void tcp_refuse(const Rx& rx, const uint8_t* t, size_t len, bool control) {
+    const size_t hl = (t[12] >> 4) * 4u;
+    const uint8_t flags = t[13];
+    if (hl > len || (flags & kRst) || rx.group || rx.src.any() || rx.src.multicast()) return;
+    const uint16_t sport = rd_be16(t), dport = rd_be16(t + 2);
+    const uint32_t end = rd_be32(t + 4) + static_cast<uint32_t>(len - hl) + (flags & kSyn ? 1u : 0u) + (flags & kFin ? 1u : 0u);
+    if (flags & kAck) send_reset(rx, dport, sport, rd_be32(t + 8), 0, kRst, control);
+    else send_reset(rx, dport, sport, 0, end, kRst | kAck, control);
+}
+
+bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) { return lookup(local, lport, remote, rport); }
 
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu) {
     Conn* c = lookup(local, lport, remote, rport);
@@ -857,6 +952,12 @@ void tcp_detach(const Iface* ifc) {
 }
 
 void tcp_flush() {
+    // The connection that has waited longest comes first.
+    for (size_t i = 0, k = g_dirty.size(); i + 1 < k; ++i) {
+        Conn* const c = g_dirty[i];
+        g_dirty[i] = g_dirty[--k];
+        g_dirty[k] = c;
+    }
     while (!g_dirty.empty()) {
         Conn* c = g_dirty.back();
         g_dirty.pop();

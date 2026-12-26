@@ -328,7 +328,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.maxPerStageDescriptorUniformBuffers = 15; // IR constant buffers 1..15
     // graphics stages read storage buffers as their own bindings, else as cbufs 1..15 shared with uniform buffers
     // and range sizes
-    uint32_t sbufs = c.max_gfx_storage_bufs ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    uint32_t sbufs = gpu::pipe::gfx_storage_bufs(c, false) ? (c.max_gfx_storage_bufs < 32 ? c.max_gfx_storage_bufs : 32) : 14;
+    if (c.max_gfx_storage_bufs && c.max_gfx_storage_bufs < sbufs) sbufs = c.max_gfx_storage_bufs; // fragment shaders alone have them
     if (c.max_cs_threads && c.max_cs_storage_bufs < sbufs) sbufs = c.max_cs_storage_bufs;
     l.maxPerStageDescriptorStorageBuffers = sbufs;
     // Sampled images, storage images (graphics reads), texel buffers and input attachments share the stage's
@@ -337,7 +338,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     const uint32_t tex_units = c.max_tex_bindings > units ? (c.max_tex_bindings < 32 ? c.max_tex_bindings : 32u) : units;
     const uint32_t fetch = tex_units - units;
     uint32_t simg = fetch ? fetch - fetch / 2 : units;
-    if (c.max_gfx_images) simg = c.max_gfx_images < 32 ? c.max_gfx_images : 32u; // image slots instead of texture units
+    if (gpu::pipe::gfx_images(c, false)) simg = c.max_gfx_images < 32 ? c.max_gfx_images : 32u; // image slots instead of texture units
+    if (c.max_gfx_images && c.max_gfx_images < simg) simg = c.max_gfx_images;
     if (c.max_cs_threads && c.max_cs_images < simg) simg = c.max_cs_images;
     l.maxPerStageDescriptorSampledImages = units;
     l.maxPerStageDescriptorStorageImages = simg;
@@ -376,7 +378,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physic
     l.mipmapPrecisionBits = 4;
     l.maxDrawIndexedIndexValue = 0xffffffffu;
     l.maxDrawIndirectCount = 0xffffffffu;
-    l.maxSamplerLodBias = 16.0f;
+    l.maxSamplerLodBias = kMaxSamplerLodBias;
     l.maxSamplerAnisotropy = c.max_aniso >= 2 ? static_cast<float>(c.max_aniso) : 1.0f;
     l.maxViewports = (c.features2 & abi::kPipeFeat2MultiViewport) ? abi::kPipeMaxViewports : 1;
     l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = tex;
@@ -605,12 +607,17 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, 
     destroy(pick(device, pAllocator), m);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
                                            VkMemoryMapFlags, void** ppData) {
     Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
     if (!m->host) return VK_ERROR_MEMORY_MAP_FAILED;
-    m->mapped = m->host_dirty = true;
+    const uint64_t lo = offset < m->size ? offset : m->size;
+    const uint64_t hi = (size == VK_WHOLE_SIZE || size > m->size - lo) ? m->size : lo + size;
+    m->mapped = true;
+    m->map_lo = lo;
+    m->map_hi = hi;
+    m->mark_dirty(lo, hi - lo);
     *ppData = m->host + offset;
     return VK_SUCCESS;
 }
@@ -618,13 +625,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memor
 VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
     Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
+    if (m->map_hi > m->map_lo) m->mark_dirty(m->map_lo, m->map_hi - m->map_lo);
     m->mapped = false;
-    m->host_dirty = true;
+    m->map_lo = m->map_hi = 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice device, uint32_t n, const VkMappedMemoryRange* r) {
     Guard g(device->lock);
-    for (uint32_t i = 0; i < n; ++i) VKO(Memory, r[i].memory)->host_dirty = true;
+    for (uint32_t i = 0; i < n; ++i) VKO(Memory, r[i].memory)->mark_dirty(r[i].offset, r[i].size);
     return VK_SUCCESS;
 }
 

@@ -45,7 +45,8 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
                           bool spill) {
     const char* e = nullptr;
     const Gen& g = o.gen ? *o.gen : gfx12();
-    if (g.verx10 != 120 && g.verx10 != 75 && g.verx10 != 60) return "no code generation for this hardware generation";
+    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 90 && g.verx10 != 75 && g.verx10 != 70 && g.verx10 != 60)
+        return "no code generation for this hardware generation";
     gpu::Vec<Inst> prog;
     CgOptions opt = o;
     const bool gs6 = g.verx10 < 70 && m.stage == gpu::shader::Stage::kGeometry;
@@ -89,8 +90,9 @@ const char* compile_width(const gpu::shader::Module& m, const CgOptions& o, uint
             continue;
         }
         if (!e && !prog.reserve(is.code.size() + 1)) e = "out of memory";
-        p.denormals = doubles && g.has(Type::kDF);
-        if (!e && p.denormals && m.stage != gpu::shader::Stage::kFragment) prog.push(keep_denormals());
+        p.denormals = doubles && native_doubles(g);
+        const uint32_t keep = (p.denormals && m.stage != gpu::shader::Stage::kFragment ? kDoubleDenormals : 0) | (is.halves ? kHalfDenormals : 0);
+        if (!e && keep) prog.push(keep_denormals(keep));
         if (!e)
             for (const VInst& v : is.code) prog.push(v.i);
         break;

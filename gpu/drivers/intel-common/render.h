@@ -42,7 +42,9 @@ struct HwCaps {
     uint32_t raw_images = 0;     // images of shaders are raw buffers aligned to this (eu::ImageAccess::bytes), 0: typed
     uint32_t raw_range = 0x7fffffffu; // bytes of a raw buffer surface
     bool gfx_stores = false;     // graphics stages write storage buffers, read and write images
+    bool vertex_storage = true;  // not only fragment programs do and read them
     bool early_rejects = false;  // fragments that fail the depth test never run, unless the shader writes their depth
+    bool late_sample_count = false; // PS_DEPTH_COUNT omits discards even with early depth/stencil tests
     bool sample_shading = false; // eu::CgOptions::per_sample and what else programs take from single samples
     bool bptc = false;           // BC6H and BC7 textures
     bool etc2 = false;           // ETC2 and EAC textures
@@ -325,6 +327,7 @@ struct Shadow {
     bool w_tiled = false;
     bool linear = false; // layers of pixels above HwCaps::max_tiled_bytes
     bool src_valid = true;    // the linear source holds the current data
+    bool scanout = false, detached = false; // display still owns the tiles after the source goes away
     bool shadow_valid = false;
     uint32_t last_use = 0;    // draw serial, for eviction
     uint32_t small_reads = 0; // since the last write (colour)
@@ -442,7 +445,7 @@ bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, const UrbRows& rows = {});
-void emit_finish(Batch& b); // ends a batch of draws
+void emit_finish(Device& d, Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
 bool scratch_grow(Device& d, ScratchStage stage, uint32_t need);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4
@@ -459,11 +462,13 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s);
 // render_fmt.cc
 inline constexpr uint32_t kNoSurfaceFormat = 0xffff;
 uint32_t fmt_tex(gpu::pipe::PipeFmt f);
+uint32_t fmt_tex_bytes(uint32_t surface); // of an element (block) of a SURFACE_FORMAT fmt_tex() returns, 0: unknown
 uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
 bool fmt_image(gpu::pipe::PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface);
+uint32_t fmt_caps(const HwCaps& hw, gpu::pipe::PipeFmt f); // abi::kFmtCap* of the pipe_fmt_caps hook
 
 // One level of a linear image as compute shaders address it: texel (x, y, z) at (z * height + y) * row + x from offset on
 struct ImageLevel {
@@ -514,7 +519,7 @@ bool open_store(Device& d, uint64_t va, uint64_t pitch, const void* data, uint32
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
 uint8_t channel_select(const Device& d, const gpu::pipe::Texture& t, uint32_t c); // also where its stencil is
-bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
+bool gather_surface(HwSurf& s); // Gfx7 and Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
@@ -549,7 +554,7 @@ void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear 
 // A target that is a shadow has the newest texels, also after the draw sampled them from the linear range
 void shadow_drawn(Device& d, const HwSurf& target);
 void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
-bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
+bool before_gpu_read(Device& d, const gpu::pipe::Mem& m, bool scanout = false);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)
 bool before_cpu_access(Device& d, const gpu::pipe::Mem& m, bool write);
 bool shadows_to_linear(Device& d);                                    // every linear copy current

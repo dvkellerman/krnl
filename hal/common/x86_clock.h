@@ -31,6 +31,7 @@ public:
     const char* source() const { return __atomic_load_n(&source_, __ATOMIC_RELAXED); }
     void unusable(const char* why) { __atomic_store_n(&source_, why, __ATOMIC_RELAXED); }
     bool active() const { return running(); }
+    uint64_t counter_hz() const { return running() ? second_ : 0; }
 
     using PublishHook = void (*)(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks);
     void set_publish_hook(PublishHook fn) { on_publish_ = fn; }
@@ -202,6 +203,14 @@ struct TscAndHpet {
 
 using TscClock = CycleClock<TscAndHpet>;
 
+// Intel CPUs whose counter has one rate at all speeds although CPUID does not say so (SDM volume 3, "Time-Stamp Counter").
+// It may stop in idle states deeper than C1, which these CPUs do not get without the CPUID bit.
+inline bool constant_rate(const CpuIdent& id) {
+    if (id.vendor != Vendor::kIntel) return false;
+    if (id.family == 0xFu) return id.model >= 3u;
+    return id.family == 6u && (id.model == 0x0Eu || id.model == 0x0Fu || id.model == 0x17u || id.model == 0x1Cu);
+}
+
 enum class TscReadMode : uint8_t { kRdtsc = 0, kLfenceRdtsc, kRdtscp };
 
 // Generalized TSC + reference counter (HPET -> ACPI PM Timer -> PIT) for 32-bit x86 systems.
@@ -249,7 +258,7 @@ inline bool use_cycles_ref(TscRefClock& clock, TscAndRef& hw, const CpuidSource&
     const bool sse2 = (id.leaf1_edx & (1u << 26)) != 0u;
     hw.read_mode = rdtscp ? TscReadMode::kRdtscp : sse2 ? TscReadMode::kLfenceRdtsc : TscReadMode::kRdtsc;
     const bool k6_powernow = id.vendor == Vendor::kAmd && id.family == 5u && (id.model == 12u || id.model == 13u);
-    const bool steady = (amd_power_features(src, id) & (1u << 8)) != 0u || cmdline_has(cmdline, "tsc");
+    const bool steady = (amd_power_features(src, id) & (1u << 8)) != 0u || constant_rate(id) || cmdline_has(cmdline, "tsc");
     if (!steady && (cpu_count > 1u || k6_powernow)) {
         clock.unusable(hw.hpet.active ? "hpet, cycle counter not invariant" : "pmtimer, cycle counter not invariant");
         return false;

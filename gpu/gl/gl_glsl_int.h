@@ -52,7 +52,7 @@ struct BuiltinRef {
 struct FsVariant {
     // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets;
     // unmask: gl_SampleMask has no effect, of gl_SampleMaskIn only bit 0 is left
-    uint32_t af, coords, faces, clamp, flat, up, unmask, id;
+    uint32_t af, abits, coords, faces, clamp, flat, up, unmask, id;
 };
 
 constexpr uint32_t kFragIndex1 = 1u << 31;
@@ -86,6 +86,7 @@ struct ProgObj {
     // Variants of the last stage before rasterization, created on demand
     uint32_t vs_clip_id[2] = {}; // clipping gl_Position against user planes, raw and colour clamped
     uint32_t vs_raw_id = 0;      // without the colour clamp
+    uint32_t vs_full_id = 0, vs_full_raw_id = 0, vs_full_clip_id[2] = {}; // the same of prg.vs_full (raster position)
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at slot arb_base[stage] of their buffer
     uint32_t arb_base[2] = {};
@@ -158,16 +159,30 @@ struct FfUnitKey {
 // Vertex outputs of a fixed-function vertex stage feeding a fragment program: texture coordinate sets (bits
 // 0-7), the secondary colour and the fog coordinate (the positive eye distance or GL_FOG_COORD)
 constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
-// Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate)
+// Fields of FfKey::state: alpha test code (ff_alpha_code), fog mode code (ff_fog_code), lighting, colour sum
+// without lighting, fog coordinate from GL_FOG_COORD, fragment colours not clamped
+constexpr uint32_t kFfAlphaShift = 8, kFfFogShift = 11;
+constexpr uint64_t kFfLighting = uint64_t{1} << 13, kFfColorSum = uint64_t{1} << 24;
+constexpr uint64_t kFfFogCoord = uint64_t{1} << 46, kFfNoClamp = uint64_t{1} << 47;
+constexpr uint32_t kFfAlphaBitsShift = 56; // alpha_test_bits() of the alpha test, 6 bits
+// Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate) and the
+// environments of the units up to the last one that samples, of the fixed_units()
 struct FfKey {
     uint64_t  state = 0;
     uint16_t  gen[kMaxTexCoords]{};
     uint32_t  pvm = 0; // per-vertex material slots (kPvmSlots) read from attributes
     uint32_t  io = 0;  // vertex outputs a fragment program reads: kFfIo*
-    FfUnitKey unit[kFfPipeUnits]{};
+    Vec<FfUnitKey> unit;
+    uint32_t units() const { return static_cast<uint32_t>(unit.size()); }
+    bool on(uint32_t u) const { return u < unit.size() && unit[u].mode; }
+    void reset() { state = 0, pvm = io = 0, __builtin_memset(gen, 0, sizeof(gen)), unit.clear(); }
+    bool copy_from(const FfKey& o) {
+        state = o.state, pvm = o.pvm, io = o.io, __builtin_memcpy(gen, o.gen, sizeof(gen));
+        return unit.copy_from(o.unit);
+    }
     bool operator==(const FfKey& o) const {
         return state == o.state && pvm == o.pvm && io == o.io && __builtin_memcmp(gen, o.gen, sizeof(gen)) == 0 &&
-               __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
+               unit.size() == o.unit.size() && (unit.empty() || __builtin_memcmp(unit.data(), o.unit.data(), unit.size() * sizeof(FfUnitKey)) == 0);
     }
 };
 
@@ -179,6 +194,7 @@ inline constexpr auto& kPvmLocs = abi::kFixedMaterial;
 constexpr const char* kPvmNames[kPvmSlots] = {"ff_mat0", "ff_mat1", "ff_mat2", "ff_mat3", "ff_mat4",
                                               "ff_mat5", "ff_mat6", "ff_mat7", "ff_mat8"};
 
+// Cache entries own their key's unit storage, the caches hold them by pointer
 struct FfEntry {
     FfKey key;
     ProgObj* prog = nullptr;
@@ -233,6 +249,32 @@ struct ArbEntry {
     uint32_t alpha_off;
 };
 
+// Commands last sent under each cache key, key_count() of them allocated by glsl_init
+class KeyCmds {
+public:
+    KeyCmds() = default;
+    KeyCmds(const KeyCmds&) = delete;
+    KeyCmds& operator=(const KeyCmds&) = delete;
+    ~KeyCmds() { reset(); }
+    bool init(uint32_t n) {
+        reset();
+        v_ = static_cast<Vec<uint32_t>*>(usr::malloc(size_t{n} * sizeof(Vec<uint32_t>)));
+        if (!v_) return false;
+        for (uint32_t i = 0; i < n; ++i) new (v_ + i) Vec<uint32_t>();
+        return n_ = n, true;
+    }
+    Vec<uint32_t>& operator[](uint32_t key) { return v_[key]; }
+
+private:
+    void reset() {
+        for (uint32_t i = 0; i < n_; ++i) v_[i].~Vec();
+        usr::free(v_);
+        v_ = nullptr, n_ = 0;
+    }
+    Vec<uint32_t>* v_ = nullptr;
+    uint32_t n_ = 0;
+};
+
 struct GlslState {
     Vec<uint32_t> fmt_caps; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps), empty when the pipe does not report them
     Vec<TexImage> tex_images;
@@ -240,12 +282,15 @@ struct GlslState {
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
     GLuint cur_name = 0;
-    Vec<FfEntry> ff_cache;
+    Vec<FfEntry*> ff_cache;
+    FfKey ff_key, arb_key; // of the last lookups
+    Vec<GLenum> ff_bases;  // unit_bases()
     ProgObj* ff_cur = nullptr;
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0, stream_shm_id = 0;
     uint32_t stream_slice = 0;
     bool stream_fenced[kStreamSlices]{};
+    bool stream_draw_tried = false;
     uint8_t* stream_cpu = nullptr;
     uint32_t probe_h = 0, probe_bytes = 0; // outputs of raster_vertex_gpu
     uint32_t instances = 1; // of the draw being emitted
@@ -284,14 +329,14 @@ struct GlslState {
         bool native = false;
         uint64_t sg_gen[kSgCount]{};
     } joined;
-    Vec<uint32_t> cache[kKeyCount];
+    KeyCmds cache;
     // Commands of a state group sent as of its change sg_gen[group] that are still the last ones under their keys
     struct SgSent {
         uint64_t gen = 0;
         uint32_t push = 0;
         bool valid = false;
     } sg_raster, sg_frag, sg_tex;
-    uint8_t key_grp[kKeyCount] = {}; // 1 + group index of a cache key, 0 for keys outside the groups
+    Vec<uint8_t> key_grp; // 1 + group index of a cache key, 0 for keys outside the groups
     uint32_t sg_push[kSgCount] = {}; // commands sent under the keys of each group
     uint32_t sg_prim = 0;            // points, quads and record pass of the raster group's commands
     const ProgObj* sg_tex_prog = nullptr;
@@ -307,7 +352,7 @@ struct GlslState {
     sl::Options opt;
     ProgObj* pix[5] = {}; // window-space image programs, by kPixFs index
     uint32_t absent[kTgtCount][4] = {}; // 1x1 textures read for incomplete ones: colour, depth, signed, unsigned
-    Vec<ArbEntry> arb_cache;
+    Vec<ArbEntry*> arb_cache;
     Vec<PixVariant> pix_var;
     Vec<MixEntry> mix_cache;
     Vec<JoinEntry> join_cache;
@@ -447,14 +492,8 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t);
 uint32_t sampler_tgt(const sl::SamplerUnit& su);
 GlslState* S();
 
-// Base formats of the textures of a fixed-function program's units
-struct UnitBases {
-    GLenum base[kFfPipeUnits] = {};
-    explicit UnitBases(const ProgObj& p) {
-        for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
-            base[p.units[i]] = ff_tex_base(ctx(), p.units[i], sampler_tgt(p.prg.samplers[i]));
-    }
-};
+// Base formats of the textures of a fixed-function program's units, GL_NONE for the others of the fixed_units()
+const GLenum* unit_bases(const ProgObj& p);
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
 // pix kFfCpu: shaders also on fixed-function hardware, for the raster position
@@ -567,8 +606,8 @@ bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out);
 bool lower_color_clamp(gpu::shader::Module& m, uint32_t ints = 0);
 uint32_t create_vertex_shader(const gpu::shader::Module& vs, bool clamp);
 bool lower_position_clip(gpu::shader::Module& m, uint32_t slot);
-uint32_t vs_variant_id(ProgObj& p);
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp);
+uint32_t vs_variant_id(ProgObj& p, bool full = false);
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp, uint32_t abits); // abits: alpha_test_bits()
 bool lower_point_coords(gpu::shader::Module& m, uint32_t sets, uint32_t faces);
 bool compile_ff(gpu::shader::Stage stage, sl::Shader& out);
 uint32_t stage_of(GLenum type);
@@ -610,6 +649,7 @@ void release_spares(Mirror& m);
 void release_mirror(Mirror& m);
 void rename_mirror(Mirror& m);
 uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
+bool stream_input(uint32_t id, uint64_t bytes);
 bool stream_reserve(uint32_t bytes);
 uint32_t stream_put(const void* data, uint32_t n);
 bool stream_alloc_direct(uint32_t n, uint32_t& off, uint8_t*& dst);
@@ -736,7 +776,6 @@ bool gs5_ok();
 bool units_invalid();
 bool gs_active();
 bool tess_active();
-bool ff_pipe_tex_bound(const GlContext& g);
 bool ff_pipe_active();
 uint32_t ff_alpha_code(const GlContext& g);
 uint32_t ff_fog_code(const GlContext& g);
@@ -744,13 +783,13 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit);
 uint16_t ff_gen_codes(const GlTexUnit& tu);
 uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c);
 GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k);
-FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0);
+bool ff_state_key(FfKey& k, uint32_t pix = 0, uint32_t pvm = 0); // false without memory
 void sb_add(Vec<char>& b, const char* s);
 void sb_add_u(Vec<char>& b, uint32_t v);
 void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u);
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs);
-bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off);
-FfKey ff_fixed_key(uint32_t pvm);
+bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off, bool fs_replaced = false);
+bool ff_fixed_key(FfKey& k, uint32_t pvm);
 void ff_fixed_prog(const FfKey& key, ProgObj& p);
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off);
 ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm);
@@ -758,7 +797,7 @@ void emit_unit_textures();
 uint32_t arb_plain_units(const ArbProg& fp);
 void plain_targets(gpu::shader::Module& m, uint32_t units);
 bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m);
-FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp);
+bool arb_ff_key(FfKey& k, const ArbProg* vp, const ArbProg* fp);
 uint32_t arb_cm_key(const ArbProg* vp);
 bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32_t& slots);
 bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, ProgObj& p, uint32_t& alpha_off);
@@ -825,6 +864,8 @@ void glsl_maps_sync();
 void glsl_buffer_changed(uint32_t id, size_t at, size_t n);
 bool buf_read(uint32_t handle, uint8_t* out, size_t size);
 bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out);
+// The vertex stage with every output, which the raster position takes
+inline const gpu::shader::Module& raster_vs(const sl::Program& p) { return p.vs_full.code.empty() ? p.vs : p.vs_full; }
 void glsl_buffer_sync(uint32_t id);
 const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* linked);
 void glsl_programs_used(GLuint (&prog)[kGlStages]);
@@ -841,10 +882,10 @@ void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, ui
 void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format, GLenum type, const void* src, uint32_t out[4]);
 void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]);
 void glsl_tex_gen_mips(GlTexture& t);
-void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha);
+void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha, float depth, uint32_t stencil);
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask);
 void glsl_clear_color(uint32_t i, const uint32_t v[4]);
-bool glsl_clear(GLbitfield mask, bool force);
+bool glsl_clear(GLbitfield mask);
 uint32_t image_units();
 uint32_t attrib_bytes(GLint size, GLenum type);
 bool glsl_get_integer(GLenum pname, GLint* params);

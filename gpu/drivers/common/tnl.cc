@@ -8,6 +8,8 @@
 #include "drivers/common/tnl_jit.h"
 #include "drivers/common/x86_simd.h"
 
+#include <initializer_list>
+
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/fb_drv.h"
@@ -84,6 +86,7 @@ struct Fetch {
 
 struct Engine {
     FbDev* dev;
+    Tris tris; // FbDev::draw_tris or the stand-in of the draw, which takes no direct sink
     const pipe::State* st;
     const pipe::Fixed* ff;
     const pipe::Draw* d;
@@ -104,18 +107,21 @@ struct Engine {
     float sx, cx, sy, cy, sz, cz, zunit;
     float eff_cx = 0, eff_cy = 0, eff_sz = 0, eff_cz = 0;
     float lim[4]; // x from, to, y from, to: the part of the view volume that is drawn, normalized
+    float range[4];      // x from, to, y from, to: pixels the device takes (FbDev::tnl_coord_min, max) within the guard
+    bool limited = false; // points and lines can reach beyond range
     simd::VpSimd vp_simd;
 #if defined(__x86_64__) && defined(__SSE2__)
     PackedViewport packed_vp;
-#ifdef TNL_RIVR_MVP
-    mvp_jit::Kernel transform4 = nullptr;
-    uint32_t transform_first = 0;
+#endif
+    mvp_jit::ProjKernel transform4 = nullptr;
+    uint32_t transform_first = 0, transform_mask = 0;
     bool transform_valid = false;
-    float transform_clip[16];
-#endif
-#endif
+    alignas(16) float transform_vp[16];
+    alignas(16) float transform_clip[16];
+    alignas(16) float transform_win[16];
     bool direct_baked_xy = false, direct_baked_z = false, direct_simple_uv = false, direct_no_repeat = false, direct_nothing = false;
     float point_size, clamped_psize, line_width;
+    bool aa_lines = false, aa_points = false; // smooth lines and points as alpha ramps (coverage_alpha())
     uint32_t clamped_psize_bits = 0x3f800000u;
     pipe::Mat4 mvp;
     float nm[9]; // columns
@@ -134,6 +140,7 @@ struct Engine {
     gpu::Vec<float> out;
     uint32_t nout;
     bool fill; // kind of the triangles in out
+    bool back, outline_back; // the facing of the out triangles, of the polygon whose outline or vertices are drawn
     uint32_t extra; // work beyond one unit per vertex
     bool ok;
     DirectSink sink;
@@ -171,8 +178,12 @@ struct Engine {
     void line_prim(uint32_t a, uint32_t b);
     void line(TV* a, TV* b, uint32_t face, float offset, TV* flat);
     void quad(const float (&corner)[4][kMaxOut]);
+    void cut_tri(const float* a, const float* b, const float* c);
     void point_prim(uint32_t a);
     void point(TV* v, uint32_t face, float offset, TV* flat);
+    void tri_out(const float* a, const float* b, const float* c);
+    void smooth_piece(const float* s, const float* e);
+    void smooth_point(TV* v, uint32_t face, float offset, TV* flat);
 
     uint32_t index(uint32_t i, bool& restart) const;
     void end_strip();
@@ -220,6 +231,32 @@ void Engine::load(const Fetch& f, uint32_t id, float* o) const {
     for (uint32_t i = 0; i < 4; ++i)
         o[i] = kind == pipe::kUint ? static_cast<float>(raw[i])
                : kind == pipe::kSint ? static_cast<float>(static_cast<int32_t>(raw[i])) : fm::from_bits(raw[i]);
+}
+
+// Whether the alpha of the primary colour reaches the blended output as a factor (texture environments that replace
+// or modulate it, no scale): smooth primitives then draw their coverage (GL 2.1 section 3.12) as vertex alpha
+bool coverage_alpha(const pipe::State& st) {
+    if (!st.ncolor || !st.blend[0].enable || !st.ff) return false;
+    using Op = abi::PipeEnvOp;
+    using Src = abi::PipeEnvSrc;
+    const uint32_t mask = tex_units(st);
+    bool carried = true; // the previous alpha is the primary's times a factor
+    for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) {
+        if (!(mask >> u & 1u)) continue;
+        const abi::PipeTexEnv& e = st.ff->unit[u].env;
+        auto carrier = [&](uint32_t i) {
+            const auto src = static_cast<Src>(e.src_a[i]);
+            return (src == Src::kPrimary || (src == Src::kPrevious && carried)) && e.operand_a[i] == static_cast<uint32_t>(abi::PipeEnvOperand::kAlpha);
+        };
+        auto other = [&](uint32_t i) { return static_cast<Src>(e.src_a[i]) != Src::kPrimary && static_cast<Src>(e.src_a[i]) != Src::kPrevious; };
+        const auto op = static_cast<Op>(e.op_a);
+        if (e.shift_a) return false;
+        if (op == Op::kReplace) carried = carrier(0);
+        else if (op == Op::kModulate) carried = (carrier(0) && other(1)) || (carrier(1) && other(0));
+        else return false;
+        if (!carried) return false;
+    }
+    return carried;
 }
 
 bool Engine::setup() {
@@ -309,11 +346,15 @@ bool Engine::setup() {
         sz = half_z ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, cz = half_z ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
         const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
         const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
+        limited = false;
         for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
             const float s = i ? sy : sx;
             float& c = i ? cy : cx;
-            if (s == 0.0f) c = fm::clamp(c, -kGuard, size[i] + kGuard);
-            float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
+            const float from = fm::max(-kGuard, dev->tnl_coord_min), to = fm::max(from, fm::min(size[i] + kGuard, dev->tnl_coord_max));
+            range[2 * i] = from, range[2 * i + 1] = to;
+            limited |= dev->tnl_coord_min > -kPointReach || dev->tnl_coord_max < size[i] + kPointReach;
+            if (s == 0.0f) c = fm::clamp(c, from, to);
+            float lo = s != 0.0f ? (from - c) / s : -1.0f, hi = s != 0.0f ? (to - c) / s : 1.0f;
             if (lo > hi) {
                 const float t = lo;
                 lo = hi, hi = t;
@@ -333,14 +374,17 @@ bool Engine::setup() {
         g_vp = st->gen_vp;
     }
 
+    aa_lines = (flags & abi::kPipeRsLineSmooth) && coverage_alpha(*st);
+    aa_points = (flags & abi::kPipeRsPointSmooth) && !sprites && coverage_alpha(*st);
+
     fast_shade = !need_eye && !need_normal && !lit && !need_texgen && !atten_psize &&
                  ff->fog == abi::PipeFog::kOff && !st->edge.on && !st->rs.clip_mask &&
                  (pos.floats == 2u || pos.floats == 3u) && !sum && !two_side;
 
     for (uint64_t& k : key) k = kNoKey;
-    next = scratch = nout = extra = 0, ok = fill = true, direct = false;
+    next = scratch = nout = extra = 0, ok = fill = true, direct = back = outline_back = false;
     direct_baked_xy = direct_baked_z = direct_simple_uv = direct_no_repeat = direct_nothing = false;
-    if (dev->draw_begin && d->prim >= PipePrim::kTriangles &&
+    if (dev->draw_begin && tris == dev->draw_tris && d->prim >= PipePrim::kTriangles &&
         st->rs.poly_front == abi::PipePolyMode::kFill && st->rs.poly_back == abi::PipePolyMode::kFill &&
         st->rs.cull != abi::PipeCull::kFrontAndBack) {
         bool nothing = false, failed = false;
@@ -367,12 +411,19 @@ bool Engine::setup() {
     } else {
         eff_cx = cx, eff_cy = cy, eff_sz = sz, eff_cz = cz;
     }
-#if defined(__x86_64__) && defined(__SSE2__)
-#ifdef TNL_RIVR_MVP
     transform_valid = false;
     transform4 = jit_transform && fast_shade && d->count >= 4 && pos.base &&
-                 pos.floats == 3 && !pos.divisor ? mvp_jit::lookup(pos.stride) : nullptr;
-#endif
+                 pos.floats == 3 && !pos.divisor ? mvp_jit::lookup_proj(pos.stride) : nullptr;
+    if (transform4) {
+        const float vp16[16] = {
+            lim[0], lim[2], half_z ? 0.0f : -1.0f, 0.0f,
+            lim[1], lim[3], 1.0f, 1.0f,
+            sx, sy, eff_sz, 0.0f,
+            eff_cx, eff_cy, eff_cz, 0.0f,
+        };
+        __builtin_memcpy(transform_vp, vp16, sizeof(vp16));
+    }
+#if defined(__x86_64__) && defined(__SSE2__)
     if ((simd_transform || jit_transform) && fast_shade)
         packed_vp = PackedViewport{{lim[0], lim[2], half_z ? 0.0f : -1.0f, 0.0f}, {lim[1], lim[3], 1.0f, 1.0f},
                      {sx, sy, eff_sz, 0.0f}, {eff_cx, eff_cy, eff_cz, 0.0f}};
@@ -570,29 +621,26 @@ void Engine::shade_fast(uint32_t id, TV* v) {
     const bool use_dnow = simd::caps().dnow;
     uint32_t code = 0u;
     bool projected = use_dnow;
+    if (transform4 && (!transform_valid || id - transform_first >= 4)) {
+        const uint64_t off = uint64_t{id} * pos.stride;
+        const int64_t index = int64_t{id} - d->base_vertex;
+        const bool in_range = d->indexed ? index >= d->min_index && index + 3 <= d->max_index
+                                         : id >= d->first && id - d->first <= d->count - 4;
+        if (id <= 0xfffffffcu && in_range && off + 3u * pos.stride + 12u <= pos.size) {
+            transform_mask = transform4(mvp.m, pos.base + off, transform_vp, transform_clip, transform_win);
+            ++jit_batches;
+            transform_valid = true;
+            transform_first = id;
+        }
+    }
+    if (transform4 && transform_valid && id - transform_first < 4) {
+        const uint32_t k = id - transform_first;
+        __builtin_memcpy(v->clip, transform_clip + 4 * k, sizeof(v->clip));
+        __builtin_memcpy(v->win, transform_win + 4 * k, sizeof(v->win));
+        projected = (transform_mask >> k & 1u) != 0;
+    } else
 #if defined(__x86_64__) && defined(__SSE2__)
     if (simd_transform || jit_transform) {
-#ifdef TNL_RIVR_MVP
-        // Indexed triangles can reuse a contiguous block too. Bound speculative
-        // lanes by the supplied index range and independently by the actual
-        // vertex allocation. Only the requested lane can affect the draw.
-        if (transform4 && (!transform_valid || id - transform_first >= 4)) {
-            const uint64_t off = uint64_t{id} * pos.stride;
-            const int64_t index = int64_t{id} - d->base_vertex;
-            const bool in_range = d->indexed ? index >= d->min_index && index + 3 <= d->max_index
-                                             : id >= d->first && id - d->first <= d->count - 4;
-            if (id <= 0xfffffffcu && in_range && off + 3u * pos.stride + 12u <= pos.size) {
-                transform4(mvp.m, pos.base + off, transform_clip);
-                ++jit_batches;
-                transform_valid = true;
-                transform_first = id;
-            }
-        }
-        if (transform4 && transform_valid && id - transform_first < 4) {
-            __builtin_memcpy(v->clip, transform_clip + 4 * (id - transform_first), sizeof(v->clip));
-            projected = packed_vp.viewport(PackedViewport::column(v->clip), v->win);
-        } else
-#endif
         projected = packed_vp.project(mvp.m, psrc, v->clip, v->win);
     } else
 #endif
@@ -763,8 +811,8 @@ bool Engine::flush() {
         if (ok && sink.flush) ok = sink.flush(dev, sink, false);
     }
     if (nout && ok) {
-        const Batch b{out.data(), ostride, nout, units, fill};
-        ok = dev->draw_tris(dev, *st, b);
+        const Batch b{out.data(), ostride, nout, units, fill, back};
+        ok = tris(dev, *st, b);
     }
     nout = 0;
     return ok;
@@ -978,7 +1026,8 @@ void Engine::store(float* o, TV* v, uint32_t face, TV* flat, float offset) const
 }
 
 void Engine::kind(bool filled) {
-    if (fill != filled) flush(), fill = filled;
+    const bool bk = !filled && outline_back;
+    if (fill != filled || back != bk) flush(), fill = filled, back = bk;
 }
 
 float* Engine::append() {
@@ -1064,17 +1113,19 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
             if (fm::fabs(a) > best) best = fm::fabs(a), bi = i;
         }
     }
-    if (!(area != 0.0f)) return;
-    const bool front = (area < 0.0f) == ((flags & abi::kPipeRsFrontCcw) != 0u); // y down
+    if (area != area) return;
+    // zero area is back-facing, drawn in polygon modes line and point (GL 4.6 section 14.6.1)
+    const bool front = area != 0.0f && (area < 0.0f) == ((flags & abi::kPipeRsFrontCcw) != 0u); // y down
     if (st->rs.cull == (front ? abi::PipeCull::kFront : abi::PipeCull::kBack)) return;
     const uint32_t face = front || !two_side ? 0 : 1;
     const abi::PipePolyMode mode = front ? st->rs.poly_front : st->rs.poly_back;
+    if (area == 0.0f && mode == abi::PipePolyMode::kFill) return;
     float offset = 0.0f;
     if (flags & (mode == abi::PipePolyMode::kFill ? abi::kPipeRsOffsetFill
                  : mode == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine : abi::kPipeRsOffsetPoint)) {
         const float *p = v[0]->win, *q = v[bi]->win, *r = v[bi + 1]->win;
         const float ax = q[0] - p[0], ay = q[1] - p[1], az = q[2] - p[2], bx = r[0] - p[0], by = r[1] - p[1], bz = r[2] - p[2];
-        const float k = 1.0f / (ax * by - bx * ay);
+        const float det = ax * by - bx * ay, k = det != 0.0f ? 1.0f / det : 0.0f;
         const float slope = fm::max(fm::fabs((az * by - bz * ay) * k), fm::fabs((bz * ax - az * bx) * k));
         offset = slope * st->rs.offset_factor + zunit * st->rs.offset_units;
         if (st->rs.offset_clamp > 0.0f) offset = fm::min(offset, st->rs.offset_clamp);
@@ -1083,7 +1134,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
     const bool flat = flags & abi::kPipeRsFlatShade;
     if (mode == abi::PipePolyMode::kFill) {
         kind(true);
-        if (!direct && dev->draw_begin && ok) {
+        if (!direct && dev->draw_begin && tris == dev->draw_tris && ok) {
             bool nothing = false, failed = false;
             direct = dev->draw_begin(dev, *st, true, sink, nothing, failed);
             if (failed) { ok = false; return; }
@@ -1102,13 +1153,15 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
         return;
     }
     if (mode == abi::PipePolyMode::kLine) at->stipple = 0;
+    outline_back = !front;
     for (uint32_t i = 0; i < n; ++i) {
         if (mode == abi::PipePolyMode::kPoint) {
-            if (fl[i] == 3) point(v[i], face, offset, flat ? prov : v[i]);
+            if (fl[i] & 1) point(v[i], face, offset, flat ? prov : v[i]);
         } else if (fl[i] & 1) {
             line(v[i], v[(i + 1) % n], face, offset, flat ? prov : nullptr);
         }
     }
+    outline_back = false;
 }
 
 void Engine::line_prim(uint32_t ia, uint32_t ib) {
@@ -1131,10 +1184,42 @@ void Engine::line_prim(uint32_t ia, uint32_t ib) {
     line(x, y, 0, 0.0f, flat);
 }
 
+void lerp_out(float* o, const float* a, const float* b, float t, uint32_t floats);
+
 void Engine::quad(const float (&corner)[4][kMaxOut]) {
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
     kind(false);
+    bool inside = true;
+    for (uint32_t k = 0; limited && k < 4; ++k)
+        inside &= corner[k][0] >= range[0] && corner[k][0] <= range[1] && corner[k][1] >= range[2] && corner[k][1] <= range[3];
+    if (!inside) return cut_tri(corner[0], corner[1], corner[2]), cut_tri(corner[0], corner[2], corner[3]);
     for (uint8_t k : kOrder) __builtin_memcpy(append(), corner[k], size_t{ostride} * 4u);
+}
+
+// A triangle of a point or line cut to the device's range on the screen, where its parameters are planar
+void Engine::cut_tri(const float* a, const float* b, const float* c) {
+    float poly[2][7][kMaxOut]; // three corners and one more per edge of the range
+    uint32_t n = 3, cur = 0;
+    __builtin_memcpy(poly[0][0], a, size_t{ostride} * 4u), __builtin_memcpy(poly[0][1], b, size_t{ostride} * 4u);
+    __builtin_memcpy(poly[0][2], c, size_t{ostride} * 4u);
+    for (uint32_t e = 0; e < 4 && n >= 3; ++e) {
+        const uint32_t axis = e >> 1;
+        const float edge = range[e], sign = e & 1u ? -1.0f : 1.0f;
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float *p = poly[cur][i], *q = poly[cur][(i + 1) % n];
+            const float dp = (p[axis] - edge) * sign, dq = (q[axis] - edge) * sign;
+            if (dp >= 0.0f) __builtin_memcpy(poly[cur ^ 1][m++], p, size_t{ostride} * 4u);
+            if ((dp >= 0.0f) != (dq >= 0.0f)) {
+                float* o = poly[cur ^ 1][m++];
+                lerp_out(o, p, q, dp / (dp - dq), ostride);
+                o[axis] = edge;
+            }
+        }
+        n = m, cur ^= 1;
+    }
+    for (uint32_t i = 1; i + 1 < n; ++i)
+        for (uint32_t k : {uint32_t{0}, i, i + 1}) __builtin_memcpy(append(), poly[cur][k], size_t{ostride} * 4u);
 }
 
 // The point at t between two output vertices: linear on the screen, texture coordinates with perspective
@@ -1162,10 +1247,13 @@ void Engine::line(TV* a, TV* b, uint32_t face, float offset, TV* flat) {
     if (!(len > 0.0f)) return;
     float end[2][kMaxOut], corner[4][kMaxOut];
     store(end[0], a, face, flat ? flat : a, offset), store(end[1], b, face, flat ? flat : b, offset);
-    // Back by the finest step common to the hardware: with an end on a pixel centre the first pixel is drawn and the
-    // last one is not, in every direction
-    for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
+    if (aa_lines && (!(flags & abi::kPipeRsLineStipple) || st->rs.line_pattern == 0xffffu)) return smooth_piece(end[0], end[1]);
+    // A centre on an end edge is in at the start and out at the end (sw_pipe's tie rule): top-left gives that going
+    // right or down; going left or up the ends of aliased lines move back by the finest step common to the hardware
+    if (major < 0.0f && !aa_lines)
+        for (float* e : end) e[0] -= dx * 0.0625f / len, e[1] -= dy * 0.0625f / len;
     auto piece = [&](const float* s, const float* e) {
+        if (aa_lines) return smooth_piece(s, e);
         for (uint32_t k = 0; k < 4; ++k) {
             __builtin_memcpy(corner[k], k == 0 || k == 3 ? s : e, size_t{ostride} * 4u);
             corner[k][xmajor ? 1 : 0] += k < 2 ? -half : half;
@@ -1199,9 +1287,11 @@ void Engine::point_prim(uint32_t a) {
 
 // Aliased points cover whole pixels (GL 2.1 section 3.3.1), sprites their exact square
 void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
+    if (aa_points) return smooth_point(v, face, offset, flat);
     const float size = sprites ? v->psize : fm::max(fm::round_even(v->psize), 1.0f);
     float x = v->win[0] - size * 0.5f, y = v->win[1] - size * 0.5f;
-    if (!sprites) x = fm::floor(x + 0.5f), y = fm::floor(y + 0.5f);
+    // GL 2.1 3.4.1 centres on GL's pixel grid, whose y may run against the rows: ties go to the other row then
+    if (!sprites) x = fm::floor(x + 0.5f), y = flags & abi::kPipeRsWindowLowerLeft ? fm::ceil(y - 0.5f) : fm::floor(y + 0.5f);
     float corner[4][kMaxOut];
     for (uint32_t k = 0; k < 4; ++k) {
         float* o = corner[k];
@@ -1218,6 +1308,75 @@ void Engine::point(TV* v, uint32_t face, float offset, TV* flat) {
     quad(corner);
 }
 
+void Engine::tri_out(const float* a, const float* b, const float* c) {
+    if ((b[0] - a[0]) * (c[1] - a[1]) == (b[1] - a[1]) * (c[0] - a[0])) return; // a ramp without width covers nothing
+    kind(false);
+    bool inside = true;
+    for (const float* p : {a, b, c}) inside &= !limited || (p[0] >= range[0] && p[0] <= range[1] && p[1] >= range[2] && p[1] <= range[3]);
+    if (!inside) return cut_tri(a, b, c);
+    for (const float* p : {a, b, c}) __builtin_memcpy(append(), p, size_t{ostride} * 4u);
+}
+
+namespace {
+void scale_alpha(float* o, float k) {
+    Vertex& w = *reinterpret_cast<Vertex*>(o);
+    const auto a = static_cast<uint32_t>(static_cast<int32_t>(static_cast<float>(w.argb >> 24) * k + 0.5f));
+    w.argb = (w.argb & 0xffffffu) | (a > 255u ? 255u : a) << 24;
+}
+} // namespace
+
+// A smooth line (GL 2.1 section 3.4.2): its rectangle with a ramp of the alpha over one pixel at each edge, from the
+// coverage of a pixel half inside to none, instead of the box filter's coverage of each pixel; ends keep their
+// attributes beyond them
+void Engine::smooth_piece(const float* s, const float* e) {
+    const float dx = e[0] - s[0], dy = e[1] - s[1], len = fm::sqrt(dx * dx + dy * dy);
+    if (!(len > 0.0f)) return;
+    const float ux = dx / len, uy = dy / len, width = fm::max(st->rs.line_width, 0.0625f), half = width * 0.5f;
+    const float in_h = fm::max(half - 0.5f, 0.0f), out_h = half + 0.5f, in_l = fm::min(0.5f, len * 0.5f);
+    const float peak = fm::min(width, 1.0f) * fm::min(len, 1.0f);
+    float in[4][kMaxOut], out[4][kMaxOut];
+    for (uint32_t k = 0; k < 4; ++k) { // around: start right, end right, end left, start left
+        const bool at_end = k == 1 || k == 2, left = k >= 2;
+        const float* src = at_end ? e : s;
+        __builtin_memcpy(in[k], src, size_t{ostride} * 4u), __builtin_memcpy(out[k], src, size_t{ostride} * 4u);
+        const float along_in = at_end ? -in_l : in_l, along_out = at_end ? 0.5f : -0.5f, side = left ? -1.0f : 1.0f;
+        in[k][0] += ux * along_in - uy * side * in_h, in[k][1] += uy * along_in + ux * side * in_h;
+        out[k][0] += ux * along_out - uy * side * out_h, out[k][1] += uy * along_out + ux * side * out_h;
+        scale_alpha(in[k], peak), scale_alpha(out[k], 0.0f);
+    }
+    tri_out(in[0], in[1], in[2]), tri_out(in[0], in[2], in[3]);
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t n = (k + 1) & 3u;
+        tri_out(out[k], out[n], in[n]), tri_out(out[k], in[n], in[k]);
+    }
+}
+
+// A smooth point (GL 2.1 section 3.3.2): a disc whose alpha ramps from one pixel inside its rim to none at it, as the
+// software pipe and Mesa's draw module approximate the area
+void Engine::smooth_point(TV* v, uint32_t face, float offset, TV* flat) {
+    const float r_out = fm::max(v->psize, 0.0625f) * 0.5f, r_in = fm::max(r_out - 1.0f, 0.0f), peak = fm::min(r_out, 1.0f);
+    const auto n = static_cast<uint32_t>(fm::clamp(fm::ceil(r_out * 2.0f), 4.0f, 32.0f)) * 2u; // segments, below a pixel's error
+    float c[kMaxOut], in[2][kMaxOut], out[2][kMaxOut];
+    store(c, v, face, flat, offset);
+    scale_alpha(c, peak);
+    const float x = c[0], y = c[1];
+    auto ring = [&](float* o, float r, uint32_t i, float k) {
+        const float t = 6.2831853f * static_cast<float>(i % n) / static_cast<float>(n);
+        store(o, v, face, flat, offset), scale_alpha(o, k);
+        o[0] = x + r * fm::cos(t), o[1] = y + r * fm::sin(t);
+    };
+    ring(in[0], r_in, 0, peak), ring(out[0], r_out, 0, 0.0f);
+    for (uint32_t i = 1; i <= n; ++i) {
+        float* a_in = in[(i - 1) & 1u];
+        float* a_out = out[(i - 1) & 1u];
+        float* b_in = in[i & 1u];
+        float* b_out = out[i & 1u];
+        ring(b_in, r_in, i, peak), ring(b_out, r_out, i, 0.0f);
+        if (r_in > 0.0f) tri_out(c, a_in, b_in);
+        tri_out(a_out, b_out, b_in), tri_out(a_out, b_in, a_in);
+    }
+}
+
 // Vertex id of position i; restart: the index separates primitives
 uint32_t Engine::index(uint32_t i, bool& restart) const {
     restart = false;
@@ -1229,7 +1388,7 @@ uint32_t Engine::index(uint32_t i, bool& restart) const {
         const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ib.mem.vram + off));
         raw = ib.index_bytes == 1 ? *p : ib.index_bytes == 2 ? gpu::sw::ld16(p) : gpu::sw::ld32(p);
     }
-    restart = ib.restart && raw == (ib.restart_index & (0xffffffffu >> (32u - 8u * ib.index_bytes)));
+    restart = ib.restart && raw == ib.restart_index; // none of a narrower type equals a larger one (GL 4.6 section 10.3.6)
     return raw + static_cast<uint32_t>(d->base_vertex);
 }
 
@@ -1400,12 +1559,13 @@ void forget(const pipe::State& st) {
     }
 }
 
-Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget) {
+Result draw(FbDev* dev, const pipe::State& st, const pipe::Draw& d, Cursor& at, uint32_t& budget, Tris tris) {
     pnvtime::Scope timing(pnvtime::Geometry);
-    if (!dev->draw_tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
+    if (!tris) tris = dev->draw_tris;
+    if (!tris || !st.ff || d.prim > PipePrim::kPolygon || (d.indexed && !st.ib.index_bytes)) return Result::kFailed;
     if (!d.count || at.instance >= d.instances || (st.rs.flags & abi::kPipeRsDiscard)) return Result::kDone;
     if (!g_engine && !(g_engine = gpu::make<Engine>())) return Result::kFailed;
-    g_engine->dev = dev, g_engine->st = &st, g_engine->ff = st.ff, g_engine->d = &d, g_engine->at = &at;
+    g_engine->dev = dev, g_engine->tris = tris, g_engine->st = &st, g_engine->ff = st.ff, g_engine->d = &d, g_engine->at = &at;
     return g_engine->run(budget);
 }
 

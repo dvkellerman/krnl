@@ -50,7 +50,7 @@ const char* Isel::cs_prologue() {
     p.grf_start = push_base = 1;
     const bool old = g.verx10 < 70;
     if (const char* e = old ? cs6_start() : nullptr) return e;
-    if (m.shared_bytes && !old && g.verx10 < 80) { // the index of the shared memory goes from the header to the state register
+    if (m.shared_bytes && g.verx10 == 75) { // the index of the shared memory goes from the header to the state register
         const Opnd sr{arf(kArfState, Type::kUW, 4), kNoV};
         once(emit(Op::kMov, sr, Opnd{scalar(grf(0, Type::kUW, 2)), kNoV})).order = kOrderWrite;
     }
@@ -137,10 +137,11 @@ void Isel::fence() {
     }
     bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
-    else sync(kSyncAllWr);
+    else if (g.verx10 >= 120) sync(kSyncAllWr); // Gfx11 has no SYNC: its fences wait for the writes (ICL vol 9 Memory Fence)
     for (uint32_t slm = 0; slm < 2; ++slm) {
         if (!need[slm]) continue;
-        const Opnd r = send(hdc_fence(true, slm ? kBtiSlm : 0, g), one ? Opnd{scalar(grf(0, Type::kUD)), kNoV} : phys(0, Type::kUD), 1, 1, true);
+        // before Gfx12 a SEND of one channel obeys the region rules (ExecSize >= Width): Gfx11 has two fences
+        const Opnd r = send(hdc_fence(true, slm ? kBtiSlm : 0, g), g.verx10 < 120 ? Opnd{scalar(grf(0, Type::kUD)), kNoV} : phys(0, Type::kUD), 1, 1, true);
         once(code.back()).order = kOrderWrite;
         once(emit(Op::kMov, Opnd{null_reg(), kNoV}, Opnd{scalar(r.r), r.v})).order = kOrderWrite; // waits for it
     }
@@ -412,6 +413,8 @@ void Isel::image(const S::Inst& x) {
         emit(Op::kAnd, rest, at, imm((1u << kImageTexelBits) - 1, Type::kUD));
         at = rest;
     }
+    // Gfx7.0 images are raw buffers: typed messages would need the render cache and a header (IVB vol. 4 part 1 p.261)
+    if (!ia.bytes && g.verx10 == 70 && (st || atom || n)) return fail("typed surface messages on Gfx7.0");
     for (uint32_t s = 0; !ia.bytes && (st || atom || n) && s < ia.surfaces; ++s) {
         if (ia.surfaces > 1) cmp(kCmZ, part_of, imm(s, Type::kUD));
         const uint8_t bti = static_cast<uint8_t>(ia.bti + s);
@@ -493,13 +496,18 @@ Opnd Isel::unpack_channel(const ImageAccess& ia, const Opnd raw[4], uint32_t k) 
         return typed(r, Type::kUD);
     }
     if (at) v = calc(Op::kShr, Type::kUD, v, imm(at, Type::kUD));
-    if (ia.pack == Pack::kFloat && g.verx10 < 70) { // without f16to32
+    // Gfx6 has no f16to32 and BDW flushes HF denormals (BDW vol 7 p.870): integer conversion there
+    if (ia.pack == Pack::kFloat && (g.verx10 < 70 || g.verx10 == 80)) {
         const Opnd abs = unpack_ufloat(calc(Op::kAnd, Type::kUD, v, imm(0x7fff, Type::kUD)), 10);
         const Opnd sign = calc(Op::kShl, Type::kUD, calc(Op::kAnd, Type::kUD, v, imm(0x8000, Type::kUD)), imm(16, Type::kUD));
         return calc(Op::kOr, Type::kUD, abs, sign);
     }
     if (ia.pack == Pack::kFloat) {
         v = materialize(v);
+        if (!g.has(Op::kF16to32)) { // Gfx9+: a MOV from the HF type, denormals kept by cr0.0 bit 10
+            v.r = region(retype(v.r, Type::kHF), 16, 8, 2), halves = true;
+            return typed(calc(Op::kMov, Type::kF, v), Type::kUD);
+        }
         v.r = region(retype(v.r, Type::kW), 16, 8, 2);
         return typed(calc(Op::kF16to32, Type::kF, v), Type::kUD);
     }
@@ -548,7 +556,7 @@ Opnd Isel::pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword) {
         if (w == 32) return v[k];
         const uint32_t max = (1u << w) - 1;
         Opnd b;
-        if (ia.pack == Pack::kFloat && g.verx10 < 70) { // without f32to16
+        if (ia.pack == Pack::kFloat && (g.verx10 < 70 || g.verx10 == 80)) { // without f32to16, or flushing HF denormals
             const Opnd f = materialize(typed(v[k], Type::kUD));
             const Opnd abs = pack_ufloat(calc(Op::kAnd, Type::kUD, f, imm(0x7fffffffu, Type::kUD)), 10);
             b = calc(Op::kOr, Type::kUD, abs, calc(Op::kAnd, Type::kUD, calc(Op::kShr, Type::kUD, f, imm(16, Type::kUD)), imm(0x8000, Type::kUD)));
@@ -556,8 +564,10 @@ Opnd Isel::pack_texel(const ImageAccess& ia, const Opnd v[4], uint32_t dword) {
             b = vtmp(Type::kUD);
             emit(Op::kMov, b, imm(0, Type::kUD));
             Opnd half = b;
-            half.r = retype(b.r, Type::kW), half.r.hstride = 2;
-            emit(Op::kF32to16, half, materialize(typed(v[k], Type::kF))).partial = true;
+            const bool hf = !g.has(Op::kF32to16); // Gfx9+: a MOV to the HF type
+            halves |= hf;
+            half.r = retype(b.r, hf ? Type::kHF : Type::kW), half.r.hstride = 2;
+            emit(hf ? Op::kMov : Op::kF32to16, half, materialize(typed(v[k], Type::kF))).partial = true;
         } else if (ia.pack == Pack::kSnorm) {
             const Opnd lo = vtmp(Type::kF), f = vtmp(Type::kF);
             emit(Op::kSel, lo, materialize(typed(v[k], Type::kF)), imm(fbits(-1.0f), Type::kF)).i.cmod = kCmGe;

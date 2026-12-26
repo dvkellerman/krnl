@@ -8,6 +8,7 @@
 #include "abi/pci.h"
 #include "common/hwio.h"
 #include "common/pci_client.h"
+#include "hw/virtio.h"
 
 namespace usr {
 
@@ -37,27 +38,9 @@ constexpr uintptr_t kVirtioMmioQueueDevLow   = 0x0A0;
 constexpr uintptr_t kVirtioMmioQueueDevHigh  = 0x0A4;
 constexpr uintptr_t kVirtioMmioConfig        = 0x100;
 
-// Device status bits
-constexpr uint8_t kVirtioStatusAck        = 1u;
-constexpr uint8_t kVirtioStatusDriver     = 2u;
-constexpr uint8_t kVirtioStatusDriverOk   = 4u;
-constexpr uint8_t kVirtioStatusFeaturesOk = 8u;
-
-// Descriptor flags
-constexpr uint16_t kVringDescFNext  = 1u;
-constexpr uint16_t kVringDescFWrite = 2u;
-
-struct [[gnu::packed]] VirtqDesc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-};
-
-struct [[gnu::packed]] VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
+using hw::kVirtioStatusAck, hw::kVirtioStatusDriver, hw::kVirtioStatusDriverOk, hw::kVirtioStatusFeaturesOk;
+using hw::kVringDescFNext, hw::kVringDescFWrite;
+using hw::VirtqDesc, hw::VirtqUsedElem;
 
 enum class VirtioBus : uint8_t { kMmioV2, kPciLegacyIo, kPciLegacyMmio, kPciModern };
 
@@ -68,6 +51,7 @@ struct VirtioTransport {
     uintptr_t notify_base = 0;  // modern notify BAR VA + notify_off
     uint32_t  notify_mult = 0;  // modern notify_off_multiplier
     uintptr_t isr_va = 0;       // modern ISR VA
+    uintptr_t dev_va = 0;       // modern device config VA
     uint16_t  io_port = 0;      // legacy I/O BAR0 port
 
     bool init_mmio_v2(uintptr_t mmio_va, uint32_t expected_dev_id) {
@@ -97,6 +81,7 @@ struct VirtioTransport {
         notify_base = bar_va + pinfo.virtio.notify_off;
         notify_mult = pinfo.virtio.notify_mult;
         isr_va = bar_va + pinfo.virtio.isr_off;
+        dev_va = bar_va + pinfo.virtio.dev_off;
         return true;
     }
 
@@ -105,11 +90,11 @@ struct VirtioTransport {
     uint8_t status() const {
         switch (bus) {
         case VirtioBus::kMmioV2:        return static_cast<uint8_t>(mmio_r32(base + kVirtioMmioStatus));
-        case VirtioBus::kPciModern:     return mmio_r8(base + 0x14u);
-        case VirtioBus::kPciLegacyMmio: return mmio_r8(base + 0x12u);
+        case VirtioBus::kPciModern:     return mmio_r8(base + hw::kVirtioCommonStatus);
+        case VirtioBus::kPciLegacyMmio: return mmio_r8(base + hw::kVirtioLegacyStatus);
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            return inb(static_cast<uint16_t>(io_port + 0x12u));
+            return inb(static_cast<uint16_t>(io_port + hw::kVirtioLegacyStatus));
 #else
             return 0;
 #endif
@@ -120,11 +105,11 @@ struct VirtioTransport {
     void set_status(uint8_t s) const {
         switch (bus) {
         case VirtioBus::kMmioV2:        mmio_w32(base + kVirtioMmioStatus, s); break;
-        case VirtioBus::kPciModern:     mmio_w8(base + 0x14u, s); break;
-        case VirtioBus::kPciLegacyMmio: mmio_w8(base + 0x12u, s); break;
+        case VirtioBus::kPciModern:     mmio_w8(base + hw::kVirtioCommonStatus, s); break;
+        case VirtioBus::kPciLegacyMmio: mmio_w8(base + hw::kVirtioLegacyStatus, s); break;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            outb(static_cast<uint16_t>(io_port + 0x12u), s);
+            outb(static_cast<uint16_t>(io_port + hw::kVirtioLegacyStatus), s);
 #endif
             break;
         }
@@ -139,13 +124,13 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioDevFeatSel, sel);
             return mmio_r32(base + kVirtioMmioDevFeat);
         case VirtioBus::kPciModern:
-            mmio_le_w32(base + 0x00u, sel);
-            return mmio_le_r32(base + 0x04u);
+            mmio_le_w32(base + hw::kVirtioCommonDevFeatureSel, sel);
+            return mmio_le_r32(base + hw::kVirtioCommonDevFeature);
         case VirtioBus::kPciLegacyMmio:
-            return sel == 0 ? mmio_le_r32(base + 0x00u) : 0u;
+            return sel == 0 ? mmio_le_r32(base + hw::kVirtioLegacyDevFeatures) : 0u;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            return sel == 0 ? inl(static_cast<uint16_t>(io_port + 0x00u)) : 0u;
+            return sel == 0 ? inl(static_cast<uint16_t>(io_port + hw::kVirtioLegacyDevFeatures)) : 0u;
 #else
             return 0;
 #endif
@@ -160,15 +145,15 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioDrvFeat, val);
             break;
         case VirtioBus::kPciModern:
-            mmio_le_w32(base + 0x08u, sel);
-            mmio_le_w32(base + 0x0Cu, val);
+            mmio_le_w32(base + hw::kVirtioCommonDrvFeatureSel, sel);
+            mmio_le_w32(base + hw::kVirtioCommonDrvFeature, val);
             break;
         case VirtioBus::kPciLegacyMmio:
-            if (sel == 0) mmio_le_w32(base + 0x04u, val);
+            if (sel == 0) mmio_le_w32(base + hw::kVirtioLegacyDrvFeatures, val);
             break;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            if (sel == 0) outl(static_cast<uint16_t>(io_port + 0x04u), val);
+            if (sel == 0) outl(static_cast<uint16_t>(io_port + hw::kVirtioLegacyDrvFeatures), val);
 #endif
             break;
         }
@@ -198,15 +183,15 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioQueueSel, q);
             return static_cast<uint16_t>(mmio_r32(base + kVirtioMmioQueueNumMax));
         case VirtioBus::kPciModern:
-            mmio_le_w16(base + 0x16u, q);
-            return mmio_le_r16(base + 0x18u);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSel, q);
+            return mmio_le_r16(base + hw::kVirtioCommonQueueSize);
         case VirtioBus::kPciLegacyMmio:
-            mmio_le_w16(base + 0x0Eu, q);
-            return mmio_le_r16(base + 0x0Cu);
+            mmio_le_w16(base + hw::kVirtioLegacyQueueSel, q);
+            return mmio_le_r16(base + hw::kVirtioLegacyQueueSize);
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            outw(static_cast<uint16_t>(io_port + 0x0Eu), q);
-            return inw(static_cast<uint16_t>(io_port + 0x0Cu));
+            outw(static_cast<uint16_t>(io_port + hw::kVirtioLegacyQueueSel), q);
+            return inw(static_cast<uint16_t>(io_port + hw::kVirtioLegacyQueueSize));
 #else
             return 0;
 #endif
@@ -229,26 +214,26 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioQueueReady, 1u);
             return 0;
         case VirtioBus::kPciModern: {
-            mmio_le_w16(base + 0x16u, q);
-            mmio_le_w16(base + 0x18u, qsz);
-            const uint16_t noff = mmio_le_r16(base + 0x1Eu);
-            mmio_le_w32(base + 0x20u, static_cast<uint32_t>(desc_pa));
-            mmio_le_w32(base + 0x24u, static_cast<uint32_t>(desc_pa >> 32));
-            mmio_le_w32(base + 0x28u, static_cast<uint32_t>(avail_pa));
-            mmio_le_w32(base + 0x2Cu, static_cast<uint32_t>(avail_pa >> 32));
-            mmio_le_w32(base + 0x30u, static_cast<uint32_t>(used_pa));
-            mmio_le_w32(base + 0x34u, static_cast<uint32_t>(used_pa >> 32));
-            mmio_le_w16(base + 0x1Cu, 1u);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSel, q);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSize, qsz);
+            const uint16_t noff = mmio_le_r16(base + hw::kVirtioCommonQueueNotify);
+            mmio_le_w32(base + hw::kVirtioCommonQueueDesc, static_cast<uint32_t>(desc_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueDesc + 4u, static_cast<uint32_t>(desc_pa >> 32));
+            mmio_le_w32(base + hw::kVirtioCommonQueueAvail, static_cast<uint32_t>(avail_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueAvail + 4u, static_cast<uint32_t>(avail_pa >> 32));
+            mmio_le_w32(base + hw::kVirtioCommonQueueUsed, static_cast<uint32_t>(used_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueUsed + 4u, static_cast<uint32_t>(used_pa >> 32));
+            mmio_le_w16(base + hw::kVirtioCommonQueueEnable, 1u);
             return notify_base + static_cast<uintptr_t>(noff) * notify_mult;
         }
         case VirtioBus::kPciLegacyMmio:
-            mmio_le_w16(base + 0x0Eu, q);
-            mmio_le_w32(base + 0x08u, static_cast<uint32_t>(desc_pa >> 12));
+            mmio_le_w16(base + hw::kVirtioLegacyQueueSel, q);
+            mmio_le_w32(base + hw::kVirtioLegacyQueuePfn, static_cast<uint32_t>(desc_pa >> 12));
             return 0;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            outw(static_cast<uint16_t>(io_port + 0x0Eu), q);
-            outl(static_cast<uint16_t>(io_port + 0x08u), static_cast<uint32_t>(desc_pa >> 12));
+            outw(static_cast<uint16_t>(io_port + hw::kVirtioLegacyQueueSel), q);
+            outl(static_cast<uint16_t>(io_port + hw::kVirtioLegacyQueuePfn), static_cast<uint32_t>(desc_pa >> 12));
 #endif
             return 0;
         }
@@ -259,10 +244,10 @@ struct VirtioTransport {
         switch (bus) {
         case VirtioBus::kMmioV2:        mmio_w32(base + kVirtioMmioQueueNotify, q); break;
         case VirtioBus::kPciModern:     mmio_le_w16(modern_notify_va, q); break;
-        case VirtioBus::kPciLegacyMmio: mmio_le_w16(base + 0x10u, q); break;
+        case VirtioBus::kPciLegacyMmio: mmio_le_w16(base + hw::kVirtioLegacyNotify, q); break;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            outw(static_cast<uint16_t>(io_port + 0x10u), q);
+            outw(static_cast<uint16_t>(io_port + hw::kVirtioLegacyNotify), q);
 #endif
             break;
         }
@@ -276,10 +261,10 @@ struct VirtioTransport {
             break;
         }
         case VirtioBus::kPciModern:     (void)mmio_r8(isr_va); break;
-        case VirtioBus::kPciLegacyMmio: (void)mmio_r8(base + 0x13u); break;
+        case VirtioBus::kPciLegacyMmio: (void)mmio_r8(base + hw::kVirtioLegacyIsr); break;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            (void)inb(static_cast<uint16_t>(io_port + 0x13u));
+            (void)inb(static_cast<uint16_t>(io_port + hw::kVirtioLegacyIsr));
 #endif
             break;
         }
@@ -288,14 +273,14 @@ struct VirtioTransport {
     uint8_t cfg_r8(uint32_t off) const {
         switch (bus) {
         case VirtioBus::kMmioV2:        return mmio_r8(base + kVirtioMmioConfig + off);
-        case VirtioBus::kPciLegacyMmio: return mmio_r8(base + 0x14u + off);
+        case VirtioBus::kPciLegacyMmio: return mmio_r8(base + hw::kVirtioLegacyConfig + off);
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
-            return inb(static_cast<uint16_t>(io_port + 0x14u + off));
+            return inb(static_cast<uint16_t>(io_port + hw::kVirtioLegacyConfig + off));
 #else
             return 0;
 #endif
-        case VirtioBus::kPciModern:     return 0;
+        case VirtioBus::kPciModern:     return mmio_r8(dev_va + off);
         }
         return 0;
     }

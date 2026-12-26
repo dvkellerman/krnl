@@ -4,6 +4,7 @@
 
 #include "abi/ring.h"
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -208,7 +209,7 @@ inline void tlb_purge_page(uint64_t va) {
 // 16550 MMIO UART console
 void console_putc(char c) {
     if (c == '\n') console_putc('\r');
-    while ((mmio_r8(g_uart_base + 5u) & 0x20u) == 0) {}
+    while ((mmio_r8(g_uart_base + hw::kUartLsr) & hw::kUartLsrThre) == 0) {}
     mmio_w8(g_uart_base + 0u, static_cast<uint8_t>(c));
 }
 
@@ -217,13 +218,13 @@ void console_write(const char* s, size_t n) {
 }
 
 void init_uart() {
-    mmio_w8(g_uart_base + 1u, 0x00u);
-    mmio_w8(g_uart_base + 3u, 0x80u);
-    mmio_w8(g_uart_base + 0u, 0x01u);
-    mmio_w8(g_uart_base + 1u, 0x00u);
-    mmio_w8(g_uart_base + 3u, 0x03u);
-    mmio_w8(g_uart_base + 2u, 0xC7u);
-    mmio_w8(g_uart_base + 4u, 0x0Bu);
+    mmio_w8(g_uart_base + hw::kUartIer, 0);
+    mmio_w8(g_uart_base + hw::kUartLcr, hw::kUartLcrDlab);
+    mmio_w8(g_uart_base + hw::kUartDll, 1);
+    mmio_w8(g_uart_base + hw::kUartDlm, 0);
+    mmio_w8(g_uart_base + hw::kUartLcr, hw::kUartLcr8);
+    mmio_w8(g_uart_base + hw::kUartFcr, hw::kUartFcrStart);
+    mmio_w8(g_uart_base + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 // Software 3-level page tables for Region 0 user space [0x10_0000_0000, 0x11_0000_0000)
@@ -285,7 +286,7 @@ hal::AspaceId aspace_create() {
         g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
-    __builtin_memset(reinterpret_cast<void*>(pa), 0, kPageSize);
+    memset(reinterpret_cast<void*>(pa), 0, kPageSize);
     uint32_t rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
     if (rid == 0u) rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
     g_aspaces.get(id)->l1_pa = pa;
@@ -343,7 +344,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (flags == 0u) return true;
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
-        __builtin_memset(reinterpret_cast<void*>(p), 0, kPageSize);
+        memset(reinterpret_cast<void*>(p), 0, kPageSize);
         l1[i1] = p;
     }
     auto* l2 = reinterpret_cast<uint64_t*>(l1[i1]);
@@ -351,14 +352,26 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (flags == 0u) return true;
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
-        __builtin_memset(reinterpret_cast<void*>(p), 0, kPageSize);
+        memset(reinterpret_cast<void*>(p), 0, kPageSize);
         l2[i2] = p;
     }
     auto* l3 = reinterpret_cast<uint64_t*>(l2[i2]);
     l3[i3] = (flags == 0u) ? 0ULL : make_ia64_pte(pa, flags);
 
+    // ptc.ga purges the page under the region ID in rr0, on every CPU: an aspace not loaded here lends its ID
     const uint32_t cpu = hw_cpu_id();
-    if (g_current_aspace[cpu] == id) tlb_purge_page(va);
+    const hal::AspaceId cur = g_current_aspace[cpu];
+    if (cur == id) {
+        tlb_purge_page(va);
+    } else {
+        const AspaceRec* now = cur ? g_aspaces.get(cur) : nullptr;
+        uint64_t psr;
+        asm volatile("mov %0 = psr;; rsm psr.i;; srlz.d" : "=r"(psr) : : "memory");
+        write_rr0(rec->rid);
+        tlb_purge_page(va);
+        write_rr0(now ? now->rid : 0u);
+        if (psr & (1ULL << 14)) asm volatile("ssm psr.i;; srlz.d" : : : "memory");
+    }
     return true;
 }
 
@@ -403,11 +416,11 @@ void aspace_switch(hal::AspaceId id) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    __builtin_memcpy(reinterpret_cast<void*>(pa), src, len);
+    memcpy(reinterpret_cast<void*>(pa), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    __builtin_memset(reinterpret_cast<void*>(pa), 0, len);
+    memset(reinterpret_cast<void*>(pa), 0, len);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -439,8 +452,8 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
-    __builtin_memset(f, 0, sizeof(*f));
-    __builtin_memset(ctx->fpu, 0, sizeof(ctx->fpu));
+    memset(f, 0, sizeof(*f));
+    memset(ctx->fpu, 0, sizeof(ctx->fpu));
     f->rse_buf_pa = reinterpret_cast<uintptr_t>(ctx->rse_buf);
     f->fpu_pa = reinterpret_cast<uintptr_t>(ctx->fpu);
     f->ipsr = kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt | kPsrCpl3 | kPsrBn;
@@ -465,7 +478,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
             f->iip = opd[0];
             f->r[1] = opd[1];
             // Pre-seed r32 = arg0 in the dirty RSE partition (IFS.v=1, CFM.sof=1).
-            __builtin_memcpy(ctx->rse_buf, &arg0, sizeof(arg0));
+            memcpy(ctx->rse_buf, &arg0, sizeof(arg0));
             f->ndirty = 8u;
             f->k_bsp_end = f->rse_buf_pa + 8u;
             f->k_rnat = 0;
@@ -888,6 +901,9 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .arch_name = "ia64",
         .platform_name = "vpc",
         .call_frame = 16,
+#ifdef KRNL_CMDLINE
+        .cmdline = KRNL_CMDLINE[0] ? KRNL_CMDLINE : nullptr,
+#endif
     };
 
     kern_main(ops, boot);

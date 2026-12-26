@@ -31,6 +31,12 @@
 A file system registers with `kServeFiles`. It then gets
 
 - `kStat` with a `fid` instead of a path. The reply is the same.
+  A server with a modification time sets `kReplyStatMtime` in `aux[1]` of
+  its `kReplyStat` reply and supplies Unix seconds in `offset` and nanoseconds
+  in `len`. Callers request this with `kStatMtime` and an `abi::ClockTime`
+  pointer in `aux[1]`. Zero-initialize the output for older kernels.
+  Embedded programs use the kernel build time and synthetic entries use
+  the boot time.
 - `kIpcFlagAppend` in `reserved` of writes to files opened with `kOpenAppend`: the data goes to the end of the file,
   whatever `file_offset` is. Appends of several open files do not overwrite each other. A `write()` of more than
   2 KiB is several requests, between which others can append.
@@ -45,3 +51,48 @@ into the orphan list of the super block, so that the next mount releases it if t
 stopped before. On `/fat` its clusters stay allocated in that case. If a process ends while a server still opens a file
 for it, the kernel closes that file when the answer comes. `filetest --hold FILE...` deletes files it has open and
 waits, to test this.
+
+## File attributes and byte-range locks
+
+On ext2, libc uses `kFileControl` for inode attributes, `readlink`, `utimes`,
+`fchmod`, `fchown`, `fsync` and record locks. The server advertises
+`kServeFileControl`. Paths use the usual mount and namespace lookup. Descriptor
+requests use the open fid, even after a rename. The kernel supplies the device
+number for `stat` and `fstat` from the mount. The server supplies the inode
+number and other attributes. Timestamps have one-second resolution.
+`fsync` writes back shared mappings of the open inode, then flushes the
+volume's block cache and the drive cache. Other inodes' live mappings
+are left alone.
+
+The server serializes `F_GETLK` and `F_SETLK` on each inode. Locks are advisory,
+belong to the process and may extend beyond EOF. A zero length covers the rest
+of the file, including future growth. Closing any descriptor for the inode
+drops the process's locks. The kernel sends `kDropLocks` when another descriptor
+still holds the fid, and `kClose` on the final close. A fork shares descriptors
+and leaves the locks with the parent. For `F_SETLKW`, libc retries conflicts
+after a short sleep. It does not detect deadlocks.
+
+## File mappings
+
+For a shared file mapping, ext2-srv returns one private SHM id per page in
+the reply to `kMap`. The kernel checks ownership and pins the frames directly
+in the caller's VMAs. Aliases and forked processes share the same frames.
+A mapping follows the inode across close and rename. Reads and writes to
+the file also see mapped data. The last unmap or process exit lets the
+server write back and discard unused pages. `msync` flushes all mapped
+pages on the volume.
+Both `MS_SYNC` and `MS_ASYNC` currently wait for the flush.
+
+Mapping is eager. Private mappings copy the initial file contents with
+`pread`. Shared mappings require a server advertising `kServeMap`. Each
+page must start before EOF. Truncation clears discarded bytes in existing
+mappings without raising SIGBUS. Executable and fixed file mappings are
+unsupported. `filetest` and `vmmtest` exercise these paths.
+
+Run `/boot/filetest` to check mapped file truncation and regrowth, unlink
+and replacement, concurrent writers, and cleanup after process exit.
+For a larger run, `/boot/filetest --mmap-stress` maps 4096 pages in each
+of four successive children (16 MiB per child on a 4 KiB page system).
+The test checks writeback and samples `shm_pages` in `/proc/meminfo` before,
+during and after mapping. Run on a quiet guest because this counter is
+system-wide.

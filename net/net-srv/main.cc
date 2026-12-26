@@ -2,8 +2,22 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
+#include "common/lru_cache.h"
+#include "common/random.h"
 #include "common/stop.h"
 #include "net.h"
+
+KRNL_MOD_NAME("net-srv");
+KRNL_MOD_ROLE("net");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_PCI_CLASS("02:*");
+KRNL_MATCH_DT("starfive,jh7110-dwmac");
+KRNL_MATCH_DT("brcm,bcm2711-genet-v5");
+KRNL_MATCH_DT("bcm-genet");
+KRNL_MATCH_DT("raspberrypi,rp1-gem");
+KRNL_MATCH_DT("cdns,macb");
+KRNL_MATCH_DT("allwinner,sun8i-h3-emac");
 
 namespace net {
 
@@ -15,7 +29,7 @@ namespace {
 
 constexpr uint32_t kIdleMs = 1000;
 uint32_t g_timers_at = 0;
-int32_t g_random_fd = -1;
+int32_t g_random_fd = -1, g_secure_fd = -1;
 
 // Milliseconds since boot via lock-free vDSO TSC (with kClock fallback).
 inline void read_clock() {
@@ -30,6 +44,8 @@ void run_timers() {
     routes_timers();
     ip_timers();
     tcp_timers();
+    wg_timers();
+    fw_timers();
     queries_timers();
     files_timers();
 }
@@ -39,8 +55,7 @@ void run_timers() {
     bool more = true;
     for (;;) {
         if (usr::stop_requested()) {
-            for (size_t i = g_ifaces.size(); i-- > 0;)
-                if (g_ifaces[i]->nic) (void)iface_remove(g_ifaces[i]);
+            for (size_t i = g_ifaces.size(); i-- > 0;) (void)iface_remove(g_ifaces[i]);
             usr::exit(g_ring, 0);
         }
         read_clock();
@@ -49,6 +64,7 @@ void run_timers() {
         tcp_flush();
         files_retry();
         tcp_flush();
+        tx_kick_all();
         abi::IpcMsg msg;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 0);
         const uint32_t wait = due(g_timers_at) ? 0 : g_timers_at - g_now;
@@ -59,6 +75,12 @@ void run_timers() {
         const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r > 0) {
             files_message(msg);
+            abi::Sqe drain = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvNoWait, 0);
+            for (uint32_t i = 0; i < 15u && usr::ipc_recv(g_ring, drain) > 0; ++i) {
+                files_message(msg);
+            }
+            tcp_flush();
+            tx_kick_all();
         } else if (blocking) {
             note_wakeup(r == abi::kErrAgain, static_cast<uint32_t>(recv.aux[1]));
         }
@@ -77,6 +99,19 @@ uint32_t random32() {
     (void)usr::p9_read(g_ring, g_random_fd, &v, sizeof(v));
     return v;
 }
+
+bool secure_random(void* p, size_t n) {
+    return usr::try_random(g_ring, g_secure_fd, p, n);
+}
+
+bool utc_time(uint64_t* sec, uint32_t* nsec) {
+    abi::ClockTime t{};
+    if (usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), abi::kClockRealtime, 0)) != abi::kErrOk) return false;
+    *sec = t.sec, *nsec = t.nsec;
+    return true;
+}
+
+uint64_t ram_bytes() { return usr::query_system_ram_bytes(g_ring); }
 
 } // namespace net
 

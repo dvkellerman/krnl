@@ -39,6 +39,7 @@ struct EdidInfo {
     uint32_t max_clock = 0;     // kHz from the range limits descriptor, 0 if absent
     uint32_t min_vhz = 0, max_vhz = 0, min_hkhz = 0, max_hkhz = 0;
     uint8_t revision = 0;
+    uint8_t pcm_rates = 0; // 16-bit stereo PCM the sink plays: 32, 44.1, 48, 88.2, 96, 176.4, 192 kHz from bit 0 on
     bool valid = false, digital = false, hdmi = false, has_range = false, cvt_std = false;
 };
 
@@ -51,5 +52,7 @@ bool mode_cvt(uint32_t w, uint32_t h, uint32_t hz, bool reduced, ModeTiming& out
 bool mode_pick(const EdidInfo* edid, uint32_t w, uint32_t h, uint32_t max_clock, ModeTiming& out);
 // Preferred EDID mode within max_clock, else the largest usable one; false without usable EDID modes.
 bool mode_preferred(const EdidInfo& e, uint32_t max_clock, ModeTiming& out);
+// CEA-861 video code of a progressive timing up to 148.5 MHz, 0 without one; aspect: 1 4:3, 2 16:9, 0 no picture aspect.
+uint8_t mode_cea_vic(const ModeTiming& m, uint8_t* aspect);
 
 } // namespace fb::modes

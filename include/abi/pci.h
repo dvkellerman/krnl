@@ -9,6 +9,33 @@
 
 namespace abi {
 
+constexpr uint16_t kPciVendSgi            = 0x10A9u;
+constexpr uint16_t kPciDevSgiIoc3         = 0x0003u; // SGI IOC3 (Octane BaseIO Ethernet/Serial/PS2/RTC)
+constexpr uint16_t kPciDevSgiRad1         = 0x0005u; // SGI RAD1 (Octane BaseIO Audio)
+constexpr uint16_t kPciVendQlogic         = 0x1077u;
+constexpr uint16_t kPciDevQla1020         = 0x1020u; // QLogic ISP1020/1040A/1040B SCSI (Octane BaseIO)
+constexpr uint16_t kPciDevQla1080         = 0x1080u;
+constexpr uint16_t kPciDevQla1240         = 0x1240u;
+constexpr uint16_t kPciDevQla1280         = 0x1280u;
+constexpr uint16_t kPciDevQla1216         = 0x1216u;
+constexpr uint16_t kPciDevQla1016         = 0x1016u;
+constexpr uint16_t kPciDevQla2100         = 0x2100u; // QLogic ISP2100 Fibre Channel
+constexpr uint16_t kPciDevQla2200         = 0x2200u; // QLogic QLA2200 64-bit Fibre Channel (ISP2200)
+constexpr uint16_t kPciDevQla2300         = 0x2300u; // QLogic ISP2300 Fibre Channel
+constexpr uint16_t kPciDevQla2312         = 0x2312u; // QLogic ISP2312 Fibre Channel
+constexpr uint16_t kPciVendLsi            = 0x1000u; // LSI Logic / Symbios
+constexpr uint16_t kPciDevLsiSas1064      = 0x0050u; // LSI SAS1064 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1068      = 0x0054u; // LSI SAS1068 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1064e     = 0x0056u; // LSI SAS1064E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1068e     = 0x0058u; // LSI SAS1068E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1066e     = 0x005Au; // LSI SAS1066E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1064a     = 0x005Cu; // LSI SAS1064A PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1066      = 0x005Eu; // LSI SAS1066 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciVendSun            = 0x108Eu; // Sun Microsystems / Oracle
+constexpr uint16_t kPciDevSunHme          = 0x1001u; // Sun Happy Meal 10/100 Ethernet (hme)
+constexpr uint16_t kPciDevSunEri          = 0x1101u; // Sun RIO 10/100 Ethernet (eri)
+constexpr uint16_t kPciDevSunGem          = 0x2BADu; // Sun GEM Gigabit Ethernet (gem)
+
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdAgp           = 0x02u;
@@ -63,6 +90,35 @@ inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 // aux[0]=bdf, from its driver: lets the device do DMA. Only after a reset of the device, which an earlier driver or the firmware
 // may have left running with memory that is in use for something else now. Displays may do DMA from the start.
 inline constexpr uint32_t kDevMapPciDmaOn    = 17;
+// USB server: discover an unbound PCIe xHCI controller. Returns BDF + 1, zero while waiting.
+inline constexpr uint32_t kDevMapPciUsbScan = 21;
+// aux[0]=bdf of an SB800/FCH SMBus host, aux[1]=PM register, aux[2]=value | mask << 8: masked write, mask 0 reads; returns
+// the previous value. Its driver may read the SMBus base and enable registers and write the port select bits.
+// aux[1]=kSmbusPmQuery, for any SMBus host: returns kSmbusPmImc* flags.
+inline constexpr uint32_t kDevMapSmbusPm = 26;
+inline constexpr uint32_t kSmbusPmQuery = 0x100;
+inline constexpr uint32_t kSmbusPmImcMailbox = 1u << 0; // the caller may use the IMC mailbox 0x3E/0x3F
+inline constexpr uint32_t kSmbusPmImcActive  = 1u << 1; // a KERNCZ IMC runs and uses the SMBus
+// AGP GART of the chipset, for the driver of a bound AGP display device at its AGP port (aux[0]=bdf), addr/len=AgpGart. The
+// kernel owns every table level: one caller at a time binds pages of its pinned shared memory, everything goes on unbind and
+// exit. One interface for all chipsets (docs/device-model.md); kErrNoEnt without a supported chipset, kErrNotImpl when the
+// device has no AGP capability or no rate in common with the bridge.
+inline constexpr uint32_t kDevMapAgpGart = 28;
+enum : uint32_t { kAgpGartEnable = 1, kAgpGartBind = 2, kAgpGartUnbind = 3, kAgpGartDisable = 4 };
+struct AgpGart {
+    uint32_t action;    // kAgpGart*
+    uint32_t mode;      // enable: AGP command bits allowed, rate 2:0 (AGP 3.0 mode: 4x bit 0, 8x bit 1), fast writes 4,
+                        // side band 9; 0 = the best both support
+    uint64_t aper_pa;   // enable, out: bus address of the aperture. aper_pa = 0 means no CPU view of the aperture, and
+                        // drivers then bind and use bus addresses only (aperture page n at bus address n * 4096)
+    uint64_t aper_size; // enable, out: bytes
+    uint32_t command;   // enable, out: AGP command written to the bridge, then to the device
+    uint32_t page;      // bind, unbind: first page of the aperture
+    uint32_t count;     // bind, unbind: pages
+    uint32_t shm;       // bind: shared memory pinned by the caller (kDmaShmPages)
+    uint64_t shm_page;  // bind: its first page
+};
+static_assert(sizeof(AgpGart) == 48);
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {
@@ -98,7 +154,8 @@ struct PciDevInfo {
     uint8_t  rev;
     uint8_t  present;
     uint8_t  fb_boot_bar;    // BAR holding the firmware framebuffer (valid if fb_boot_off != ~0)
-    uint8_t  pad[3];
+    uint8_t  msix_enabled;   // the assigned interrupt uses MSI-X
+    uint8_t  pad[2];
     uint32_t irq;            // 0 = none
     uint32_t owner_pid;
     PciBar   bar[kPciNumBars];
@@ -167,15 +224,24 @@ constexpr uint16_t kPciStsInterrupt = 1u << 3;
 // Common PCI Vendor IDs
 constexpr uint16_t kPciVendVirtio   = 0x1AF4u;
 constexpr uint16_t kPciVendIntel    = 0x8086u;
+constexpr uint16_t kPciVendReal3d   = 0x003Du; // Real3D (Lockheed Martin): i740 PCI boards
+constexpr uint16_t kPciDevI740Agp = 0x7800u, kPciDevI740Pci = 0x00D1u; // Intel i740; PCI: 003d (xf86-video-i740) or 8086 (Linux i740fb)
 constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
+constexpr uint16_t kPciVend3dfx     = 0x121Au;
+constexpr uint16_t kPciVendS3       = 0x5333u;
+constexpr uint16_t kPciVendNumber9  = 0x105Du;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
+constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1), STG4000 (KYRO)
+constexpr uint16_t kPciDevNv1_0008 = 0x0008u, kPciDevNv1_0009 = 0x0009u; // NV1 / STG2000, driven on function 1
+constexpr uint16_t kPciDevStg4000 = 0x0010u; // STG4000 / STG4500: PowerVR KYRO and KYRO II
+constexpr uint16_t kPciVendNvidiaSgs = 0x12D2u; // NVIDIA and SGS-Thomson: RIVA 128 (0x0018) and 128ZX (0x0019)
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
 constexpr uint16_t kPciVendTi       = 0x104Cu; // Texas Instruments
@@ -194,6 +260,17 @@ constexpr uint16_t kPciVendNetvin   = 0x4A14u;
 constexpr uint16_t kPciVendSurecom  = 0x10BDu;
 constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
+constexpr uint16_t kPciVendRendition = 0x1163u;
+constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
+constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
+constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpSmartArrayG6 = 0x323Au;
+constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
+constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
+constexpr uint16_t kPciDevDec21040  = 0x0002u; // DECchip 21040 Tulip
+constexpr uint16_t kPciDevDec21140  = 0x0009u; // DECchip 21140 FasterNet
+constexpr uint16_t kPciDevDec21041  = 0x0014u; // DECchip 21041 Tulip Pass 3
+constexpr uint16_t kPciDevDec21142  = 0x0019u; // DECchip 21142/21143 FasterNet
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -231,7 +308,11 @@ constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
 // Common QEMU / PC / PowerMac PCI Device IDs
 constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
 constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
+constexpr uint16_t kPciDevIntel82576       = 0x10C9u;
+constexpr uint16_t kPciDevIntel82580       = 0x150Eu;
+constexpr uint16_t kPciDevIntel82577LM     = 0x10EAu;
 constexpr uint16_t kPciDevIntel82579V      = 0x1503u;
+constexpr uint16_t kPciDevIntelI218LM      = 0x155Au;
 constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
 constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
 constexpr uint16_t kPciDevIntelE100_1029   = 0x1029u; // Intel 82559
@@ -246,6 +327,7 @@ constexpr uint16_t kPciDevIntelI440FX      = 0x1237u;
 constexpr uint16_t kPciDevIntelPiix3Isa    = 0x7000u;
 constexpr uint16_t kPciDevIntelPiix3Ide    = 0x7010u;
 constexpr uint16_t kPciDevIntelPiix4Acpi   = 0x7113u;
+constexpr uint16_t kPciDevIntelOptaneH10   = 0x0975u;
 constexpr uint16_t kPciDevIntelIch9Ahci    = 0x2922u;
 constexpr uint16_t kPciDevIntelIchAc97     = 0x2415u; // Intel 82801AA AC'97 Audio (QEMU -device AC97)
 constexpr uint16_t kPciDevIntelIch2Ac97    = 0x2445u; // Intel 82801BA/BAM AC'97 Audio
@@ -269,14 +351,86 @@ constexpr uint16_t kPciDevSurecomNe34      = 0x0E34u; // SureCom NE34 NE2000-PCI
 constexpr uint16_t kPciDevHoltek80232      = 0x0058u; // Holtek HT80232 NE2000-PCI
 constexpr uint16_t kPciDevHoltek80229      = 0x5598u; // Holtek HT80229 NE2000-PCI
 constexpr uint16_t kPciDevProlanNe2k       = 0x1980u; // ProLAN NE2000-PCI
+constexpr uint16_t kPciDevMatrox2064W      = 0x0519u; // Matrox Millennium (MGA-2064W)
 constexpr uint16_t kPciDevMatrox1064SG     = 0x051Au; // Matrox Mystique (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox1064SG_2   = 0x051Eu; // Matrox Mystique 220 (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PCI (MGA-2164W)
 constexpr uint16_t kPciDevMatrox2164W_AGP  = 0x051Fu; // Matrox Millennium II AGP (MGA-2164W)
+constexpr uint16_t kPciDevMatroxG100_PCI   = 0x1000u; // Matrox MGA-G100 PCI
+constexpr uint16_t kPciDevMatroxG100       = 0x1001u; // Matrox MGA-G100 AGP
 constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 PCI
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
+constexpr uint16_t kPciDevMatroxG200SE_A   = 0x0522u; // Matrox G200SE A (server BMC graphics)
+constexpr uint16_t kPciDevMatroxG200SE_B   = 0x0524u; // Matrox G200SE B
+constexpr uint16_t kPciDevMatroxG200EV     = 0x0530u; // Matrox G200eV
+constexpr uint16_t kPciDevMatroxG200WB     = 0x0532u; // Matrox G200eW (Winbond BMC)
+constexpr uint16_t kPciDevMatroxG200EH     = 0x0533u; // Matrox G200eH
+constexpr uint16_t kPciDevMatroxG200ER     = 0x0534u; // Matrox G200eR
+constexpr uint16_t kPciDevMatroxG200EW3    = 0x0536u; // Matrox G200eW3
+constexpr uint16_t kPciDevMatroxG200EH3    = 0x0538u; // Matrox G200eH3
+constexpr uint16_t kPciDevMatroxG200EH5    = 0x053Au; // Matrox G200eH5
+constexpr uint16_t kPciDevNumber9I128T2r4 = 0x5348u; // Number Nine Revolution IV (Imagine 128 Series 4, T2R4)
+constexpr uint16_t kPciDevNumber9I128T2r  = 0x493Du; // Number Nine Revolution 3D (Imagine 128 Series 3, T2R)
+constexpr uint16_t kPciDevNumber9I128    = 0x2309u; // Number Nine Imagine 128
+constexpr uint16_t kPciDevNumber9I128_2  = 0x2339u; // Number Nine Imagine 128 Series 2
 constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
+constexpr uint16_t kPciDevMatroxParhelia512 = 0x0527u; // Matrox Parhelia-512
+constexpr uint16_t kPciDevMatroxParhelia8x  = 0x0528u; // Matrox Parhelia8x / P750
+constexpr uint16_t kPciDevMatroxM9x         = 0x0540u; // Matrox M9120 / M9128 / M9140 / M9148 / M9188
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDev3dfxVoodoo1      = 0x0001u; // 3dfx Voodoo Graphics (SST-1)
+constexpr uint16_t kPciDev3dfxVoodoo2      = 0x0002u; // 3dfx Voodoo2 (CVG)
+constexpr uint16_t kPciDev3dfxBanshee      = 0x0003u; // 3dfx Voodoo Banshee
+constexpr uint16_t kPciDev3dfxVelocity     = 0x0004u; // 3dfx Velocity 100/200 (Voodoo3 core)
+constexpr uint16_t kPciDev3dfxVoodoo3      = 0x0005u; // 3dfx Voodoo3
+constexpr uint16_t kPciDev3dfxVoodoo4      = 0x0007u; // 3dfx Voodoo4 (VSA-100)
+constexpr uint16_t kPciDev3dfxVoodoo5      = 0x0009u; // 3dfx Voodoo5 (VSA-100)
+constexpr uint16_t kPciDevMatroxParheliaLx  = 0x2537u; // Matrox Parhelia-LX / P650
+constexpr uint16_t kPciDevMatroxParheliaLx2 = 0x2538u; // Matrox Parhelia-LX2 / APVe
+constexpr uint16_t kPciDevMatroxP690        = 0x2539u; // Matrox Millennium P690
+constexpr uint16_t kPciDevS3Virge          = 0x5631u; // S3 ViRGE
+constexpr uint16_t kPciDevS3VirgeVx        = 0x883Du; // S3 ViRGE/VX
+constexpr uint16_t kPciDevS3VirgeDxGx      = 0x8A01u; // S3 ViRGE/DX, ViRGE/GX
+constexpr uint16_t kPciDevS3VirgeGx2       = 0x8A10u; // S3 ViRGE/GX2
+constexpr uint16_t kPciDevS3VirgeMx        = 0x8C01u; // S3 ViRGE/MX
+constexpr uint16_t kPciDevS3VirgeMxPlus    = 0x8C02u; // S3 ViRGE/MX+
+constexpr uint16_t kPciDevS3VirgeMxPlusMv  = 0x8C03u; // S3 ViRGE/MX+MV
+constexpr uint16_t kPciDevS3Trio3d         = 0x8904u; // S3 Trio3D
+constexpr uint16_t kPciDevS3Trio3d2x       = 0x8A13u; // S3 Trio3D/2X
+constexpr uint16_t kPciDevS3Savage3D       = 0x8A20u; // S3 Savage3D
+constexpr uint16_t kPciDevS3Savage3DMv     = 0x8A21u; // S3 Savage3D/MV
+constexpr uint16_t kPciDevS3Savage4        = 0x8A22u; // S3 Savage4
+constexpr uint16_t kPciDevS3Savage4B       = 0x8A23u; // S3 Savage4 (second ID)
+constexpr uint16_t kPciDevS3ProSavagePm    = 0x8A25u; // S3 ProSavage PM133
+constexpr uint16_t kPciDevS3ProSavageKm    = 0x8A26u; // S3 ProSavage KM133
+constexpr uint16_t kPciDevS3SavageMxMv     = 0x8C10u; // S3 Savage/MX-MV
+constexpr uint16_t kPciDevS3SavageMx       = 0x8C11u; // S3 Savage/MX
+constexpr uint16_t kPciDevS3SavageIxMv     = 0x8C12u; // S3 Savage/IX-MV
+constexpr uint16_t kPciDevS3SavageIx       = 0x8C13u; // S3 Savage/IX
+constexpr uint16_t kPciDevS3SuperSavageMx128 = 0x8C22u; // S3 SuperSavage MX/128
+constexpr uint16_t kPciDevS3SuperSavageMx64  = 0x8C24u; // S3 SuperSavage MX/64
+constexpr uint16_t kPciDevS3SuperSavageMx64C = 0x8C26u; // S3 SuperSavage MX/64C
+constexpr uint16_t kPciDevS3SuperSavageIx128Sdr = 0x8C2Au; // S3 SuperSavage IX/128 SDR
+constexpr uint16_t kPciDevS3SuperSavageIx128Ddr = 0x8C2Bu; // S3 SuperSavage IX/128 DDR
+constexpr uint16_t kPciDevS3SuperSavageIx64Sdr  = 0x8C2Cu; // S3 SuperSavage IX/64 SDR
+constexpr uint16_t kPciDevS3SuperSavageIx64Ddr  = 0x8C2Du; // S3 SuperSavage IX/64 DDR
+constexpr uint16_t kPciDevS3SuperSavageIxCSdr   = 0x8C2Eu; // S3 SuperSavage IX/C SDR
+constexpr uint16_t kPciDevS3SuperSavageIxCDdr   = 0x8C2Fu; // S3 SuperSavage IX/C DDR
+constexpr uint16_t kPciDevS3TwisterP       = 0x8D01u; // S3 Twister (ProSavage PN133)
+constexpr uint16_t kPciDevS3TwisterK       = 0x8D02u; // S3 TwisterK (ProSavage KN133)
+constexpr uint16_t kPciDevS3ProSavageDdr   = 0x8D03u; // S3 ProSavage DDR (P4M266)
+constexpr uint16_t kPciDevS3ProSavageDdrK  = 0x8D04u; // S3 ProSavage DDR-K (KM266)
+constexpr uint16_t kPciDev3dlabsGlint300sx = 0x0001u; // 3Dlabs GLINT 300SX
+constexpr uint16_t kPciDev3dlabsGlint500tx = 0x0002u; // 3Dlabs GLINT 500TX
+constexpr uint16_t kPciDev3dlabsGlintDelta = 0x0003u; // 3Dlabs GLINT Delta
+constexpr uint16_t kPciDev3dlabsGlintMx    = 0x0006u; // 3Dlabs GLINT MX
+constexpr uint16_t kPciDev3dlabsPermedia2  = 0x0007u; // 3Dlabs Permedia 2
+constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
+constexpr uint16_t kPciDev3dlabsPermedia2v = 0x0009u; // 3Dlabs Permedia 2v
+constexpr uint16_t kPciDev3dlabsPermedia3  = 0x000Au; // 3Dlabs Permedia 3 (GLINT R3)
+constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
+constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
+constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -286,7 +440,12 @@ constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
 constexpr uint16_t kPciDevRtl8125          = 0x8125u; // RTL8125 PCIe 2.5GbE
 constexpr uint16_t kPciDevRtl8126          = 0x8126u; // RTL8126 PCIe 5GbE
 constexpr uint16_t kPciDevRtl8127          = 0x8127u; // RTL8127 PCIe 10GbE
-constexpr uint16_t kPciDevBcm57761         = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
+constexpr uint16_t kPciDevBcm5709         = 0x1639u; // NetXtreme II copper
+constexpr uint16_t kPciDevBcm5714         = 0x1668u; // Broadcom NetXtreme BCM5714 Gigabit Ethernet
+constexpr uint16_t kPciDevBcm5714S        = 0x1669u; // Broadcom NetXtreme BCM5714S Gigabit Ethernet (SerDes)
+constexpr uint16_t kPciDevBcm5715         = 0x1678u; // Broadcom NetXtreme BCM5715 PCI-X Gigabit Ethernet
+constexpr uint16_t kPciDevBcm5715S        = 0x1679u; // Broadcom NetXtreme BCM5715S PCI-X Gigabit Ethernet (SerDes)
+constexpr uint16_t kPciDevBcm57761        = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
 constexpr uint16_t kPciDevBcm57762         = 0x1682u; // Apple Thunderbolt to Gigabit Ethernet adapter
 constexpr uint16_t kPciDevBcm57765         = 0x16B4u;
 constexpr uint16_t kPciDevBcm57766         = 0x1686u;
@@ -323,6 +482,7 @@ constexpr uint16_t kPciDevViaRhine1        = 0x3043u; // VIA VT86C100A Rhine-I
 constexpr uint16_t kPciDevViaRhine2        = 0x3065u; // VIA VT6102 Rhine-II
 constexpr uint16_t kPciDevViaRhine3        = 0x3106u; // VIA VT6105/VT6105LOM Rhine-III
 constexpr uint16_t kPciDevViaRhine3M       = 0x3053u; // VIA VT6105M Rhine-III Management
+constexpr uint16_t kPciDevViaChrome9Vx900  = 0x7122u; // VIA VX900 Chrome9 HD Graphics
 constexpr uint16_t kPciDevAtiR100Qd        = 0x5144u; // ATI Radeon 7200 (R100 QD)
 constexpr uint16_t kPciDevAtiR100Qe        = 0x5145u; // ATI Radeon 7200 (R100 QE)
 constexpr uint16_t kPciDevAtiR100Qf        = 0x5146u; // ATI Radeon 7200 (R100 QF)
@@ -333,6 +493,26 @@ constexpr uint16_t kPciDevAtiRn50          = 0x515Eu; // ATI ES1000 / RN50 (RV10
 constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 (RV100 LY)
 constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
 constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
+constexpr uint16_t kPciDevAtiR200Bb          = 0x4242u; // ATI All-in-Wonder Radeon 8500 DV (R200 BB)
+constexpr uint16_t kPciDevAtiR200Qh          = 0x5148u; // ATI FireGL 8800 (R200 QH)
+constexpr uint16_t kPciDevAtiR200Ql          = 0x514Cu; // ATI Radeon 8500 / 8500 LE (R200 QL)
+constexpr uint16_t kPciDevAtiR200Qm          = 0x514Du; // ATI Radeon 9100 (R200 QM)
+constexpr uint16_t kPciDevAtiRv250If         = 0x4966u; // ATI Radeon 9000 (RV250 If)
+constexpr uint16_t kPciDevAtiRv250Ig         = 0x4967u; // ATI Radeon 9000 (RV250 Ig)
+constexpr uint16_t kPciDevAtiM9Ld            = 0x4C64u; // ATI Mobility FireGL 9000 (RV250 M9 Ld)
+constexpr uint16_t kPciDevAtiM9Lf            = 0x4C66u; // ATI Mobility Radeon 9000 (RV250 M9 Lf)
+constexpr uint16_t kPciDevAtiM9Lg            = 0x4C67u; // ATI Mobility Radeon 9000 (RV250 M9 Lg)
+constexpr uint16_t kPciDevAtiRv2805960       = 0x5960u; // ATI Radeon 9200 PRO / 9250 (RV280)
+constexpr uint16_t kPciDevAtiRv2805961       = 0x5961u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805962       = 0x5962u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805964       = 0x5964u; // ATI Radeon 9200 SE (RV280)
+constexpr uint16_t kPciDevAtiRv2805965       = 0x5965u; // ATI FireMV 2200 (RV280)
+constexpr uint16_t kPciDevAtiM9p5c61         = 0x5C61u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiM9p5c63         = 0x5C63u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiRs3005834       = 0x5834u; // ATI Radeon 9100 IGP (RS300)
+constexpr uint16_t kPciDevAtiRs3005835       = 0x5835u; // ATI Mobility Radeon 9100 IGP (RS300M)
+constexpr uint16_t kPciDevAtiRs3507834       = 0x7834u; // ATI Radeon 9100 PRO IGP (RS350)
+constexpr uint16_t kPciDevAtiRs3507835       = 0x7835u; // ATI Mobility Radeon 9000 IGP (RS350M)
 constexpr uint16_t kPciDevAmdNavi23       = 0x73FFu; // Radeon RX 6600 series (gfx1032)
 constexpr uint16_t kPciDevAmdRaphael      = 0x164Eu; // Ryzen 7000 iGPU (gfx1036)
 constexpr uint16_t kPciDevAmdNavi33       = 0x7480u; // Radeon RX 7600 series (gfx1102)
@@ -448,6 +628,7 @@ constexpr uint8_t kPciClassStorage    = 0x01u;
 constexpr uint8_t kPciClassNetwork    = 0x02u;
 constexpr uint8_t kPciClassDisplay    = 0x03u;
 constexpr uint8_t kPciClassMultimedia = 0x04u;
+constexpr uint8_t kPciSubHda = 0x03u;
 constexpr uint8_t kPciClassBridge     = 0x06u;
 constexpr uint8_t kPciSubCardBus      = 0x07u;
 constexpr uint8_t kPciClassSerial     = 0x0Cu;
@@ -474,7 +655,11 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         switch (device) {
             case kPciDevIntelE1000:     return "intel-e1000";
             case kPciDevIntelE1000e:    return "intel-e1000e";
+            case kPciDevIntel82576:     return "intel-82576";
+            case kPciDevIntel82580:     return "intel-82580";
+            case kPciDevIntel82577LM:   return "intel-82577lm";
             case kPciDevIntel82579V:    return "intel-82579v";
+            case kPciDevIntelI218LM:    return "intel-i218-lm";
             case kPciDevIntelI440FX:    return "i440fx-host";
             case kPciDevIntelPiix3Isa:  return "piix3-isa";
             case kPciDevIntelPiix3Ide:  return "piix3-ide";
@@ -507,17 +692,62 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVend3dlabs) {
+        switch (device) {
+            case kPciDev3dlabsPermedia2:  return "3dlabs-permedia2";
+            case kPciDev3dlabsPermedia2v: return "3dlabs-permedia2v";
+            case kPciDev3dlabsPermedia3:  return "3dlabs-permedia3";
+            case kPciDev3dlabsGamma:      return "3dlabs-gamma";
+            case kPciDev3dlabsGlintMx:    return "3dlabs-glint-mx";
+            case kPciDev3dlabsGlint300sx: return "3dlabs-glint-300sx";
+            case kPciDev3dlabsGlint500tx: return "3dlabs-glint-500tx";
+            case kPciDev3dlabsGlintDelta: return "3dlabs-glint-delta";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendHp && device == kPciDevHpVisfx) return "hp-visfx";
+    if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
+            case kPciDevMatrox2064W: return "matrox-2064w";
             case kPciDevMatrox1064SG:
             case kPciDevMatrox1064SG_2: return "matrox-1064sg";
             case kPciDevMatrox2164W:
             case kPciDevMatrox2164W_AGP: return "matrox-2164w";
+            case kPciDevMatroxG100_PCI:
+            case kPciDevMatroxG100: return "matrox-g100";
             case kPciDevMatroxG200_PCI:
             case kPciDevMatroxG200: return "matrox-g200";
+            case kPciDevMatroxG200SE_A: return "matrox-g200se-a";
+            case kPciDevMatroxG200SE_B: return "matrox-g200se-b";
+            case kPciDevMatroxG200EV:  return "matrox-g200ev";
+            case kPciDevMatroxG200WB:  return "matrox-g200wb";
+            case kPciDevMatroxG200EH:  return "matrox-g200eh";
+            case kPciDevMatroxG200ER:  return "matrox-g200er";
+            case kPciDevMatroxG200EW3: return "matrox-g200ew3";
+            case kPciDevMatroxG200EH3: return "matrox-g200eh3";
+            case kPciDevMatroxG200EH5: return "matrox-g200eh5";
             case kPciDevMatroxG400: return "matrox-g400";
             case kPciDevMatroxG550: return "matrox-g550";
+            case kPciDevMatroxParhelia512: return "matrox-parhelia-512";
+            case kPciDevMatroxParhelia8x:  return "matrox-parhelia-8x";
+            case kPciDevMatroxParheliaLx:  return "matrox-parhelia-lx";
+            case kPciDevMatroxParheliaLx2: return "matrox-parhelia-lx2";
+            case kPciDevMatroxP690:        return "matrox-p690";
+            case kPciDevMatroxM9x:         return "matrox-m9x";
             default: return "matrox-mga";
+        }
+    }
+    if (vendor == kPciVend3dfx) {
+        switch (device) {
+            case kPciDev3dfxVoodoo1: return "3dfx-voodoo1";
+            case kPciDev3dfxVoodoo2: return "3dfx-voodoo2";
+            case kPciDev3dfxBanshee: return "3dfx-banshee";
+            case kPciDev3dfxVelocity: return "3dfx-velocity";
+            case kPciDev3dfxVoodoo3: return "3dfx-voodoo3";
+            case kPciDev3dfxVoodoo4: return "3dfx-voodoo4";
+            case kPciDev3dfxVoodoo5: return "3dfx-voodoo5";
+            default: return "3dfx";
         }
     }
     if (vendor == kPciVendRealtek) {
@@ -554,6 +784,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevViaRhine3M:      return "via-rhine3m";
             case kPciDevViaVt6306:       return "via-vt6306-fw";
             case kPciDevViaVt6315:       return "via-vt6315-fw";
+            case kPciDevViaChrome9Vx900: return "via-chrome9-vx900";
             default: break;
         }
     }
@@ -562,11 +793,17 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevTiTsb43Ab22:     return "ti-tsb43ab22-fw";
             case kPciDevTiTsb43Ab23:     return "ti-tsb43ab23-fw";
             case kPciDevTiTsb82Aa2:      return "ti-tsb82aa2-fw";
+            case kPciDevTiPermedia2:     return "3dlabs-permedia2";
             default: break;
         }
     }
     if (vendor == kPciVendBroadcom) {
         switch (device) {
+            case kPciDevBcm5709:      return "bcm5709";
+            case kPciDevBcm5714:
+            case kPciDevBcm5714S:
+            case kPciDevBcm5715:
+            case kPciDevBcm5715S:
             case kPciDevBcm57761:
             case kPciDevBcm57762:
             case kPciDevBcm57765:
@@ -577,6 +814,41 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevBcm57786:
             case kPciDevBcm57791:
             case kPciDevBcm57795:    return "tg3";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendSun) {
+        switch (device) {
+            case kPciDevSunHme:      return "sun-hme";
+            case kPciDevSunEri:      return "sun-eri";
+            case kPciDevSunGem:      return "sun-gem";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendLsi) {
+        switch (device) {
+            case kPciDevLsiSas1064:
+            case kPciDevLsiSas1064a:
+            case kPciDevLsiSas1064e:
+            case kPciDevLsiSas1066:
+            case kPciDevLsiSas1066e:
+            case kPciDevLsiSas1068:
+            case kPciDevLsiSas1068e: return "lsi-mptsas";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendQlogic) {
+        switch (device) {
+            case kPciDevQla1020:     return "qla1020-scsi";
+            case kPciDevQla1016:     return "qla1016-scsi";
+            case kPciDevQla1080:     return "qla1080-scsi";
+            case kPciDevQla1216:     return "qla1216-scsi";
+            case kPciDevQla1240:     return "qla1240-scsi";
+            case kPciDevQla1280:     return "qla1280-scsi";
+            case kPciDevQla2100:     return "qla2100-fc";
+            case kPciDevQla2200:     return "qla2200-fc";
+            case kPciDevQla2300:
+            case kPciDevQla2312:     return "qla23xx-fc";
             default: break;
         }
     }
@@ -641,6 +913,26 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAtiM6Ly:
             case kPciDevAtiM6Lz:         return "ati-radeon-m6";
             case kPciDevAtiRv200:        return "ati-radeon-rv200";
+            case kPciDevAtiR200Bb:
+            case kPciDevAtiR200Qh:
+            case kPciDevAtiR200Ql:
+            case kPciDevAtiR200Qm:       return "ati-radeon-r200";
+            case kPciDevAtiRv250If:
+            case kPciDevAtiRv250Ig:      return "ati-radeon-rv250";
+            case kPciDevAtiM9Ld:
+            case kPciDevAtiM9Lf:
+            case kPciDevAtiM9Lg:         return "ati-radeon-m9";
+            case kPciDevAtiRv2805960:
+            case kPciDevAtiRv2805961:
+            case kPciDevAtiRv2805962:
+            case kPciDevAtiRv2805964:
+            case kPciDevAtiRv2805965:    return "ati-radeon-rv280";
+            case kPciDevAtiM9p5c61:
+            case kPciDevAtiM9p5c63:      return "ati-radeon-m9plus";
+            case kPciDevAtiRs3005834:
+            case kPciDevAtiRs3005835:    return "ati-radeon-rs300";
+            case kPciDevAtiRs3507834:
+            case kPciDevAtiRs3507835:    return "ati-radeon-rs350";
             case kPciDevAmdR600:         return "amd-r600";
             case kPciDevAmdRv610:
             case kPciDevAmdRv610Pro:     return "amd-rv610";

@@ -174,7 +174,10 @@ int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
         if (write) {
             if (!copy_from_user(g_debug_buf, buf, n)) return abi::kErrPerm;
             g_hal->phys_write(pa + off, g_debug_buf, n);
-            if (g_hal->icache_sync) g_hal->icache_sync(pa, page_sz);
+            if (g_hal->icache_sync) {
+                g_hal->icache_sync(pa, page_sz);
+                icache_sync_other_cpus();
+            }
         } else if (!read_aspace(p.aspace, va, n)) {
             break;
         } else if (!copy_to_user(buf, g_debug_buf, n)) {
@@ -185,11 +188,16 @@ int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
     return done != 0 || len == 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
 }
 
+bool may_inspect(const Task* t, const Task& p) {
+    const Task& me = process_of(t);
+    if (&p == &me || (t->caps & kCapSuper) != 0) return true;
+    return p.parent_tid == me.pid && p.uid == me.uid && (p.caps & ~t->caps) == 0;
+}
+
 int32_t debug_attach(Task* t, Task& p) {
     const Task& me = process_of(t);
     if (p.pid == 0 || &p == &me) return abi::kErrInval;
-    const bool child = p.parent_tid == me.pid && (p.caps & ~t->caps) == 0;
-    if (!child && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (!may_inspect(t, p)) return abi::kErrPerm;
     if (p.exiting || p.state == TaskState::kExited) return abi::kErrNoEnt;
     if (p.debug != 0) return abi::kErrBusy;
     for (const Task* at = &me; at && at->debug != 0;) {
@@ -331,100 +339,49 @@ int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 }
 
 int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    kern::String raw;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw);
-    if (cerr != abi::kErrOk) {
-        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-            release_pending_path_shm(t);
-            t->pending_ipc_done = false;
-            t->pending_ipc_op = 0;
-        }
-        return cerr;
+    const bool replied = t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir);
+    const int32_t st = replied ? t->pending_ipc_status : static_cast<int32_t>(abi::kErrLink);
+    if (replied) {
+        release_pending_path_shm(t);
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        const int32_t status = st == abi::kErrLink ? follow_link(t, sqe) : st < 0 ? st : static_cast<int32_t>(abi::kErrOk);
+        if (status != abi::kErrOk) return status;
     }
     kern::String cand_str;
-    if (!resolve_cwd_path(t, raw.c_str(), raw.size(), cand_str)) {
-        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-            release_pending_path_shm(t);
-            t->pending_ipc_done = false;
-            t->pending_ipc_op = 0;
-        }
-        return abi::kErrInval;
-    }
-    if (cand_str.size() > 1 && cand_str[cand_str.size() - 1] == '/') {
-        cand_str.set_size(cand_str.size() - 1);
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, cand_str);
+    if (cerr != abi::kErrOk) return cerr;
     const char* cand = cand_str.c_str();
     const size_t cand_len = cand_str.size();
 
     auto commit_cwd = [&]() -> int32_t {
         return process_of(t).cwd.assign(cand, cand_len) ? abi::kErrOk : abi::kErrNoMem;
     };
+    if (st != abi::kErrLink) return (static_cast<uint32_t>(st) >> 28 & 0xFu) == 2u ? commit_cwd() : static_cast<int32_t>(abi::kErrInval);
 
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-        release_pending_path_shm(t);
-        t->pending_ipc_done = false;
-        t->pending_ipc_op = 0;
-        const int32_t st = t->pending_ipc_status;
-        if (st < 0) return st;
-        const uint32_t kind = (static_cast<uint32_t>(st) >> 28) & 0xFu;
-        if (kind != 2u) return abi::kErrInval;
-        return commit_cwd();
-    }
-
-    // 1. Built-in kernel virtual directories.
-    if (str_eq(cand, cand_len, "/")     || str_eq(cand, cand_len, "/proc") ||
-        str_eq(cand, cand_len, "/dev")  || str_eq(cand, cand_len, "/net")  ||
-        str_eq(cand, cand_len, "/tmp")  || str_eq(cand, cand_len, "/etc")  ||
-        str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/srv")) {
-        return commit_cwd();
-    }
-    // 2. /proc/<pid> for an active task.
-    if (cand_len > 6 && prefix_matches(cand, cand_len, "/proc", 5)) {
-        bool all_digits = true;
-        uint32_t pid = 0;
-        for (size_t i = 6; i < cand_len; ++i) {
-            if (cand[i] < '0' || cand[i] > '9') { all_digits = false; break; }
-            pid = pid * 10u + static_cast<uint32_t>(cand[i] - '0');
-        }
-        if (all_digits && find_task_by_id(pid) != nullptr) {
-            return commit_cwd();
-        }
-    }
-    // 3. Exact prefix service mountpoints (e.g. /ext2, /fat, /dev/pts, /net/tcp) or namespace binds.
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
-            str_eq(cand, cand_len, g_services[i].path.data())) {
-            return commit_cwd();
-        }
-    }
-    if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
-                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
-        return commit_cwd();
-    }
-    // 4. Subdirectory inside a prefix-mounted server (e.g. /ext2/bin): validate via kStat IPC.
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
-            g_services[i].path.size() > best_len &&
-            prefix_matches(cand, cand_len, g_services[i].path.data(), g_services[i].path.size())) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
-        }
+    if (exact_service(cand, cand_len) >= 0) return abi::kErrInval;
+    // 1. Prefix-mounted servers (e.g. /, /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
+    //    exact mountpoint is a directory; subpaths are validated via kStat IPC.
+    int32_t best_svc = prefix_service(cand, cand_len);
+    if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(cand, cand_len)) {
+        best_svc = -1;
     }
     if (best_svc >= 0) {
         ServiceEndpoint& svc = g_services[best_svc];
+        const size_t best_len = svc.path.size();
+        if (cand_len == best_len) {
+            return commit_cwd();
+        }
         if (!svc.room()) {
             return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kChdir, should_resched);
         }
-        const char* sub = cand + best_len + 1;
-        const size_t sub_len = cand_len - best_len - 1;
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        prefix_subpath(cand, cand_len, best_len, sub, sub_len);
         abi::IpcMsg& msg = svc.at(svc.tail);
         msg = abi::IpcMsg{};
         msg.req_id = new_req_id();
-        msg.client_id = t->pid;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
+        stamp_client(msg, t);
         msg.op = static_cast<uint32_t>(abi::OpCode::kStat);
         msg.file_offset = 0;
         msg.fid = 0;
@@ -432,7 +389,8 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrNoMem;
         }
         ++svc.tail;
-        wake_service_waiters(static_cast<uint32_t>(best_svc));
+        const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, static_cast<uint32_t>(best_svc), msg.op);
+        wake_service_waiters(static_cast<uint32_t>(best_svc), submitted);
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
@@ -444,7 +402,17 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         *should_resched = true;
         return abi::kErrAgain;
     }
-    return abi::kErrNoEnt;
+    // 2. Namespace bind aliases.
+    if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
+                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
+        return commit_cwd();
+    }
+    // 3. Directories of the kernel
+    BuiltinEntry entry;
+    const int32_t br = find_kernel_path(cand, cand_len, entry);
+    if (br < 0) return br;
+    if (!entry.is_dir()) return abi::kErrInval;
+    return commit_cwd();
 }
 
 bool on_debug_trap(hal::DebugTrap kind) {
@@ -472,36 +440,63 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         schedule_next();
         return;
     }
+    swap_leave_call();
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    const PageFault res = fault_user_page(t, page_va, false);
+    const bool prev_swap_err = t->swap_wait_err, prev_nomem = t->swap_wait_nomem;
+    t->swap_wait_err = t->swap_wait_nomem = false;
+    PageFault res = prev_swap_err ? PageFault::kNoPage : fault_user_page(t, page_va, false);
+    trace(TraceEvent::PageFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
+        t->swap_nomem_since = 0;
         return;
+    }
+    if (res == PageFault::kSwapIn && prev_nomem) { // its page-in found no free page
+        if (swap_wait_page_memory(t)) {
+            schedule_next();
+            return;
+        }
+        res = PageFault::kNoPage;
+    } else if (res == PageFault::kSwapIn && swap_begin_fault_in(t, page_va)) {
+        schedule_next();
+        return;
+    }
+    if (res == PageFault::kSwapReclaim) { // waits with g_kern_lock only, given up by schedule_next()
+        if (swap_wait_reclaim(t)) {
+            schedule_next();
+            return;
+        }
+        // Reclaimed synchronously or nothing left: retry faulting instruction if memory is now free.
+        const PageFault again = fault_user_page(t, page_va, false);
+        if (again == PageFault::kResolved) {
+            ++process_of(t).page_changes;
+            return;
+        }
+        res = again == PageFault::kSwapReclaim ? PageFault::kNoPage : again; // nothing to wait for: the program ends
     }
     if (fault_was_raced(t, page_va)) return;
     if (debug_report(*t, abi::kDebugFault, static_cast<uint32_t>(cause), fault_addr)) {
         schedule_next();
         return;
     }
+    trace(TraceEvent::FatalFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     {
         KlogBuf log;
-        log.puts(res == PageFault::kNoPage ? "[kern] no free page: killing task #" : "[kern] user fault isolated! killing task #");
-        log.put_uint(t->id);
-        log.puts(" (");
-        log.puts(t->name);
-        log.puts(") cause=");
-        log.put_hex(cause);
-        log.puts(" pc=");
-        log.put_hex(pc);
-        log.puts(" addr=");
-        log.put_hex(fault_addr);
-        log.putc('\n');
+        log.fmt("%s%u (%s) cause=0x%llx pc=0x%llx addr=0x%llx\n",
+                prev_swap_err || res == PageFault::kSwapIn ? "[kern] swapped-out page lost: killing task #"
+                : res == PageFault::kNoPage ? "[kern] no free page: killing task #"
+                                            : "[kern] user fault isolated! killing task #",
+                static_cast<unsigned>(t->id), t->name,
+                static_cast<unsigned long long>(cause),
+                static_cast<unsigned long long>(pc),
+                static_cast<unsigned long long>(fault_addr));
         FaultDetail& detail = g_fault_detail[current_cpu()];
         detail.reset();
         detail.collect(*t);
         Task& p = process_of(t);
-        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
+        if (res == PageFault::kNoPage) (void)begin_exit(p, kExitNoMemory, abi::kSigKill);
+        else (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
         klog_emit_unlocked_kern(log);
         for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         finish_exit(p);

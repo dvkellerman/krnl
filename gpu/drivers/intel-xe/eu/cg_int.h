@@ -56,8 +56,11 @@ inline constexpr const char kNoRoom[] = "thread payload leaves too few registers
 struct Spill {
     static constexpr uint32_t kEntries = 5; // three sources, a destination and one to keep
     static constexpr uint32_t kMrfs = 3;    // message registers of a header and the data
-    // Entries, the message header, and the data of a write behind it where messages have a single payload
-    static constexpr uint32_t regs(uint32_t unit, const Gen& g) { return (kEntries + (g.mrfs ? 0 : g.split_send ? 1 : 2)) * unit; }
+    // Entries, the message header, and the data of a write behind it where messages have a single payload; Gfx12.5 keeps
+    // the byte offsets of 16 lanes behind them
+    static constexpr uint32_t regs(uint32_t unit, const Gen& g) {
+        return (kEntries + (g.mrfs ? 0 : g.split_send ? 1 : 2)) * unit + (g.scratch_lsc ? 2 : 0);
+    }
     uint32_t unit = 1, first = 0;  // entry size, first register of the cache
     uint32_t base = 0, bytes = 0;  // scratch area
     Vec<uint32_t> slot;            // byte offset per register, kNoV when it has a GRF
@@ -70,7 +73,8 @@ const char* optimize(Vec<VInst>& code, Vec<VReg>& regs, uint32_t payload, uint32
 // Operations on doubles the hardware has (double_bit() of each); lower_doubles() makes the others of them (fp64.cc).
 uint32_t native_doubles(const Gen& g);
 float start_error(const Gen& g); // largest relative error of INV, RSQ and SQRT, for lower_doubles()
-Inst keep_denormals(); // first instruction of programs on doubles in stages whose state has no such bit
+inline constexpr uint32_t kDoubleDenormals = 1u << 6, kHalfDenormals = 1u << 10; // cr0.0 (SKL vol 7, ICL vol 9)
+Inst keep_denormals(uint32_t bits); // first instruction of programs on doubles in stages whose state has no such bit, or on HF
 // Immediates of instructions that take none, and all doubles become scalars of registers written at the start of the program.
 const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
 // Reorders each basic block for latency while the registers in use stay below limit (sched.cc).

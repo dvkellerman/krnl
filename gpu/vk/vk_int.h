@@ -8,6 +8,7 @@
 
 #include "abi/drm.h"
 #include "core/mem.h"
+#include "core/pipe.h"
 #include "core/shader/ir.h"
 #include "core/shader/spirv.h"
 #include "core/vec.h"
@@ -51,10 +52,10 @@ struct Conn {
 // VkQueueFamilyProperties::timestampValidBits: 0 when the pipe measures no time, else at least 36
 inline uint32_t timestamp_bits(const abi::PipeCaps& c) { return c.timer_bits < 36 ? 0 : c.timer_bits < 64 ? c.timer_bits : 64; }
 // Bytes of one storage buffer binding in every stage (VkPhysicalDeviceLimits::maxStorageBufferRange); graphics
-// stages without storage buffer bindings read them through constant buffers
+// stages without storage buffer bindings read them through constant buffers, which may be all but the fragment stage
 inline uint32_t storage_range(const abi::PipeCaps& c) {
     const uint32_t r = c.max_storage_range ? c.max_storage_range : gpu::shader::kMaxStorageBufferBytes;
-    return !c.max_gfx_storage_bufs && r > gpu::shader::kMaxStorageBufferBytes ? gpu::shader::kMaxStorageBufferBytes : r;
+    return !gpu::pipe::gfx_storage_bufs(c, false) && r > gpu::shader::kMaxStorageBufferBytes ? gpu::shader::kMaxStorageBufferBytes : r;
 }
 bool drm_open(Conn& c);                                       // connects and fills c; refcounted
 void drm_close();
@@ -88,7 +89,9 @@ void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
 void window_put(void* slot);
 struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
 bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
-bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes);
+// kCsSubmit of the cs_bytes after the request header, with the losses the device knows (kCsSubmitLosses); the answer
+// without a read: >= 0 done, else the server's status or the transport's error
+int32_t window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes, uint32_t losses);
 DrmFile* drm_file_open(); // nullptr on failure
 void drm_file_close(DrmFile* f);
 // A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
@@ -106,7 +109,7 @@ struct Window {
     uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
     size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
     bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
-    bool submit_inline(uint32_t cs_bytes) { return window_submit_inline(slot, file, cs_bytes); }
+    int32_t submit_inline(uint32_t cs_bytes, uint32_t losses) { return window_submit_inline(slot, file, cs_bytes, losses); }
 };
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
@@ -142,7 +145,17 @@ struct Memory {
     uint8_t* known = nullptr;  // only with a copy: what gem holds without the GPU writes not read back yet, tells who changed a byte
     bool mapped = false, host_dirty = false;
     uint64_t upload_epoch = 0;
-    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU and not read back yet
+    uint64_t map_lo = 0, map_hi = 0;                // currently mapped range [map_lo, map_hi)
+    uint64_t dirty_lo = ~uint64_t{0}, dirty_hi = 0; // host-modified range to scan in mem_gem()
+    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0;     // range written by the GPU and not read back yet
+
+    void mark_dirty(uint64_t off, uint64_t bytes) {
+        const uint64_t lo = off < size ? off : size;
+        const uint64_t hi = (bytes == VK_WHOLE_SIZE || bytes > size - lo) ? size : lo + bytes;
+        if (lo < dirty_lo) dirty_lo = lo;
+        if (hi > dirty_hi) dirty_hi = hi;
+        host_dirty = true;
+    }
 };
 
 struct Buffer {
@@ -281,6 +294,7 @@ struct Pipeline {
 
 // Translated shader stages by SPIR-V, entry, stage and specialization; records are
 // {u64 key[2], u32 bytes, blob padded to 4 bytes}, the blob is the reflection and the IR wire format.
+constexpr float kMaxSamplerLodBias = 16.0f; // VkPhysicalDeviceLimits::maxSamplerLodBias, the limit of every sampler
 constexpr uint8_t kCacheFormat = 5; // pipelineCacheUUID[11]: bumped when the record blob layout changes
 struct PipelineCache {
     uint8_t uuid[VK_UUID_SIZE]{};
@@ -456,7 +470,7 @@ void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
-bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more
+bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more or the server is gone
 // After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
     return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;

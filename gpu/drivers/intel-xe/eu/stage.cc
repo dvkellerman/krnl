@@ -75,6 +75,15 @@ Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool heade
     return r;
 }
 
+void Isel::send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t ex_mlen) {
+    VInst v;
+    v.i.op = Op::kSend, v.i.exec = static_cast<uint8_t>(simd);
+    if (!set_msg(v.i, d, mlen, ex_mlen, 0, false, g)) fail(d.err ? d.err : "message length");
+    v.i.dst = null_reg();
+    v.i.src[0] = msg.r, v.vs[0] = msg.v, v.i.src[1] = data.r, v.vs[1] = data.v;
+    push(v);
+}
+
 Opnd Isel::resp(Opnd r, uint32_t comp, Type t) const {
     r.r = offset(retype(r.r, t), comp * wr * kGrfBytes);
     return r;
@@ -140,8 +149,8 @@ const char* Isel::plan_constants() {
     return nullptr;
 }
 
-// Constant buffer vec4 through an untyped surface read (Gfx12 varying pull constant path), or a texel fetch on Gfx6; lanes
-// get their own offsets, so uniform and relative accesses share it. Indices outside the declaration read 0.
+// Each lane reads a constant buffer vec4, with 0 outside the declaration. Gfx6 and Haswell use a texel fetch.
+// Haswell sets ConvertDC_UC, so untyped reads bypass the L3 cache even when every lane reads the same vec4.
 Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
     for (const Pulled& e : pulled)
         if (e.buf == s.buf && e.index == s.index && e.rel == s.rel && e.rel_comp == s.rel_comp) return e.c[comp];
@@ -163,7 +172,7 @@ Opnd Isel::pulled_comp(const S::Src& s, uint32_t comp) {
         emit(Op::kAdd, typed(idx, Type::kD), vreg(temp_v(s.rel, s.rel_comp & 3), Type::kD),
              imm(s.index, Type::kD));
     }
-    const bool texel = g.verx10 < 70;
+    const bool texel = g.verx10 < 70 || g.verx10 == 75;
     const Opnd off = texel ? idx : vtmp(Type::kUD);
     if (!texel && idx.r.is_imm()) emit(Op::kMov, off, imm(idx.r.imm * 16, Type::kUD));
     else if (!texel) emit(Op::kShl, off, idx, imm(4, Type::kUD));
@@ -531,9 +540,10 @@ const char* Isel::prologue() {
     setup_base = push_base + p.push_regs;
     payload_end = setup_base + 2 * static_cast<uint32_t>(p.fs_inputs.size());
 
-    bool loops = false;
-    for (const S::Inst& x : m.code) p.kills |= x.op == S::Op::kKill, loops |= x.op == S::Op::kLoop;
-    halts = p.kills && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
+    bool loops = false, leaves = false;
+    for (const S::Inst& x : m.code) leaves |= x.op == S::Op::kKill, demotes |= x.op == S::Op::kDemote, loops |= x.op == S::Op::kLoop;
+    p.kills = leaves || demotes;
+    halts = leaves && loops; // discarded pixels leave loops; elsewhere they go on for the derivatives of the others
     for (const S::StorageBuf& b : m.sbufs) live |= b.writes;
     for (const S::Image& i : m.images) live |= i.writes;
     if (g.verx10 < 70 && !(m.sbufs.empty() && m.images.empty())) port_header();
@@ -724,19 +734,19 @@ void Isel::kill(const S::Inst& x) {
     if (m.stage != S::Stage::kFragment) return fail("KILL outside a fragment shader");
     Opnd n;
     n.r = null_reg(Type::kUD);
-    VInst* c;
-    if (x.src[0].file == S::File::kNone) {
-        c = &emit(Op::kCmp, n, phys(0, Type::kUD), phys(0, Type::kUD));
-        c->i.cmod = kCmNz;
-    } else {
-        Opnd v = fetch(x.src[0], 0, Type::kUD, false);
-        if (v.r.is_imm()) v = materialize(v);
-        c = &emit(Op::kCmp, n, v, imm(0, Type::kUD));
-        c->i.cmod = kCmZ;
-    }
+    const bool all = x.src[0].file == S::File::kNone;
+    Opnd v = all ? phys(0, Type::kUD) : fetch(x.src[0], 0, Type::kUD, false);
+    if (v.r.is_imm()) v = materialize(v);
+    const Opnd zero = all ? v : imm(0, Type::kUD);
     // predicated on and updating the flag: discarded pixels stay off
-    c->i.pred = kPredNormal, c->i.flag = live_flag;
-    if (!halts) return;
+    VInst& c = emit(Op::kCmp, n, v, zero);
+    c.i.cmod = all ? kCmNz : kCmZ, c.i.pred = kPredNormal, c.i.flag = live_flag;
+    if (!halts || x.op == S::Op::kDemote) return;
+    if (demotes) { // these have to go on
+        cmp(all ? kCmZ : kCmNz, v, zero);
+        emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV}).i.pred = kPredNormal;
+        return;
+    }
     VInst& h = emit(Op::kHalt, Opnd{null_reg(Type::kD), kNoV});
     h.i.pred = kPredNormal, h.i.pred_inv = true, h.i.flag = live_flag;
 }
@@ -916,18 +926,22 @@ void Isel::tex(const S::Inst& x) {
     }
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
-    uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
+    uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] & (0xfffu | CgOptions::kTexSwizzle) : 0, gather = 0;
     swz = swz ? swz & 0xfff : kIdentity;
     if (tg4) { // one channel of four texels
         if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
         const uint32_t from = swz >> (3 * gather) & 7;
         swz = from >= 4 ? kIdentity : from ? kOnes : 0, gather = from & 3;
         if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
+        if (from >= 4 && g.verx10 == 70 && (o.tex_swizzle[x.unit] & CgOptions::kGatherBlue)) { // R32G32 has no blue
+            if (gather == 2) swz = 0;
+            if (gather == 1) gather = 2;
+        }
     }
     SamplerMsg sm;
-    const bool gather_bt = tg4 && g.verx10 == 75;
+    const bool gather_bt = tg4 && g.verx10 >= 70 && g.verx10 < 80;
     if (gather_bt) p.gather_mask |= 1u << x.unit;
-    if (gather_bt && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
+    if (gather_bt && g.verx10 == 75 && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
     sm.bti = static_cast<uint8_t>((gather_bt ? kBtGather : kBtTex) + x.unit), sm.sampler = x.unit;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;

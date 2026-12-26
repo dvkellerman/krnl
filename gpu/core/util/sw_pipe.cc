@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_pipe_rast_jit.h"
 
 namespace gpu::sw {
@@ -30,7 +31,7 @@ void Ctx::reset_for_draw() {
     tctx.clear();
     for (TexStage* t : tex) if (t) *t = TexStage{};
     for (StageMem& m : mem) m = StageMem{};
-    batch = nullptr; geom = nullptr; batch_failed = false;
+    batch = nullptr; geom = nullptr; batch_failed = false; bias_hw = false;
     vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
     vsp = fsp = gsp = tcp = tep = lastp = nullptr;
     tins.clear(); pmem.clear(); tlink.clear();
@@ -43,6 +44,12 @@ void Ctx::reset_for_draw() {
     nattr = n_lin = n_np = n_flat = cd_off = ncd = vstride = nplanes_fs = 0;
     cull_mask = ncull = 0; depth_out = kNone;
     need_w = varying = fs_all = fs_pass = false;
+    interp_fn = nullptr;
+    interp_nv = 0;
+    has_special_fins = false;
+    ds_clamped_01 = false;
+    static uint64_t next_draw_gen = 0;
+    draw_gen = ++next_draw_gen;
     caps.clear(); cap_off = 0;
     for (uint32_t& v : so_verts) v = 0;
     for (bool& f : so_full) f = false;
@@ -51,7 +58,8 @@ void Ctx::reset_for_draw() {
     scratch_used = scratch_cap = 0;
     eslot.clear(); hash.clear(); gen = 0;
     poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
-    snap.clear();
+    vpoly[0].clear(); vpoly[1].clear(); vflag[0].clear(); vflag[1].clear();
+    snap.clear(); lcorner.clear(); pbuf.clear(); pvtx.clear(); pedge.clear(); pcount = 0;
     nrt = 0; ds = Ds{}; ds_on = early = false;
     samples = nullptr; count_early = false;
     msx = msy = 0; ms_alpha = -1;
@@ -59,7 +67,7 @@ void Ctx::reset_for_draw() {
     smask = kNone; qs = nullptr; frags = Frags{};
     src1 = color0 = kNone; fbw = fbh = 0; zres = 0.0f;
     cur_view = 0; line_w = line_aw = point_size = 1;
-    line_aa = point_aa = false; plane_mask = 0;
+    line_aa = point_aa = point_round = point_grid = win_lower = false; plane_mask = 0;
     flat_first = false; front_ccw = true;
     half_z = depth_clamp = fc_lower = pc_lower = false;
     fc = {1.0f, 0.0f};
@@ -125,17 +133,21 @@ bool Ctx::setup_targets() {
         uint32_t out = kNone;
         for (uint32_t o = 0; fi && o < fi->outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kColor && ip::output(fsp, o).index == (fi->color0_all ? 0u : i)) out = o;
-        const pipe::Blend& b = s.blend[i];
-        uint8_t all[16];
+        // GL 4.6 17.3.9: a logic op has no effect on float and sRGB targets, blending stays disabled
+        pipe::Blend b = s.blend[i];
+        const pipe::FmtInfo& info = pipe::fmt_info(sf.fmt);
+        const bool logic = b.logic && info.kind != pipe::kFloat && !info.srgb;
+        b.enable = b.enable && !b.logic;
+        uint8_t all[16]; // whole pixels: bits of no channel (X) are kept
         Rt& r = rt[nrt];
-        chan_mask(cl, 0xf, all);
+        for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0;
         chan_mask(cl, b.color_mask & 0xf, r.wmask);
         bool used = false, full = true;
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
         r.group = nullptr;
-        if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
+        if (logic) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
         } else if (RtFn jfn = jit_rop::lookup_rt(sf.fmt, b, full)) {
@@ -145,25 +157,25 @@ bool Ctx::setup_targets() {
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
         r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
-        const bool snorm = pipe::fmt_info(sf.fmt).kind == pipe::kSnorm;
+        const bool snorm = info.kind == pipe::kSnorm;
         for (int k = 0; k < 4; ++k) r.bc[k] = unorm || snorm ? fm::clamp(s.blend_color[k], snorm ? -1.0f : 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;
     }
     ds_on = false;
-    if (s.zs.valid() && select_ds(s.zs.fmt)) {
+    if (s.zs.valid() && (s.zs.codec || select_ds(s.zs.fmt))) {
         int32_t w, h;
-        const uint32_t bpp = pipe::fmt_info(s.zs.fmt).bytes;
+        const uint32_t bpp = s.zs.codec ? 4u : pipe::fmt_info(s.zs.fmt).bytes;
         if (surface_extent(s.zs, vram_size, bpp, w, h)) {
             any = true;
             fbw = w < fbw ? w : fbw, fbh = h < fbh ? h : fbh;
             auto plane = [&](const pipe::Surface& a, uint32_t offset) {
                 limit_layers(a);
                 auto* base = mem_at(vram, a.mem.vram) + offset;
-                return DsPlane{base, base, a.layer_stride, a.pitch, pipe::fmt_info(a.fmt).bytes};
+                return DsPlane{base, base, a.layer_stride, a.pitch, a.codec ? 4u : pipe::fmt_info(a.fmt).bytes};
             };
-            ds.z = plane(s.zs, 0);
+            ds.z = plane(s.zs, 0), ds.codec = s.zs.codec;
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
-            ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(pipe::stencil_target(s).fmt);
+            ds.stencil = s.ds.stencil && (s.zs.codec && !s.stencil.valid() ? s.zs.codec->s_bits != 0 : pipe::fmt_has_stencil(pipe::stencil_target(s).fmt));
             ds.separate = {};
             if (ds.stencil && s.stencil.valid()) {
                 const auto& a = s.stencil;
@@ -173,13 +185,16 @@ bool Ctx::setup_targets() {
             }
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
-            ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
-            if (!ds.stencil && !ds.bounds && ds.test) {
-                if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) ds.quad = jds;
+            ds.quad = ds.codec ? ds_codec_quad : select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
+            if (!ds.codec && !ds.stencil && !ds.bounds && ds.test) {
+                if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) {
+                    ds.quad = jds;
+                    ds_clamped_01 = (s.zs.fmt == PipeFmt::kZ24UnormS8Uint || s.zs.fmt == PipeFmt::kZ16Unorm);
+                }
             }
             ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
-            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
+            zres = ds.codec ? 0.0f : s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float && s.zs.fmt != PipeFmt::kZ32FloatS8X24Uint) zres = zres ? zres : 2.0f / 16777216.0f;
@@ -211,6 +226,8 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kViewport) in.kind = kFsView;
             else if (io.sem == Sem::kSamplePos) in.kind = kFsSamplePos;
             else if (io.sem == Sem::kHelper) in.kind = kFsHelper;
+            else if (batch && batch->prims && line_aa && io.sem == Sem::kGeneric && io.index == core::util::kLineVarying)
+                in.kind = kFsLineAa;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -227,6 +244,22 @@ bool Ctx::setup_link() {
             if (pass == 1 && !fins.push(in)) return false;
         }
     }
+    interp_fn = nullptr;
+    interp_nv = 0;
+    has_special_fins = false;
+    ds_clamped_01 = false;
+    static uint64_t next_draw_gen = 0;
+    draw_gen = ++next_draw_gen;
+    uint32_t np_mask = 0;
+    for (const FsIn& in : fins) {
+        if (in.kind == kFsVary && interp_nv < 32) {
+            if (in.np) np_mask |= 1u << interp_nv;
+            interp_reg[interp_nv++] = in.reg;
+        } else if (in.kind == kFsFragCoord || in.kind == kFsHelper || in.kind == kFsPointCoord) {
+            has_special_fins = true;
+        }
+    }
+    if (interp_nv > 0 && interp_nv <= 32) interp_fn = jit_rop::lookup_interp(interp_nv, np_mask);
     cull_mask = 0;
     for (uint32_t o = 0; o < vi.outputs; ++o)
         if (ip::output(lastp, o).sem == Sem::kCullDist && ip::output(lastp, o).index < 2)
@@ -374,7 +407,8 @@ void Ctx::setup_view(const pipe::View& s, View& w) const {
     w.sx = vw * 0.5f, w.cx = vx + w.sx, w.sy = vh * 0.5f, w.cy = vy + w.sy;
     const float zn = fm::clamp(v.znear, 0.0f, 1.0f), zf = fm::clamp(v.zfar, 0.0f, 1.0f);
     w.sz = half_z ? zf - zn : (zf - zn) * 0.5f, w.cz = half_z ? zn : zn + w.sz;
-    w.zlo = depth_clamp ? fm::min(zn, zf) : 0.0f, w.zhi = depth_clamp ? fm::max(zn, zf) : 1.0f;
+    const gr::Range zr = gr::depth_range(zn, zf, depth_clamp);
+    w.zlo = zr.lo, w.zhi = zr.hi;
     w.gxlo = (-kGuard - w.cx) / w.sx, w.gxhi = (kGuard - w.cx) / w.sx;
     const float ya = (-kGuard - w.cy) / w.sy, yb = (kGuard - w.cy) / w.sy;
     w.gylo = fm::min(ya, yb), w.gyhi = fm::max(ya, yb);
@@ -434,7 +468,13 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     fc = pipe::coord_rows(rs.flags, rs.coord_row, static_cast<uint32_t>(fbh));
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
-    line_aa = rs.flags & abi::kPipeRsLineSmooth, point_aa = rs.flags & abi::kPipeRsPointSmooth;
+    // Multisample rasterization ignores LINE_SMOOTH (GL 4.6 section 14.5.4) and covers the samples inside the circle of a
+    // point that is no sprite (GL 2.1 section 3.3.3) without changing alpha; passes of sample planes have ms
+    const bool ms_rast = ms || ((rs.flags & abi::kPipeRsMultisample) && pipe::target_samples(s) > 1);
+    const bool sprite = rs.flags & abi::kPipeRsPointSprite;
+    line_aa = (rs.flags & abi::kPipeRsLineSmooth) && !ms_rast, point_aa = (rs.flags & abi::kPipeRsPointSmooth) && !ms_rast;
+    point_round = ms_rast && ((rs.flags & abi::kPipeRsPointSmooth) || !sprite);
+    point_grid = !sprite && !point_aa && !point_round, win_lower = rs.flags & abi::kPipeRsWindowLowerLeft;
     line_aw = fm::clamp(rs.line_width, 1.0f, kMaxWide); // antialiased widths are not rounded
     point_size = fm::clamp(rs.point_size, 1.0f, kMaxWide);
 
@@ -449,7 +489,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
     if (tep && (!setup_stage(tcm, tcp, pipe::kStageTcs) || !setup_stage(tem, tep, pipe::kStageTes))) return false;
-    gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
+    gm.set_emit([](void* c, uint32_t lanes, bool end, uint32_t stream) { if (lanes & 1) static_cast<Ctx*>(c)->emit(end, stream); }, this);
     // Hardware raster batches use the linked varyings, but never execute
     // the fragment program or need its texture and register storage here.
     if (fsp && !batch && !geom) {
@@ -457,7 +497,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         if (!setup_stage(fsm, fsp, 1)) return false;
         fs_all = fi.derivs || fi.straight;
         fs_pass = fi.pass && !line_aa && !point_aa && !st->ms.alpha_to_one; // those change the colours
-        per_sample = fi.per_sample || st->ms.per_sample(nsamples);
+        // Sample shading only with multisample rasterization (GL 4.6 section 14.3.1.1)
+        per_sample = ms && (fi.per_sample || st->ms.per_sample(nsamples));
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
             else if (ip::output(fsp, o).sem == Sem::kColor && !ip::output(fsp, o).index) color0 = o;
@@ -475,8 +516,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
                 const float y = fc.scale < 0.0f ? 0.5f - msy : 0.5f + msy;
                 for (uint32_t l = 0; l < ip::kLanes; ++l) v.v[0][l] = u(0.5f + msx), v.v[1][l] = u(y);
             } else if (sem == Sem::kSampleId || sem == Sem::kSampleMask) {
+                // without multisample rasterization sample 0 and bit 0 of the mask (GL 4.6 section 15.2.2)
                 for (auto& c : v.v)
-                    for (uint32_t& x : c) x = sem == Sem::kSampleId ? (ms ? sample : 0) : ms ? 1u << sample : (2u << (nsamples - 1)) - 1;
+                    for (uint32_t& x : c) x = sem == Sem::kSampleId ? (ms ? sample : 0) : ms ? 1u << sample : 1u;
             } else if (in.kind == kFsConst) {
                 for (uint32_t& x : v.v[3]) x = u(1.0f);
             } else {
@@ -495,16 +537,78 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             geom_off[p] = fi < fins.size() && (fins[fi].kind == kFsVary || fins[fi].kind == kFsFlat) ? fins[fi].off : kNone;
         }
     }
-    if (batch) {
-        if (batch->input >= fins.size()) return false;
-        const FsIn& in = fins[batch->input];
-        if (in.kind != kFsFlat && (in.kind != kFsVary || in.np)) return false;
+    if (batch && batch->prims) {
+        // Kinds of the converted primitives; one render area for all of them
+        const uint8_t kinds = batch_kinds(s, draw);
+        batch->kinds = kinds;
+        batch->offset_baked = !bias_hw || (kinds & (kBatchLines | kBatchPoints));
+        const Rect32* r = nullptr;
+        for (uint8_t k = 0; k < 3; ++k) {
+            if (!(kinds >> k & 1)) continue;
+            const View& w = views[0];
+            const Rect32* n = k == 0 ? &w.tri : k == 1 ? &w.line : &w.point;
+            if (r && (r->x0 != n->x0 || r->y0 != n->y0 || r->x1 != n->x1 || r->y1 != n->y1)) return false;
+            r = n;
+        }
+        batch->input = 0u;
+        batch->perspective = false;
+        if (fins.empty()) {
+            batch->ninputs = 1u;
+            batch->inputs[0] = RasterInput{};
+        } else {
+            if (fins.size() > kMaxRasterInputs) return false;
+            batch->ninputs = static_cast<uint32_t>(fins.size());
+            for (uint32_t i = 0; i < batch->ninputs; ++i) {
+                const FsIn& fi = fins[i];
+                if (fi.kind != kFsVary && fi.kind != kFsFlat && fi.kind != kFsFragCoord && fi.kind != kFsPointCoord && fi.kind != kFsLineAa &&
+                    fi.kind != kFsFrontFace)
+                    return false;
+                const bool np = fi.kind != kFsVary || fi.np;
+                batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, np};
+                batch->perspective |= !np;
+            }
+        }
+        if (!r) return true;
+        if (r->x1 <= r->x0 || r->y1 <= r->y0) return true;
+        batch->clip = {uint32_t(r->x0), uint32_t(r->y0), uint32_t(r->x1 - r->x0), uint32_t(r->y1 - r->y0)};
+    } else if (batch) {
+        if (fins.empty()) {
+            // A fragment shader without inputs still occupies one hardware
+            // varying slot; feed it a constant zero varying.
+            batch->input = 0u;
+            batch->ninputs = 1u;
+            batch->inputs[0] = RasterInput{};
+            batch->perspective = false;
+        } else {
+            if (batch->input >= fins.size()) return false;
+            if (batch->ninputs == 0u) {
+                const FsIn& in = fins[batch->input];
+                if (in.kind != kFsFlat && (in.kind != kFsVary || in.np)) return false;
+                batch->ninputs = 1u;
+                batch->inputs[0] = {in.off, in.off_back, in.kind == kFsFlat, in.np};
+                batch->perspective = in.kind == kFsVary && !in.np;
+            } else {
+                if (batch->ninputs > kMaxRasterInputs || batch->ninputs > fins.size()) return false;
+                for (uint32_t i = 0; i < batch->ninputs; ++i) {
+                    const FsIn& fi = fins[i];
+                    if (fi.kind != kFsFlat && fi.kind != kFsVary && fi.kind != kFsFragCoord)
+                        return false;
+                    const bool np = fi.kind == kFsFragCoord || fi.np;
+                    batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, np};
+                    if (i && (fi.kind == kFsFlat) != (fins[0].kind == kFsFlat)) return false;
+                    const bool np0 = fins[0].kind == kFsFragCoord || fins[0].np;
+                    if (i && np != np0) return false;
+                }
+                const FsIn& in = fins[batch->input];
+                batch->perspective = in.kind == kFsVary && !in.np;
+            }
+        }
         const auto& r = views[0].tri;
         if (r.x1 <= r.x0 || r.y1 <= r.y0) return true;
         batch->clip = {uint32_t(r.x0), uint32_t(r.y0), uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0)};
     }
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
-    scratch_cap = 2 * nplanes + 7;
+    scratch_cap = 2 * nplanes + 9; // and the ends of a clipped polygon edge
     // A single batch has no carry-out. GS and tessellation use fixed
     // scratch slots beyond the regular vertex range.
     const uint32_t slots = !gsp && !tep && d.count <= kBatch ? kCarry + d.count : kTessBase;
@@ -512,7 +616,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         (!batch && !planes.resize(nplanes_fs + 4)) || !eslot.resize(d.count < kBatch ? d.count : kBatch) ||
         (d.indexed && !hash.resize(1u << kHashBits)) ||
         !poly[0].resize(maxpoly) || !poly[1].resize(maxpoly) || !pflag[0].resize(maxpoly) || !pflag[1].resize(maxpoly) ||
-        !snap.resize(2 * maxpoly))
+        !vpoly[0].resize(maxpoly + 4) || !vpoly[1].resize(maxpoly + 4) || !vflag[0].resize(maxpoly + 4) || !vflag[1].resize(maxpoly + 4) ||
+        !snap.resize(2 * maxpoly) || (!batch && !lcorner.resize(size_t(4) * n_np)))
         return false;
     run();
     return true;
@@ -532,12 +637,13 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexMs |
                  abi::kPipeFeatCubeFaces | abi::kPipeFeatCompute | abi::kPipeFeatGeometry | abi::kPipeFeatTexOffset |
                  abi::kPipeFeatDualSrc;
-    c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
+    c.features2 = abi::kPipeFeat2SrgbRender | abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MirrorClamp |
                   abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores |
                   abi::kPipeFeat2ShaderPrecision | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives |
                   abi::kPipeFeat2TargetReads | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2PipelineStats | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2Doubles | abi::kPipeFeat2DoubleFma;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     c.max_gather_comps = 4, c.max_vertex_streams = shader::kMaxVertexStreams;
@@ -556,14 +662,14 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_storage_range = 1u << 31; // 32-bit byte addresses of the interpreter
 }
 
-// Every texture format samples with filtering; uncompressed ones render, blend unless integer, and serve as texel
-// buffers; the shared exponent format only samples
+// Every texture format samples with filtering, the screen formats too; uncompressed ones render, blend unless integer,
+// and serve as texel buffers; the shared exponent format only samples
 uint32_t sw_pipe_fmt_caps(abi::PipeFmt f) {
     if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // sw_tex fetch_stencil
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (!pipe::fmt_is_texture(f)) return pipe::fmt_is_texel(f) ? c | abi::kFmtCapTexBuffer : c;
     const pipe::FmtInfo& i = pipe::fmt_info(f);
-    c |= abi::kFmtCapFilter;
+    c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (i.compressed || f == abi::PipeFmt::kR9G9B9E5Float) return c;
     c |= abi::kFmtCapRender | abi::kFmtCapMultisample;
     if (i.kind != pipe::kDepth) c |= abi::kFmtCapTexBuffer | (pipe::fmt_is_integer(f) ? 0u : abi::kFmtCapBlend);
@@ -636,25 +742,51 @@ bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     return ok;
 }
 
-bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw) {
+uint8_t batch_kinds(const pipe::State& st, const pipe::Draw& draw) {
+    const PipePrim p = draw.prim;
+    const abi::PipeCull cull = st.rs.cull;
+    auto kind = [](PipePolyMode m) -> uint8_t { return m == PipePolyMode::kFill ? kBatchTris : m == PipePolyMode::kLine ? kBatchLines : kBatchPoints; };
+    uint8_t kinds = p == PipePrim::kPoints ? kBatchPoints : p <= PipePrim::kLineStrip ? kBatchLines : 0;
+    if (p >= PipePrim::kTriangles && p <= PipePrim::kPolygon) {
+        if (cull != abi::PipeCull::kFront && cull != abi::PipeCull::kFrontAndBack) kinds |= kind(st.rs.poly_front);
+        if (cull != abi::PipeCull::kBack && cull != abi::PipeCull::kFrontAndBack) kinds |= kind(st.rs.poly_back);
+    }
+    return kinds;
+}
+
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool hw_bias, bool prims) {
+    if (prims) {
+        // The smooth line coverage restarts at each segment: no stipple counter across segments
+        const uint32_t f = st.rs.flags;
+        const bool aa_stipple = (f & abi::kPipeRsLineSmooth) && (f & abi::kPipeRsLineStipple) && draw.prim != PipePrim::kLines;
+        return st.vs && st.fs && !st.gs && !st.gs_ir && !st.tcs && !st.tcs_ir && !st.tes && !st.tes_ir && !st.so.nbuf &&
+               st.views == 1 && draw.prim <= PipePrim::kPolygon && !aa_stipple &&
+               !(f & (abi::kPipeRsDiscard | abi::kPipeRsDepthClamp)) && pipe::target_samples(st) == 1 && (st.ms.mask & 1) &&
+               !st.ms.alpha_to_coverage && !st.ms.alpha_to_one && !ip::info(sw_shader_program(st.vs)).stores &&
+               !ip::info(sw_shader_program(st.fs)).stores;
+    }
     // A declined batch can be run by the interpreter. Exclude side effects,
     // queries and all paths that can generate lines or points before shading.
     if (!st.vs || !st.fs || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir ||
         st.so.nbuf || st.views != 1 ||
         draw.prim < PipePrim::kTriangles || draw.prim > PipePrim::kPolygon ||
         st.rs.poly_front != PipePolyMode::kFill || st.rs.poly_back != PipePolyMode::kFill ||
-        st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
+        st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp |
+                       (hw_bias ? 0u : abi::kPipeRsOffsetFill)) ||
         pipe::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
         ip::info(sw_shader_program(st.vs)).stores || ip::info(sw_shader_program(st.fs)).stores) return false;
     return true;
 }
 
-bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
-    if (!can_prepare_triangles(st, draw)) return false;
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch, bool hw_bias) {
+    if (!can_prepare_triangles(st, draw, hw_bias, batch.prims)) return false;
     Ctx* c = sw_ctx();
     if (!c) return false;
     c->batch = &batch;
+    c->bias_hw = hw_bias;
+    batch.kinds = 0, batch.offset_baked = false;
     batch.vertices.clear();
+    batch.extra.clear();
     return c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();
 }
 

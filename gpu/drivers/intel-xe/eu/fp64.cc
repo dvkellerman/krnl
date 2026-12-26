@@ -45,16 +45,16 @@ uint32_t native_doubles(const Gen& g) {
     uint32_t set = 0;
     for (const S::Op op : kOps) set |= S::double_bit(op);
     if (g.verx10 == 75) set |= S::double_bit(S::Op::kDFma); // MAD rounds once, measured as well
-    return g.has(Type::kDF) ? set : 0;
+    // Ivy Bridge DF operands count in dwords with doubled regions (IVB vol. 4 part 3 p.13): not emitted yet
+    return g.has(Type::kDF) && g.verx10 != 70 ? set : 0;
 }
 // Below 2^-23 on Haswell for all mantissas, the PRM states none (docs/intel-gen6.md)
 float start_error(const Gen& g) { return g.verx10 == 75 ? 0x1p-22f : 0x1p-14f; }
 
-Inst keep_denormals() {
-    constexpr uint32_t kDoubleDenormals = 1u << 6;
+Inst keep_denormals(uint32_t bits) {
     Inst i;
     i.op = Op::kOr, i.exec = 1, i.nomask = true, i.thread_ctrl = kThreadSwitch;
-    i.dst = arf(kArfControl, Type::kUD), i.src[0] = scalar(i.dst), i.src[1] = imm_ud(kDoubleDenormals);
+    i.dst = arf(kArfControl, Type::kUD), i.src[0] = scalar(i.dst), i.src[1] = imm_ud(bits);
     return i;
 }
 

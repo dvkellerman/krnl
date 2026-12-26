@@ -35,18 +35,19 @@ cat "$TMPDIR/afile"
 rm "$TMPDIR/afile"
 ```
 
-The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O and recovery tests. Creating other files under `/tmp` fails. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
+`/tmp` is in memory, takes at most half of it, and is empty after a reboot. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
 
 ## Additional utilities
 
 | Commands | Supported use and limits |
 | --- | --- |
 | `less`, `more`, `reset` | Page through a named file or piped output on the serial console with Space and quit with `q`. Use `reset` to restore terminal settings. |
-| `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. Disk programs can appear as `elf-exec`. The runtime supplies placeholder UID and start time values and lacks full command lines. |
+| `hostname`, `killall`, `pgrep`, `pkill` | Read the fixed host name and match or signal processes by their names and UIDs in `/proc/taskstats`. Changing the host name needs a setter. Names are cut after 31 bytes, start times give the order only, and the runtime lacks full command lines. |
 | `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
-| `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
+| `rsync` | Synchronize files locally, through a remote shell (`rsync -e ssh SRC host:DEST`, also as its server) and with an rsync daemon (`rsync://host/module/path`), protocols 30 and 31. The runtime cannot preserve arbitrary timestamps with `-t`, so add `-c` to skip unchanged files on a later run. |
+| `shred`, `strip`, `zip` | Overwrite file contents, strip ELF files and create ZIP archives. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
-| `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
+| `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. |
 | `ntpdate` | Query an IPv4 NTP server or set the guest clock. Use `-q` or `-d` for read-only queries, `-p` for a custom UDP port and `-t` for the timeout in seconds. The guest real-time clock has whole-second resolution. |
 | `uptime` | Read uptime and one-, five- and fifteen-minute runnable task averages. The kernel samples every five seconds. |
 | `time`, `timeout` | Measure elapsed time and combined child CPU time, or signal a command after a deadline. The scheduler counts 10 ms ticks and has no user/system split. |
@@ -74,7 +75,6 @@ Each open of `/net/udp/datagram` allocates a socket from the UDP connection tabl
 
 | Commands | Work needed |
 | --- | --- |
-| `chgrp`, `chown` | Implement permission checks, persist UID and GID in the filesystem servers and return them from stat. Replace Rivr's no-op ownership calls, including the no-follow variant. |
 | `mknod` | Support special inode types and device numbers in the filesystem and route opens to the correct service. Implement the runtime call. |
 | `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
 | `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |
@@ -103,7 +103,7 @@ The shared commands use the same `--target <isa>-krnl -Os` rule. The application
 | `yes` and commands used in pipelines | The kernel reserves standard descriptors for disk ELFs and reports a closed pipe reader. The shell supports binary pipelines, input redirection and output redirection. |
 | `cksum`, `cmp`, `cpio`, `dd`, `gzip`, `install`, `patch`, `split`, `vi` and other file I/O | The optional `kSqeFlagWaitReply` returns the server's byte count, EOF or error before Rivr reuses a shared page. The ext2 and console servers release the previous client mapping when switching buffers. |
 | `mktemp`, `install` | Exclusive creation and file/directory creation modes on ext2. |
-| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and relative link resolution on ext2. |
+| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and link resolution on ext2 and tmpfs. Links lead into other mounts as well ([mounting.md](mounting.md#symbolic-links)). |
 
 The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl's startup words to reach `argc`. The runtime reads existing clock, working directory and console endpoints for `date`, `cal`, `pwd` and `vi`. It uses `kSpawnElfBuf` and `kWait` for `xargs`, which splits batches to fit the argument limits. Smaller buffers keep `base64`, `seq`, `tac`, `gzip` and buffered streams within the guest's memory limits.
 
@@ -111,7 +111,7 @@ The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl
 
 - **Ownership and timestamps** — `install` rejects `-o`, `-g` and `-p`. The filesystem API needs ownership changes and arbitrary timestamp updates for these options. Do not rely on archive extraction to restore all host metadata.
 - **Console** — `vi` uses the serial console and an 80 × 24 fallback. Terminal resizing and full PTY control are outside this port. For filters, supply a file, a pipe or `<` redirection.
-- **Arguments and paths** — The interactive line holds 127 bytes. Each disk process gets up to 15 arguments including the program name, totaling at most 128 bytes with NUL terminators. Pipelines support four stages. The kernel resolves paths in a 64-byte buffer. Directory listings and the inherited environment are whitespace-delimited.
+- **Arguments and paths** — The interactive line holds 127 bytes. Each disk process gets up to 15 arguments including the program name, totaling at most 128 bytes with NUL terminators. Pipelines support four stages. The kernel resolves paths in a 64-byte buffer. Directory listings are NUL-delimited (directory entries end in `/`); the inherited environment is NUL-delimited NAME=value strings, so names and values keep their spaces.
 - **Resources** — The ELF loader accepts at most 160 KiB per executable. A single heap mapping is limited to 256 KiB. Commands that buffer an entire input, including `xargs` and `vi`, can run out of memory on large files.
 - **MIPS64** — The binaries cross-build. The GXemul target needs a disk attachment or another way to load the populated ext2 image before it can run the pack.
 

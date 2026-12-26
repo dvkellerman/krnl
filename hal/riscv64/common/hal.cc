@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "platform.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
+#include "../../common/riscv_hyp.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
@@ -44,11 +46,15 @@ constexpr uint64_t kScauseSExt = kScauseInterrupt | 9ULL;
 constexpr uint64_t kScauseUmodeEcall = 8ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
-constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic Sv39 L0 PTs)
-constexpr size_t    kDevL2First   = 65;                    // Device-mapping window (PCI BARs) after the user window
+constexpr size_t    kUserL2First  = kUserVirtBase >> 30;
+constexpr size_t    kUserL2Count  = 128;                   // 128 GiB per process, L1/L0 tables allocated on demand
+constexpr size_t    kUserVirtSize = kUserL2Count << 30;
+constexpr size_t    kDevL2First   = kUserL2First + kUserL2Count; // Device-mapping window (PCI BARs) after the user window
 constexpr size_t    kDevL2Count   = 16;                    // 16 GiB, L1/L0 tables allocated on demand
 constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
-constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
+constexpr size_t    kDevVirtSize  = kDevL2Count << 30;
+static_assert(kDevL2First + kDevL2Count <= 256, "the lower half of Sv39 ends at 256 GiB");
+static_assert(kDevVirtBase - 4096 == abi::kVdsoClockAddr, "programs read the vDSO page at the top of the user window");
 
 riscv::Platform g_hw;
 uint64_t g_kernel_satp = 0;
@@ -71,6 +77,7 @@ struct alignas(64) Cpu {
     hal::TlbGenerations tlb;
     hal::CpuTopology topo;
     void (*entry)(hal::CpuId);
+    void* guest = nullptr; // the vCPU whose translations the TLB holds
     struct Stack {
         alignas(16) uint8_t bytes[16384 - 16];
         Cpu* self; // at stack_top: loaded into tp by hal_trap_entry
@@ -117,7 +124,7 @@ alignas(4096) uint64_t g_kern_l2_hi[512]; // Sv48 top 512 GiB (VPN[3]=511, kerne
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_kern_l1[512];
 
-// Per-process Sv39 root table; the user window's L1 and first L0 hang off root[64].
+// Per-process Sv39 root table; the user window's first L1 and L0 hang off l2[kUserL2First].
 struct AspaceRec {
     uint64_t* root; // l2, or the table above it with Sv48
     uint64_t* l2;
@@ -132,13 +139,60 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 uintptr_t plic_enable_word(uint32_t irq) { return phys_ptr(g_hw.plic_base + 0x2000 + g_hw.plic_context * 0x80 + (irq / 32) * 4); }
 uintptr_t plic_context_regs() { return phys_ptr(g_hw.plic_base + 0x200000 + g_hw.plic_context * 0x1000); } // threshold, claim
 
+// RISC-V AIA (APLIC + S-mode IMSIC) support (SpacemiT K3, etc.).
+inline void imsic_csr_write(uint64_t sel, uint64_t val) {
+    asm volatile("csrw 0x150, %0\ncsrw 0x151, %1" :: "r"(sel), "r"(val) : "memory");
+}
+inline uint64_t imsic_csr_read(uint64_t sel) {
+    uint64_t val = 0;
+    asm volatile("csrw 0x150, %1\ncsrr %0, 0x151" : "=r"(val) : "r"(sel) : "memory");
+    return val;
+}
+void imsic_init_hart() {
+    if (!g_hw.aplic_base || !g_hw.aplic_msi) return;
+    imsic_csr_write(0x70u, 1u); // EIDELIVERY = 1 (enable delivery)
+    imsic_csr_write(0x72u, 0u); // EITHRESHOLD = 0 (accept all priorities)
+}
+void aplic_init() {
+    if (!g_hw.aplic_base) return;
+    auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+    if (g_hw.aplic_msi) {
+        aplic[0] = (1u << 8u) | (1u << 2u); // domaincfg: IE=1, DM=1 (MSI mode)
+        imsic_init_hart();
+    } else {
+        aplic[0] = (1u << 8u); // domaincfg: IE=1, DM=0 (direct mode)
+        auto* const idc = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base + 0x4000u + g_hw.boot_hart_idx * 0x20u));
+        idc[0] = 1u; // idelivery = 1
+        idc[2] = 0u; // ithreshold = 0
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
 bool irq_enable(hal::IrqId irq) {
+    if (g_hw.aplic_base) {
+        if (irq == 0 || irq > g_hw.aplic_irqs) return false;
+        auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+        aplic[irq] = 4u; // sourcecfg[irq] = LEVEL1 (active-high level)
+        if (g_hw.aplic_msi) {
+            // target[irq]: hart_index in bits 31:18, EIID in bits 10:0.
+            aplic[(0x3000u / 4u) + irq] = (g_hw.boot_hart_idx << 18u) | (irq & 0x7ffu);
+            const uint64_t eie_sel = 0xC0u + (irq / 64u) * 2u; // RV64 EIE[2*k]
+            imsic_csr_write(eie_sel, imsic_csr_read(eie_sel) | (1ULL << (irq % 64u)));
+        } else {
+            aplic[(0x3000u / 4u) + irq] = (g_hw.boot_hart_idx << 18u) | 1u; // IPRIO = 1
+        }
+        aplic[0x1EDCu / 4u] = irq; // setienum
+        asm volatile("fence iorw, iorw" ::: "memory");
+        return true;
+    }
     if (irq == 0 || irq > g_hw.plic_irqs) return false;
     *reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.plic_base + irq * 4)) = 1;
     *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) |= (1u << (irq % 32));
     *reinterpret_cast<volatile uint32_t*>(plic_context_regs()) = 0;
     return true;
 }
+
+uintptr_t g_dtb = 0; // physical
 
 // Finds the devices and the RAM, less what the firmware, the kernel image and the device tree take.
 void discover(uint64_t hart_id, uintptr_t dtb_addr) {
@@ -150,6 +204,7 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     hal::fdt::FdtView fdt;
     const bool described = hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
     if (described) {
+        g_dtb = dtb_addr;
         riscv::read_platform(fdt, hart_id, g_hw, riscv::kBoard.node,
                              [](uint64_t base, uint64_t size) { g_mem.add(base, size); });
     }
@@ -157,8 +212,7 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     uint64_t rsdp_pa = 0;
     if (!described && dtb_addr != 0) {
         const auto* p = reinterpret_cast<const uint8_t*>(phys_ptr(dtb_addr));
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+        if (memcmp(p, "RSD PTR ", 8) == 0) {
             rsdp_pa = dtb_addr;
         }
     } else if (described) {
@@ -196,11 +250,11 @@ void uart_write(uint32_t reg, uint8_t val) {
 }
 
 void uart_putc_raw(char c) {
-    constexpr uint32_t kThr = 0, kLsr = 5, kLsrThre = 1u << 5;
+    using namespace hw;
     // Bounded, so that a UART that does not answer cannot stop the boot.
-    for (uint32_t i = 0; i < 1000000u && (uart_read(kLsr) & kLsrThre) == 0; ++i) {
+    for (uint32_t i = 0; i < 1000000u && (uart_read(kUartLsr) & kUartLsrThre) == 0; ++i) {
     }
-    uart_write(kThr, static_cast<uint8_t>(c));
+    uart_write(kUartThr, static_cast<uint8_t>(c));
 }
 
 void console_putc(char c) {
@@ -265,6 +319,18 @@ void map_ram() {
         for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, ram_flags);
         g_direct_l2[pa >> 30] = make_pte(ptr_phys(l1), kPteV);
     }
+    // Some SoCs (JH7110) expose an uncached alias of DRAM at pa + offset.
+    // Map it into the kernel identity/direct maps so copy_to/from_user and
+    // device DMA share the same uncached view of kMapWc pages.
+    const uint64_t uoff = riscv::kBoard.uncached_dram_offset;
+    if (uoff && (uoff & (kGiga - 1u)) == 0 && (first & (kGiga - 1u)) == 0) {
+        const uint64_t alias_end = (end + kGiga - 1u) & ~(kGiga - 1u);
+        for (uint64_t pa = first; pa < alias_end; pa += kGiga) {
+            const uint64_t alias = pa + uoff;
+            if (alias < kIdentityMax && (alias >> 30) < 512 && !g_direct_l2[alias >> 30])
+                g_direct_l2[alias >> 30] = make_pte(alias, ram_flags);
+        }
+    }
 }
 
 // Numbers the harts, the boot hart first, and allocates their records.
@@ -327,6 +393,14 @@ void map_all_ram() {
     const uint64_t first = make_pte(kern_phys(g_direct_l2), kPteV);
     g_kern_l3[256] = first;
 
+    if (riscv::kBoard.sv39_only) {
+        for (size_t g = 0; g < 254; ++g) g_kern_l2[256 + g] = g_direct_l2[g];
+        g_kern_l2[510] = kern_pte;
+        asm volatile("csrw satp, %0; sfence.vma" : : "r"(g_kernel_satp) : "memory");
+        *reinterpret_cast<volatile uint64_t*>(phys_ptr(hal_boot_satp_pa)) = g_kernel_satp;
+        return;
+    }
+
     const uint64_t sv48 = kSatpModeSv48 | (kern_phys(g_kern_l3) >> 12);
     uint64_t got = 0;
     asm volatile("sfence.vma; csrw satp, %1; csrr %0, satp; sfence.vma" : "=r"(got) : "r"(sv48) : "memory");
@@ -349,8 +423,16 @@ void map_all_ram() {
 }
 
 void init_mmu() {
-    // Direct map L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
-    g_direct_l2[0] = make_pte(0x00000000, mmio_pte_flags());
+    // All 1 GiB slots below RAM are supervisor-only identity MMIO (UARTs, PLIC, ...).
+    const uint64_t mmio_flags = mmio_pte_flags();
+    const uint64_t mmio_gibs = g_hw.ram_base >> 30;
+    for (uint64_t slot = 0; slot < mmio_gibs && slot < 512; ++slot)
+        g_direct_l2[slot] = make_pte(slot << 30, mmio_flags);
+    // A PCIe ECAM above the first GiB (VisionFive 2 pcie0 at 0x9_40000000) gets its own slot.
+    if (g_hw.ecam_buses != 0 && g_hw.ecam_base >= kGiga) {
+        const uint64_t slot = g_hw.ecam_base >> 30;
+        if (slot < 512u) g_direct_l2[slot] = make_pte(g_hw.ecam_base & ~(kGiga - 1u), mmio_flags);
+    }
     map_ram();
 
     g_kernel_satp = kSatpModeSv39 | (kern_phys(g_kern_l2) >> 12);
@@ -401,8 +483,8 @@ hal::AspaceId aspace_create() {
     if (!sv48) {
         for (size_t i = 256; i < 512; ++i) l2[i] = g_kern_l2[i];
     }
-    // L2[64] (0x1000000000) -> L1 -> L0 for the private 2 MiB at the start of user space.
-    l2[64] = make_pte(ptr_phys(l1), kPteV);
+    // L2 -> L1 -> L0 for the private 2 MiB at the start of user space.
+    l2[kUserL2First] = make_pte(ptr_phys(l1), kPteV);
     l1[0] = make_pte(ptr_phys(l0), kPteV);
     if (sv48) {
         for (size_t i = 256; i < 512; ++i) root[i] = g_kern_l3[i];
@@ -431,10 +513,10 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t l2_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
+    const size_t l2_off = static_cast<size_t>(off >> 30); // user window, then device window
     const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    uint64_t* l1 = next_table(r->l2[64 + l2_off], allocate);
+    uint64_t* l1 = next_table(r->l2[kUserL2First + l2_off], allocate);
     if (!l1) return nullptr;
     uint64_t* l0 = next_table(l1[l1_idx], allocate);
     return l0 ? &l0[l0_idx] : nullptr;
@@ -443,8 +525,8 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return;
-    // User window (root[64]) and device window: free every L0 and L1 below the root.
-    for (size_t e = 64; e < kDevL2First + kDevL2Count; ++e) {
+    // User and device window: free every L0 and L1 below the root.
+    for (size_t e = kUserL2First; e < kDevL2First + kDevL2Count; ++e) {
         if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
         uint64_t* l1 = table_of(r->l2[e]);
         for (size_t d = 0; d < 512; ++d) {
@@ -468,7 +550,12 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, false);
     if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     const uint64_t pte = *pte_ptr;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte_phys(pte));
+    if (out_pa) {
+        uint64_t pa = pte_phys(pte);
+        const uint64_t uoff = riscv::kBoard.uncached_dram_offset;
+        if (uoff && pa >= g_hw.ram_base + uoff && pa < g_hw.ram_end + uoff) pa -= uoff;
+        *out_pa = static_cast<hal::PhysAddr>(pa);
+    }
     if (out_flags) {
         uint32_t f = 0;
         if (pte & kPteR) f |= hal::kMapRead;
@@ -514,7 +601,9 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         pte_flags |= (flags & hal::kMapDevice)
             ? ((flags & hal::kMapWriteCombine) ? kTheadNc : kTheadSo)
             : kTheadCache;
-    }
+    } else if ((flags & hal::kMapWriteCombine) && riscv::kBoard.uncached_dram_offset &&
+               pa >= g_hw.ram_base && pa < g_hw.ram_end)
+        pa += riscv::kBoard.uncached_dram_offset; // uncached DRAM alias for DMA buffers
 
     *pte_ptr = make_pte(static_cast<uintptr_t>(pa), pte_flags);
     tlb_page_changed(r, aspace, va);
@@ -859,6 +948,63 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     aspace_switch(aspace);
 }
 
+// --- Virtual machines (hypervisor extension) ---
+
+hal::riscv::Hyp g_hyp;
+
+hal::riscv::Hyp::Vm& hyp_vm(hal::Vm& vm) { return static_cast<hal::riscv::Hyp::Vm&>(vm); }
+hal::riscv::Hyp::Vcpu& hyp_vcpu(hal::Vcpu& v) { return static_cast<hal::riscv::Hyp::Vcpu&>(v); }
+
+bool vm_query_op(abi::VmCaps* out) {
+    *out = abi::VmCaps{};
+    if (!g_hyp.available) return true;
+    out->backend = abi::kVmBackendRiscvH;
+    out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
+    out->max_vcpus = ~0u;
+    out->max_gpa = hal::riscv::Hyp::kMaxGpa;
+    out->counter_hz = g_hw.timer_hz;
+    return true;
+}
+
+hal::Vm* vm_create_op(uint32_t flags) { return flags ? nullptr : g_hyp.create_vm(); }
+
+void vm_destroy_op(hal::Vm& vm) {
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) __atomic_store_n(&g_cpu[c].guest, nullptr, __ATOMIC_RELEASE);
+    g_hyp.destroy_vm(hyp_vm(vm));
+}
+
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    return g_hyp.map(hyp_vm(vm), gpa, hpa, pages, writable, hpa == 0 && writable);
+}
+
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) { return g_hyp.create_vcpu(hyp_vm(vm)); }
+
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    g_hyp.get_regs(hyp_vcpu(v), out);
+    return true;
+}
+
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
+    g_hyp.set_regs(hyp_vcpu(v), in);
+    return true;
+}
+
+// Guests have no vector unit yet: sstatus.VS stays off while they run.
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    Cpu& me = this_cpu();
+    ctx_store(me.ctx);
+    const uint64_t sstatus = KRNL_CSR_READ("sstatus");
+    KRNL_CSR_WRITE("sstatus", sstatus & ~(vs_mask() | kSstatusSie));
+    fpu_restore(hyp_vcpu(v).fpu);
+    void* last = __atomic_load_n(&me.guest, __ATOMIC_ACQUIRE);
+    g_hyp.run(hyp_vcpu(v), me.id, last, run);
+    __atomic_store_n(&me.guest, last, __ATOMIC_RELEASE);
+    fpu_save(hyp_vcpu(v).fpu);
+    KRNL_CSR_WRITE("sstatus", sstatus);
+    ctx_load(me.ctx);
+    return true;
+}
+
 [[noreturn]] void task_run_current() {
     Cpu& me = this_cpu();
     aspace_switch(me.aspace);
@@ -871,6 +1017,9 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
+    if (riscv::kBoard.pci_addr_valid && !riscv::kBoard.pci_addr_valid(bus, slot)) return 0xFFFFFFFFu;
+    if (riscv::kBoard.hide_pci_rc_bars && bus == 0 && slot == 0 && func == 0 && (offset == 0x10u || offset == 0x14u))
+        return 0xFFFFFFFFu;
     const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
@@ -880,6 +1029,8 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
     if (bus >= g_hw.ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
+    if (riscv::kBoard.pci_addr_valid && !riscv::kBoard.pci_addr_valid(bus, slot)) return;
+    if (riscv::kBoard.hide_pci_rc_bars && bus == 0 && slot == 0 && func == 0 && (offset == 0x10u || offset == 0x14u)) return;
     const uintptr_t addr = phys_ptr(g_hw.ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
                            (static_cast<uintptr_t>(func) << 12) |
@@ -926,12 +1077,24 @@ void wait_for_interrupt() {
     asm volatile("wfi; csrs sstatus, %0; csrc sstatus, %0" : : "r"(kSstatusSie) : "memory");
 }
 
-[[noreturn]] void shutdown() {
-    register uintptr_t a0 asm("a0") = 0;
-    register uintptr_t a1 asm("a1") = 0;
+uintptr_t sbi_srst(uintptr_t reset_type, uintptr_t reset_reason) {
+    register uintptr_t a0 asm("a0") = reset_type;
+    register uintptr_t a1 asm("a1") = reset_reason;
     register uintptr_t a6 asm("a6") = 0;
     register uintptr_t a7 asm("a7") = 0x53525354;
-    asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+    asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a6), "r"(a7) : "memory");
+    return a0;
+}
+
+[[noreturn]] void shutdown() {
+    (void)sbi_srst(0, 0);
+    halt();
+}
+
+[[noreturn]] void reboot() {
+    if (riscv::kBoard.reboot) riscv::kBoard.reboot();
+    // SBI SRST: 1 = cold reboot, 2 = warm reboot; fall back to shutdown on old firmware.
+    if (sbi_srst(1, 0) != 0 && sbi_srst(2, 0) != 0) shutdown();
     halt();
 }
 
@@ -953,15 +1116,30 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->scause == kScauseSExt) {
-        auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
-        const uint32_t irq = *claim;
-        if (irq != 0) {
-            // Complete before masking: T-Head C900 PLIC ignores completion of a disabled IRQ.
-            *claim = irq;
-            // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
-            *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
+        uint32_t irq = 0;
+        if (g_hw.aplic_base) {
+            auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+            if (g_hw.aplic_msi) {
+                uint64_t topei = 0;
+                asm volatile("csrrwi %0, 0x15c, 0" : "=r"(topei)); // stopei atomic claim
+                irq = static_cast<uint32_t>((topei >> 16u) & 0x7ffu);
+            } else {
+                auto* const idc = reinterpret_cast<volatile uint32_t*>(
+                    phys_ptr(g_hw.aplic_base + 0x4000u + g_hw.boot_hart_idx * 0x20u));
+                irq = (idc[7] >> 16u) & 0x3ffu; // claimi
+            }
+            if (irq != 0) aplic[0x1FDCu / 4u] = irq; // clrienum until user driver calls kIrqWait
         } else {
-            *claim = irq;
+            auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
+            irq = *claim;
+            if (irq != 0) {
+                // Complete before masking: T-Head C900 PLIC ignores completion of a disabled IRQ.
+                *claim = irq;
+                // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
+                *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
+            } else {
+                *claim = irq;
+            }
         }
         if (irq != 0 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
@@ -988,6 +1166,10 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
+    if (!from_user && frame->sepc == reinterpret_cast<uintptr_t>(hal_guest_fetch_insn)) {
+        frame->sepc = reinterpret_cast<uintptr_t>(hal_guest_fetch_fault);
+        return;
+    }
     if (!from_user) halt();
 
     if (frame->scause == 3 && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
@@ -1017,6 +1199,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     if (g_vlenb && vector_width() != g_vlenb) halt();
 
     // The secondary waits for the boot hart's ping before its first task.
+    imsic_init_hart();
     asm volatile("csrs sie, %0" : : "r"(kSieSsie) : "memory");
     asm volatile("csrw scounteren, %0" : : "r"(2UL));
     cpu->entry(cpu->id);
@@ -1028,7 +1211,16 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("mv tp, %0" : : "r"(&g_cpu[0]));
 
     discover(hart_id, dtb_addr);
+    if (riscv::kBoard.mae_pt_bits) {
+        uint64_t sxstatus = 0;
+        asm volatile("csrr %0, 0x5c0" : "=r"(sxstatus));
+        g_hw.thead_mae = (sxstatus & (1ULL << 21)) != 0;
+    }
     init_mmu();
+    aplic_init();
+    riscv::BootFb boot_fb{};
+    if (riscv::kBoard.framebuffer) (void)riscv::kBoard.framebuffer(g_mem, boot_fb);
+    if (boot_fb.note) for (const char* p = boot_fb.note; *p; ++p) console_putc(*p);
     init_cpu_records(phys_ptr(dtb_addr)); // may be beyond the identity map
     {
         hal::fdt::FdtView fdt;
@@ -1045,6 +1237,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         const size_t width = vector_width();
         if (width >= 16 && width <= VectorState::kMaxBytes) g_vlenb = width;
     }
+
+    g_hyp.available = g_hw.hypervisor;
+    g_hyp.phys_ptr = phys_ptr;
+    g_hyp.callbacks = &g_callbacks;
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -1064,6 +1260,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .phys_write = phys_write,
         .phys_zero = phys_zero,
         .icache_sync = icache_sync,
+        .cache_clean = riscv::kBoard.cache_clean,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
@@ -1080,16 +1277,30 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,
         .pci_write32 = pci_write32,
+        .pci_addr_valid = riscv::kBoard.pci_addr_valid,
         .cpu_id = current_cpu_id,
         .cpu_start = cpu_start,
         .ipi_send = ipi_send,
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
+        .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
+        .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) {
+            hal::fdt::FdtView fdt;
+            return g_dtb && hal::fdt::FdtView::parse(phys_ptr(g_dtb), fdt) && hal::fdt::pci_memory_range(fdt, index, out);
+        },
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map = vm_map_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
     };
 
     hal::BootInfo boot{
@@ -1120,13 +1331,16 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .net_irq = 0,
         .arch_name = "riscv64",
         .platform_name = riscv::kBoard.name,
-        .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
-        .fb_width = g_fdt_fb.width,
-        .fb_height = g_fdt_fb.height,
-        .fb_pitch = g_fdt_fb.stride,
-        .fb_bpp = g_fdt_fb.bpp,
+        .fb_phys = boot_fb.phys ? boot_fb.phys : (g_fdt_fb.found ? g_fdt_fb.base : 0),
+        .fb_uncached_phys = boot_fb.phys ? boot_fb.uncached_phys : 0,
+        .fb_dma = boot_fb.phys,
+        .fb_width = boot_fb.phys ? boot_fb.width : g_fdt_fb.width,
+        .fb_height = boot_fb.phys ? boot_fb.height : g_fdt_fb.height,
+        .fb_pitch = boot_fb.phys ? boot_fb.pitch : g_fdt_fb.stride,
+        .fb_bpp = boot_fb.phys ? boot_fb.bpp : g_fdt_fb.bpp,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
+        .pci_io_phys = g_hw.pci_io,
         .phys_map_base = g_direct_base,
         .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
         .acpi_ecam_end_bus = g_have_acpi ? g_acpi.ecam_end_bus : 0,
@@ -1138,6 +1352,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
         .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
         .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
+        .uncached_ram_base = riscv::kBoard.uncached_dram_offset && g_hw.ram_end > g_hw.ram_base
+            ? g_hw.ram_base + riscv::kBoard.uncached_dram_offset : 0,
+        .uncached_ram_size = riscv::kBoard.uncached_dram_offset && g_hw.ram_end > g_hw.ram_base
+            ? g_hw.ram_end - g_hw.ram_base : 0,
     };
 
     if (riscv::kBoard.devices) riscv::kBoard.devices(boot);

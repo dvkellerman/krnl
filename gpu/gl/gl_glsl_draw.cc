@@ -44,10 +44,10 @@ bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m) {
 
 // Fixed-function key of the stage an ARB program does not replace; a fixed-function vertex stage feeding a
 // fragment program outputs what the program reads, the fragment part is unused
-FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
+bool arb_ff_key(FfKey& k, const ArbProg* vp, const ArbProg* fp) {
     namespace S = gpu::shader;
-    FfKey k = ff_state_key();
-    if (vp || !fp) return k;
+    if (!ff_state_key(k)) return false;
+    if (vp || !fp) return true;
     uint32_t io = 0;
     for (const S::Io& in : fp->prg.m.inputs) {
         if (in.sem == S::Sem::kTexCoord && in.index < 8) io |= 1u << in.index;
@@ -55,13 +55,13 @@ FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
         else if (in.sem == S::Sem::kFog) io |= kFfIoFog;
     }
     const GlContext& g = ctx();
-    for (FfUnitKey& u : k.unit) u = FfUnitKey{};
+    k.unit.clear();
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) k.gen[u] = io >> u & 1u ? ff_gen_codes(g.tex_units[u]) : 0u;
     k.state &= ~(uint64_t{7} << 8 | uint64_t{3} << 11); // alpha test and fog belong to the fragment program
     if (io & kFfIoFog) k.state |= uint64_t{1} << 11;
-    if ((io & kFfIoSecondary) && !(k.state >> 13 & 1u)) k.state |= uint64_t{1} << 24;
+    if ((io & kFfIoSecondary) && !(k.state & kFfLighting)) k.state |= kFfColorSum;
     k.io = io;
-    return k;
+    return true;
 }
 
 // GL_COLOR_MATERIAL members (bit = arb material member: ambient, diffuse, specular, emission) and faces
@@ -149,7 +149,7 @@ bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32
 bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, ProgObj& p, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     alpha_off = sl::kNoSlot;
-    if ((!vp || !fp) && !ff_link(key, 0, 0, p, alpha_off)) return false;
+    if ((!vp || !fp) && !ff_link(key, 0, 0, p, alpha_off, fp != nullptr)) return false;
     if (fp) alpha_off = sl::kNoSlot;
     sl::Program& prg = p.prg;
     uint32_t slots[2];
@@ -160,6 +160,7 @@ bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, u
         S::Module m;
         ok = arb_module(*vp, slots[0], m);
         prg.vs = static_cast<S::Module&&>(m);
+        prg.vs_full = S::Module{};
         slots[0] += static_cast<uint32_t>(vp->prg.params.size());
         ok = ok && (!cm || arb_lower_color_material(p, *vp, cm, slots[0]));
         // Conventional bindings read the built-in attribute state, vertex.attrib[n] the generic one
@@ -295,24 +296,31 @@ ProgObj* arb_resolve_program() {
     const ArbProg* fp = arb_stage(1);
     if (vp && !vp->prg.ok) vp = nullptr;
     if (fp && !fp->prg.ok) fp = nullptr;
-    const FfKey key = vp && fp ? FfKey{} : arb_ff_key(vp, fp);
+    FfKey& key = st->arb_key;
+    if (vp && fp) key.reset();
+    else if (!arb_ff_key(key, vp, fp)) return set_err(GL_OUT_OF_MEMORY), nullptr;
     const uint32_t cm = arb_cm_key(vp), plain = fp ? arb_plain_units(*fp) : 0u;
-    for (const ArbEntry& e : st->arb_cache) {
-        if (e.vp != vp || e.fp != fp || (vp && e.vs_serial != vp->serial) || (fp && e.fs_serial != fp->serial) ||
-            !(e.key == key) || e.cm != cm || e.plain != plain)
+    for (const ArbEntry* e : st->arb_cache) {
+        if (e->vp != vp || e->fp != fp || (vp && e->vs_serial != vp->serial) || (fp && e->fs_serial != fp->serial) ||
+            !(e->key == key) || e->cm != cm || e->plain != plain)
             continue;
-        set_alpha_ref(*e.prog, e.alpha_off);
-        return st->ff_cur = e.prog;
+        set_alpha_ref(*e->prog, e->alpha_off);
+        return st->ff_cur = e->prog;
     }
-    uint32_t alpha_off;
-    ProgObj* p = make_program([&](ProgObj& made) { return arb_build_program(vp, fp, key, cm, plain, made, alpha_off); });
-    if (!p) return nullptr;
-    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, plain, key, cm, p, alpha_off})) {
-        release_link(*p);
-        gpu::destroy(p);
+    ArbEntry* e = gpu::make<ArbEntry>();
+    if (!e || !e->key.copy_from(key)) {
+        gpu::destroy(e);
         return set_err(GL_OUT_OF_MEMORY), nullptr;
     }
-    set_alpha_ref(*p, alpha_off);
+    e->vp = vp, e->vs_serial = vp ? vp->serial : 0u, e->fp = fp, e->fs_serial = fp ? fp->serial : 0u, e->plain = plain, e->cm = cm;
+    ProgObj* p = make_program([&](ProgObj& made) { return arb_build_program(vp, fp, e->key, cm, plain, made, e->alpha_off); });
+    if (!p || !st->arb_cache.push(e)) {
+        if (p) release_link(*p), gpu::destroy(p), set_err(GL_OUT_OF_MEMORY);
+        gpu::destroy(e);
+        return nullptr;
+    }
+    e->prog = p;
+    set_alpha_ref(*p, e->alpha_off);
     return st->ff_cur = p;
 }
 
@@ -473,7 +481,7 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
         segments([&](uint32_t, uint32_t k) { st->prims += prim_count(prim, k); });
         if (!st->prims) return;
     }
-    const bool stream_ib = !g.bound_ibo || ib == 1;
+    const bool stream_ib = !g.bound_ibo || ib == 1 || stream_input(g.bound_ibo, uint64_t{n} * ib);
     if (!prepare(mode, lo + bv, hi + bv, stream_ib ? n * (ib == 1 ? 2u : ib) + 16u : 0u)) return;
     const int32_t base = -static_cast<int32_t>(lo);
     if (stream_ib) return draw_indexed_stream(prim, src, n, ib, base, lo, hi, rc);
@@ -600,6 +608,10 @@ ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
         for (uint32_t s = 0; s < kPvmFloats; ++s)
             if (m[s] != m0[s]) pvm |= 1u << (s < 32u ? s / 4u : 8u);
     }
+    // Slots at the location of an input, the coordinates of a texture unit (abi::kFixedMaterial), keep the glBegin material
+    for (uint32_t s = 0; s < kPvmSlots; ++s)
+        for (uint32_t i = 0; i < st->imm_nlocs; ++i)
+            if (st->imm_locs[i] == kPvmLocs[s]) pvm &= ~(1u << s);
     uint32_t extra = 0;
     for (uint32_t s = 0; s < kPvmSlots; ++s) extra += pvm >> s & 1u;
     if (!pvm || st->imm_nlocs + extra > kMaxAttribs) return p;
@@ -1099,7 +1111,6 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
 bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
     state_changed(kSgTexObj);
-    flush_tris();
     uint32_t levels = 1;
     while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
     const abi::PipeFmt fmt = tex_pipe_fmt(t);
@@ -1141,7 +1152,6 @@ void tex_pipe_grow(GlTexture& t) {
     const uint32_t levels = chain_levels(t);
     if (!t.pipe_handle || t.pipe_levels >= levels) return;
     state_changed(kSgTexObj);
-    flush_tris();
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = t.pipe_w, r.height = t.pipe_h, r.depth = t.pipe_d, r.levels = levels;
@@ -1252,7 +1262,6 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
-            flush_tris();
             tex_pipe_free(t);
             const abi::PipeTexTarget tgt = pipe_target(t.target);
             abi::DrmReq r{};
@@ -1301,7 +1310,6 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 // Storage of a multisampled texture, whose contents come from rendering
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples) {
     if (!ctx().glsl) return false;
-    flush_tris();
     tex_pipe_free(t);
     t.pipe_levels = t.pipe_defined = 0u;
     t.width = t.pipe_w = w, t.height = t.pipe_h = h, t.depth = t.pipe_d = d, t.samples = samples;
@@ -1392,18 +1400,15 @@ bool glsl_tex_to_rgba(GlTexture& t) {
 
 void glsl_tex_undefine(GlTexture& t, uint32_t level, uint32_t face) {
     if (!t.width) return;
-    flush_tris();
     tex_resolve(t);
     if (face >= kCubeFaces) t.pipe_defined &= ~(1u << level);
     tex_image_drop(t.serial, level, face);
     comp_drop(t.serial, level, face);
-    ctx().state_dirty = true;
     tex_changed(t);
 }
 
 bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
     state_changed(kSgTexObj);
-    flush_tris();
     Vec<SharedImages>& all = S()->shared;
     size_t i = 0;
     while (t.shared && i < all.size() && all[i].handle != t.pipe_handle) ++i;
@@ -1479,7 +1484,6 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 uint32_t d) {
     GlContext& g = ctx();
     const bool is3d = tex_stacked(t);
-    flush_tris();
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -1653,8 +1657,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     S()->points = 0;
     if (hw_fixed(g)) {
         const ProgObj* units = ff_resolve_program();
-        g.state_dirty = g.stencil_dirty = true;
-        return units && fixed_draw_image(kind, texels, w, h, x0, y0, x1, y1, UnitBases(*units).base);
+        return units && fixed_draw_image(kind, texels, w, h, x0, y0, x1, y1, unit_bases(*units));
     }
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     const bool colour = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
@@ -1671,9 +1674,10 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         pix_variant_constants(*user, *p);
     } else if (p) {
         refresh_textures(*p);
-        for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
-            const char name[] = {'f', 'f', '_', 'p', 'i', 'x', '_', 't', 'c', static_cast<char>('0' + u), 0};
-            pix_uniform(*p, name, g.raster_tex[u], 4);
+        Vec<char> name;
+        for (uint32_t u = 0; u < fixed_units(g); ++u) {
+            name.clear(), sb_add(name, "ff_pix_tc"), sb_add_u(name, u), name.push(0);
+            if (!name.failed()) pix_uniform(*p, name.data(), g.raster_tex[u], 4);
         }
         pix_uniform(*p, "ff_pix_fog", &g.raster_dist, 1);
         pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
@@ -1683,7 +1687,6 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
                                                                          : zdraw             ? PixDraw::kDepth : kind));
     }
     if (!p) return false;
-    flush_tris();
     const uint32_t tex = image_tex(fmt, w, h, texels, w, w, h);
     if (!tex) return false;
     const float z = g.raster_pos[2];
@@ -1716,7 +1719,6 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     gem_close(tex);
     // The handle may come back for the next object: its binding must be sent again
     drop_key(kKeyTex + kMaxUnits + pix_image_slot(*p));
-    g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
     return true;
 }
 
@@ -1821,12 +1823,12 @@ bool buf_read(uint32_t handle, uint8_t* out, size_t size) {
 bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out) {
     GlContext& g = ctx();
     GlslState* st = S();
-    const auto& io = p.prg.vs.outputs;
+    const auto& io = raster_vs(p.prg).outputs; // as the probe binds
     const uint32_t no = static_cast<uint32_t>(io.size()), stride = no * 16u;
     if (!(g.pipe_caps.features & abi::kPipeFeatStreamOut) || !g.ready || no > abi::kPipeMaxStreamDecls ||
         (g.bound_fbo && g.dfb.status != GL_FRAMEBUFFER_COMPLETE))
         return false;
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     if (st->probe_bytes < stride) {
         gem_close(st->probe_h);
         st->probe_h = gem_buffer(stride), st->probe_bytes = st->probe_h ? stride : 0u;
@@ -1930,7 +1932,6 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer, uint32_t src_layer,
                abi::PipeFmt dst_fmt, abi::PipeFmt src_fmt) {
     if (!ctx().glsl) return;
-    flush_tris();
     const uint32_t n = dst_fmt != abi::PipeFmt::kNone || src_fmt != abi::PipeFmt::kNone ? 23u : 21u;
     uint32_t w[23];
     hdr(w, GpuCmdOp::kPipeBlitRegion, n);
@@ -1974,7 +1975,6 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 
 void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bytes,
                     uint32_t dim, const uint8_t* src, size_t stride) {
-    flush_tris();
     const uint32_t bw = (w + dim - 1u) / dim, bh = (h + dim - 1u) / dim, room = payload_room(uint64_t{bw} * bh * bytes);
     const uint32_t cols = room / bytes < bw ? room / bytes : bw, rows = cols < bw ? 1u : room / (bw * bytes);
     for (uint32_t r = 0; r < bh; r += rows)
@@ -1994,7 +1994,6 @@ void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format
 }
 
 void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]) {
-    flush_tris();
     const bool zs = fmt_is_ds(fmt);
     uint32_t w[10];
     hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 9);
@@ -2022,7 +2021,6 @@ void glsl_tex_gen_mips(GlTexture& t) {
     const bool zs = fmt_is_ds(t.pipe_fmt), index = t.base_fmt == GL_STENCIL_INDEX;
     // 3D textures and other storage reduce on the CPU through float images
     if (t.target == GL_TEXTURE_3D || (!zs && !fmt_can(t.pipe_fmt, abi::kFmtCapRender | abi::kFmtCapFilter))) return tex_gen_mips_cpu(t);
-    flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
@@ -2064,9 +2062,8 @@ void glsl_tex_gen_mips(GlTexture& t) {
         }
 }
 
-void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha) {
+void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha, float depth, uint32_t stencil) {
     if (!tex || !ctx().glsl) return;
-    flush_tris();
     uint32_t w[10];
     hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 8);
     w[1] = zs ? 0u : 1u, w[2] = zs ? tex : abi::kPipeNone, w[3] = w[4] = 0u, w[5] = tex, w[6] = w[7] = 0u;
@@ -2076,13 +2073,12 @@ void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha) {
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
     hdr(w, GpuCmdOp::kPipeClear, 8);
     w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
-    w[2] = w[3] = w[4] = w[7] = 0u, w[5] = alpha, w[6] = fbits(1.0f);
+    w[2] = w[3] = w[4] = 0u, w[5] = alpha, w[6] = fbits(depth), w[7] = stencil;
     push_words(w, 8);
 }
 
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
     if (!ctx().glsl) return;
-    flush_tris();
     uint32_t w[10];
     const uint32_t n = at.view != abi::PipeFmt::kNone ? 9u : 8u;
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(n));
@@ -2107,6 +2103,7 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     const uint32_t n = draw_targets(color);
     emit_fragment_ops();
     if (g.bound_fbo && (i >= n || !color[i].handle)) return;
+    if (!g.bound_fbo && (i >= kMaxDrawBuffers || g.draw_bufs[i] == GL_NONE)) return; // GL 4.6 section 17.4.3.1
     const abi::PipeFmt fmt = g.bound_fbo ? g.dfb.fmts[i] : kColorFmt;
     uint32_t w[10];
     if (g.bound_fbo && n > 1u) {
@@ -2132,11 +2129,9 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     push_words(w, 8);
 }
 
-bool glsl_clear(GLbitfield mask, bool force) {
+bool glsl_clear(GLbitfield mask) {
     GlContext& g = ctx();
-    GlImagePlace color[kMaxDrawBuffers];
-    if (!g.glsl || !(force || window_in_part(g) || glsl_active() || ff_pipe_active() || g.scissor_en || color_write_mask(g, true) != 0xf || !g.depth_write ||
-                    g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
+    if (!g.glsl) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
     bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.ncolors);
@@ -2231,7 +2226,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: *params = static_cast<GLint>(max_dual_source(g)); return max_dual_source(g);
-    case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
+    case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(hw_fixed(g) ? fixed_units(g) : o.max_texture_coords); return true;
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_BUFFERS: case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();

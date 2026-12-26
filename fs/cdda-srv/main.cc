@@ -174,11 +174,8 @@ struct CddaFs {
         if (disk_num < 0) return false;
 
         // Open raw CD-DA endpoint (/dev/blkN.cdda) — fails immediately on non-optical drives.
-        char cdda_path[32]{};
-        size_t p = usr::append_str(cdda_path, 0, "/dev/blk");
-        p = usr::append_uint(cdda_path, p, static_cast<uint32_t>(disk_num));
-        p = usr::append_str(cdda_path, p, ".cdda");
-        cdda_path[p] = '\0';
+        char cdda_path[32];
+        (void)usr::fmt_buf(cdda_path, "/dev/blk%u.cdda", static_cast<unsigned>(disk_num));
         cdda_fd = usr::p9_open(*ring, cdda_path, abi::kOpenRead);
         if (cdda_fd < 0) return false;
 
@@ -186,10 +183,8 @@ struct CddaFs {
         const int32_t ctl_fd = usr::p9_open(*ring, "/dev/blk0.ctl", abi::kOpenRead | abi::kOpenWrite);
         if (ctl_fd < 0) return false;
 
-        char cmd[48]{};
-        size_t cp = usr::append_str(cmd, 0, "optical ");
-        cp = usr::append_uint(cmd, cp, static_cast<uint32_t>(disk_num));
-        cp = usr::append_str(cmd, cp, " toc");
+        char cmd[48];
+        const size_t cp = usr::fmt_buf(cmd, "optical %u toc", static_cast<unsigned>(disk_num));
         abi::Sqe wq = usr::make_sqe(
             abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
             reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(cp), 0, 311);
@@ -272,17 +267,8 @@ struct CddaFs {
         return -1;
     }
 
-    size_t list_root(char* out, size_t cap) const {
-        size_t pos = 0;
-        for (uint32_t i = 0; i < track_count; ++i) {
-            const char* nm = tracks[i].name;
-            size_t n = 0;
-            while (nm[n] != '\0') ++n;
-            if (pos + n + 1u >= cap) break;
-            for (size_t j = 0; j < n; ++j) out[pos++] = nm[j];
-            out[pos++] = '\n';
-        }
-        return pos;
+    void list_root(usr::DirText& out) const {
+        for (uint32_t i = 0; i < track_count; ++i) out.add(tracks[i].name, usr::cstr_len(tracks[i].name), false);
     }
 };
 
@@ -404,13 +390,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const FidSlot& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        char lbuf[1536]{};
-                        const size_t lpos = fs.list_root(lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            fs.list_root(out);
+                            return abi::kErrOk;
+                        });
                     } else {
                         const TrackEntry& t = fs.tracks[f.track_idx];
                         const uint32_t foff = msg.file_offset;
@@ -485,7 +468,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
                    op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                    op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                   op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kLink)) {
             reply_status = abi::kErrPerm;
         } else {
             reply_status = abi::kErrNotImpl;

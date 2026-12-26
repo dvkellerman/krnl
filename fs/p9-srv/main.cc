@@ -2,10 +2,12 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/access.h"
 #include "common/open_files.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
+#include "abi/p9.h"
 #include "abi/pci.h"
 
 namespace {
@@ -80,21 +82,7 @@ struct VirtioP9Dma {
 };
 static_assert(sizeof(VirtioP9Dma) == 16384);
 
-// 9P2000.L message types
-constexpr uint8_t kP9Tlopen   = 12;
-constexpr uint8_t kP9Tlcreate = 14;
-constexpr uint8_t kP9Tgetattr = 24;
-constexpr uint8_t kP9Tsetattr = 26;
-constexpr uint8_t kP9Treaddir = 40;
-constexpr uint8_t kP9Tmkdir   = 72;
-constexpr uint8_t kP9Trenameat= 74;
-constexpr uint8_t kP9Tunlinkat= 76;
-constexpr uint8_t kP9Tversion = 100;
-constexpr uint8_t kP9Tattach  = 104;
-constexpr uint8_t kP9Twalk    = 110;
-constexpr uint8_t kP9Tread    = 116;
-constexpr uint8_t kP9Twrite   = 118;
-constexpr uint8_t kP9Tclunk   = 120;
+using enum abi::P9Type;
 
 constexpr uint32_t kP9RootFid = 1u;
 constexpr uint32_t kP9TmpFid  = 2u;
@@ -136,6 +124,20 @@ struct VirtioP9Dev {
     uint16_t     last_used;
     uint16_t     next_tag;
     bool         ready;
+
+    uint32_t error = 0; // Linux errno of the last request, 0 if there was none
+
+    int32_t path_error() const {
+        switch (error) {
+        case 1: case 13: case 30: return abi::kErrPerm; // EPERM, EACCES, EROFS
+        case 2: return abi::kErrNoEnt;
+        case 17: return abi::kErrExists;
+        case 20: return abi::kErrNotDir;
+        case 22: return abi::kErrInval;
+        case 39: return abi::kErrNotEmpty;
+        default: return abi::kErrIo;
+        }
+    }
 
     bool rpc(uint8_t type, uint32_t req_len, uint8_t* out_type, uint32_t* out_len) {
         if (!ready || req_len < 7u || req_len > sizeof(dma->req)) return false;
@@ -179,6 +181,7 @@ struct VirtioP9Dev {
         if (rlen < 7u || rlen > sizeof(dma->resp) || rd_le16(dma->resp + 5) != tag) return false;
         *out_type = rty;
         *out_len  = rlen;
+        error = rty == kP9Rlerror && rlen >= 11u ? rd_le32(dma->resp + 7) : 0;
         return (rty == static_cast<uint8_t>(type + 1u));
     }
 
@@ -334,17 +337,17 @@ struct VirtioP9Dev {
         return static_cast<int32_t>(rd_le32(dma->resp + 7));
     }
 
-    size_t p9_readdir_list(uint32_t fid, char* out, size_t cap) {
-        size_t pos = 0;
+    bool p9_readdir_list(uint32_t fid, usr::DirText& out) {
         uint64_t cookie = 0;
-        for (int iter = 0; iter < 8; ++iter) {
+        for (;;) {
             wr_le32(dma->req + 7, fid);
             wr_le64(dma->req + 11, cookie);
             wr_le32(dma->req + 19, 3800u);
             uint8_t rt = 0; uint32_t rl = 0;
-            if (!rpc(kP9Treaddir, 23u, &rt, &rl) || rl < 11u) break;
+            if (!rpc(kP9Treaddir, 23u, &rt, &rl) || rl < 11u) return false;
             const uint32_t dlen = rd_le32(dma->resp + 7);
-            if (dlen == 0) break;
+            if (dlen == 0) return true;
+            const uint64_t before = cookie;
             uint32_t off = 11u;
             const uint32_t end = (11u + dlen <= rl) ? (11u + dlen) : rl;
             while (off + 24u <= end) {
@@ -354,16 +357,12 @@ struct VirtioP9Dev {
                 if (off + 24u + nlen > end) break;
                 const char* nm = reinterpret_cast<const char*>(dma->resp + off + 24u);
                 const bool is_dot = (nlen == 1 && nm[0] == '.') || (nlen == 2 && nm[0] == '.' && nm[1] == '.');
-                if (!is_dot) {
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
-                    for (uint16_t k = 0; k < nlen && pos + 2 < cap; ++k) out[pos++] = nm[k];
-                    if (dtype == 4u && pos + 1 < cap) out[pos++] = '/';
-                }
+                if (!is_dot) out.add(nm, nlen, dtype == 4u);
                 cookie = next_off;
                 off += 24u + nlen;
             }
+            if (cookie == before) return false;
         }
-        return pos;
     }
 
     bool probe_and_init(abi::IoRing& r) {
@@ -536,6 +535,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (!dev.ready) {
             reply_status = abi::kErrNoEnt;
+        } else if (!usr::may_request(ring, msg)) {
+            reply_status = abi::kErrPerm;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {
@@ -574,6 +575,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (exclusive) {
                         dev.p9_clunk(pfid);
                         reply_status = abi::kErrExists;
+                    } else if ((msg.file_offset & abi::kOpenNoFollow) != 0u && (mode & 0xF000u) == 0xA000u) {
+                        dev.p9_clunk(pfid);
+                        reply_status = abi::kErrPerm;
                     } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
                         opened = true;
                     } else {
@@ -609,15 +613,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        char lbuf[512]{};
-                        const size_t lpos = dev.p9_readdir_list(f.p9_fid, lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        if (dst) {
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        }
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return dev.p9_readdir_list(f.p9_fid, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         const int32_t n = dev.p9_read(f.p9_fid, msg.file_offset, msg.len,
                                                       dst ? (dst + msg.shm_offset) : nullptr);
@@ -665,7 +663,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
-                if (!dev.p9_mkdir(kP9TmpFid, leaf, llen, 0755u)) reply_status = abi::kErrInval;
+                if (!dev.p9_mkdir(kP9TmpFid, leaf, llen, 0755u)) reply_status = dev.path_error();
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
@@ -676,9 +674,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
-                if (!dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0u)) {
-                    if (!dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0x200u)) reply_status = abi::kErrInval;
-                }
+                constexpr uint32_t kRemoveDir = 0x200u, kIsDir = 21u; // AT_REMOVEDIR, EISDIR
+                bool ok = (msg.file_offset & abi::kUnlinkDir) == 0 && dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0u);
+                if (!ok && ((msg.file_offset & abi::kUnlinkDir) != 0 || dev.error == kIsDir)) ok = dev.p9_unlinkat(kP9TmpFid, leaf, llen, kRemoveDir);
+                if (!ok) reply_status = dev.path_error();
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
@@ -702,7 +701,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNoEnt;
                     } else {
                         if (!dev.p9_renameat(kP9TmpFid, sl, sll, kP9TmpFid2, dl, dll)) {
-                            reply_status = abi::kErrInval;
+                            reply_status = dev.path_error();
                         }
                         dev.p9_clunk(kP9TmpFid2);
                     }

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/fmt.h"
 #include "usr/usr.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -25,7 +26,7 @@ public:
         }
         return *this;
     }
-    ~Vec() { free(p_); }
+    ~Vec() { usr::free(p_); }
 
     bool reserve(size_t n) {
         if (n <= cap_) return true;
@@ -35,7 +36,7 @@ public:
         if (!q) return !(err_ = true);
         const T* const s = p_;
         for (size_t i = 0, e = n_; i < e; ++i) q[i] = s[i];
-        free(p_);
+        usr::free(p_);
         p_ = q, cap_ = c;
         return true;
     }
@@ -74,6 +75,14 @@ public:
         clear();
         return append(o.p_, o.n_);
     }
+    [[gnu::format(printf, 2, 3)]] bool fmt(const char* pattern, ...) {
+        static_assert(sizeof(T) == 1, "Vec::fmt requires byte-sized element type");
+        va_list ap;
+        va_start(ap, pattern);
+        abi::vformat([this](const char* s, size_t n) { (void)append(reinterpret_cast<const T*>(s), n); }, pattern, ap);
+        va_end(ap);
+        return !err_;
+    }
 
     void clear() { n_ = 0; }
     void swap(Vec& o) noexcept {
@@ -84,7 +93,7 @@ public:
     }
     void pop() { if (n_) --n_; }
     void reset() {
-        free(p_);
+        usr::free(p_);
         p_ = nullptr, n_ = cap_ = 0, err_ = false;
     }
 

@@ -2,11 +2,31 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/stop.h"
 #include "abi/usb.h"
 #include "common/mem.h"
 #include "common/shm_map.h"
 #include "usb-srv/bus.h"
+
+KRNL_MOD_NAME("usb-srv");
+KRNL_MOD_ROLE("usb");
+KRNL_MATCH_PCI_CLASS("0c:03");
+KRNL_MATCH_DT("apple,t8103-dwc3");
+KRNL_MATCH_DT("brcm,bcm2708-usb");
+KRNL_MATCH_DT("brcm,bcm2835-usb");
+KRNL_MATCH_DT("generic-ehci");
+KRNL_MATCH_DT("generic-ohci");
+KRNL_MATCH_DT("ingenic,jz4780-ehci");
+KRNL_MATCH_DT("ingenic,jz4780-ohci");
+KRNL_MATCH_DT("ingenic,jz4780-otg");
+KRNL_MATCH_DT("rockchip,rk3066-usb");
+KRNL_MATCH_DT("rockchip,rk3326-usb");
+KRNL_MATCH_DT("snps,dwc2");
+KRNL_MATCH_DT("snps,dwc3");
+KRNL_MATCH_DT("usb-dwc2");
+KRNL_MATCH_DT("usb-ehci");
+KRNL_MATCH_DT("usb-ohci");
 
 namespace usb {
 
@@ -20,13 +40,15 @@ constexpr uint32_t kPollMs = 10;    // controllers without a working interrupt
 constexpr uint32_t kHotMs = 3;      // after a completion on such a controller the next one is waited for actively
 constexpr uint32_t kPage = 4096;
 
-enum class File : uint32_t { kDir, kList, kCtl };
+enum class File : uint32_t { kDir, kList, kPorts, kCtl, kBusDir, kBusDevDir, kBusAttr };
 
 struct Session {
     Session* next = nullptr;
     uint32_t id = 0;
     uint32_t task = 0;
     File     file = File::kDir;
+    uint32_t dev_id = 0;
+    uint8_t  attr = 0;
     uint32_t request_shm = 0;
     uint32_t events_shm = 0;
     abi::UsbEvents* events = nullptr;
@@ -49,6 +71,7 @@ Session* g_sessions = nullptr;
 Pipe* g_pipes = nullptr;
 uint32_t g_next_session = 1, g_next_pipe = 1;
 int32_t g_time_fd = -1;
+int32_t g_bus_ep = -1;
 uint32_t g_hot_until = 0;
 bool g_progress = false; // a transfer has completed since the flag was cleared
 usr::ShmVaMap g_shm;     // request buffers of the clients
@@ -107,6 +130,15 @@ void ack_all() {
     usb_mb();
 }
 
+// At most `ms`, less if a controller has to be looked at before
+uint32_t until_due(uint32_t ms) {
+    for (const Host* h = g_hosts; h; h = h->next) {
+        const uint32_t due = h->hcd->due_ms ? h->hcd->due_ms(h->hcd) : ~0u;
+        if (due < ms) ms = due;
+    }
+    return ms;
+}
+
 // Transfers of other devices go on while the service waits for a control transfer or a device to settle.
 void wait_hook(abi::IoRing& ring, uint32_t ms) {
     const uint32_t start = now_ms();
@@ -117,7 +149,7 @@ void wait_hook(abi::IoRing& ring, uint32_t ms) {
         (void)service_all();
         const uint32_t left = ms - (now_ms() - start);
         if (left > ms) return;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, left ? left : 1u, 4));
+        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqWait, abi::kIrqAny, 0, 0, until_due(left ? left : 1u), 4));
         if (r < 0 && r != abi::kErrAgain) usr::sleep_ms(ring, left ? left : 1u);
     } while (now_ms() - start < ms);
 }
@@ -347,6 +379,32 @@ void add_path(usr::Vec<char>& out, const Device* d) {
     add_num(out, d->port + 1u);
 }
 
+void list_ports(usr::Vec<char>& out) {
+    static constexpr const char* states[] = {
+        "U0", "U1", "U2", "U3", "Disabled", "RxDetect", "Inactive", "Polling",
+        "Recovery", "HotReset", "Compliance", "Test", "12", "13", "14", "Resume"
+    };
+    for (Host* h = g_hosts; h; h = h->next) {
+        UsbHcd* hc = h->hcd;
+        if (!hc->port_sc) continue;
+        for (uint32_t p = 0; p < hc->num_ports; ++p) {
+            uint8_t major = 0;
+            const uint32_t st = hc->port_sc(hc, static_cast<uint8_t>(p), &major);
+            add_num(out, h->number);
+            add(out, "-");
+            add_num(out, p + 1u);
+            add(out, " usb");
+            add_num(out, major);
+            add(out, (st & 1u) ? " connected " : " disconnected ");
+            add(out, states[(st >> 5) & 15u]);
+            add(out, " portsc=");
+            add_hex(out, st >> 16);
+            add_hex(out, st);
+            (void)out.push('\n');
+        }
+    }
+}
+
 // "<controller>-<port>[.<port>...] id=<id> <vendor>:<product> <speed> cfg=<n>/<count> if=<interface>:<driver>,..."
 void list_devices(usr::Vec<char>& out) {
     for (const Device* d = g_devices; d; d = d->next) {
@@ -385,15 +443,50 @@ void list_devices(usr::Vec<char>& out) {
     }
 }
 
-bool lookup(const abi::IpcMsg& m, File* file) {
+bool lookup(const abi::IpcMsg& m, File* file, uint32_t* dev_id = nullptr, uint8_t* attr = nullptr) {
     const usr::IpcPathView path(g_ring, m);
     if (!path.ok()) return false;
     const char* p = path.data();
     size_t n = path.len();
     while (n && *p == '/') ++p, --n;
+    while (n && p[n - 1] == '/') --n;
     auto is = [&](const char* s) { return n == usr::cstr_len(s) && __builtin_memcmp(p, s, n) == 0; };
+    if (g_bus_ep >= 0 && static_cast<int32_t>(m.reserved & 0xFFFFu) == g_bus_ep) {
+        if (!n || is(".")) { *file = File::kBusDir; return true; }
+        size_t slash = 0;
+        while (slash < n && p[slash] != '/') ++slash;
+        const char* dname = p;
+        const size_t dlen = slash;
+        const char* aname = (slash < n) ? (p + slash + 1) : nullptr;
+        const size_t alen = (slash < n) ? (n - slash - 1) : 0;
+        const Device* found = nullptr;
+        for (const Device* d = g_devices; d; d = d->next) {
+            usr::Vec<char> dp;
+            add_path(dp, d);
+            if (dp.size() == dlen && __builtin_memcmp(dp.data(), dname, dlen) == 0) { found = d; break; }
+        }
+        if (!found) return false;
+        if (dev_id) *dev_id = found->id;
+        if (!aname || alen == 0) { *file = File::kBusDevDir; return true; }
+        auto ais = [&](const char* s) { return alen == usr::cstr_len(s) && __builtin_memcmp(aname, s, alen) == 0; };
+        uint8_t a = 0;
+        if (ais("vendor")) a = 1;
+        else if (ais("product")) a = 2;
+        else if (ais("class")) a = 3;
+        else if (ais("subclass")) a = 4;
+        else if (ais("protocol")) a = 5;
+        else if (ais("speed")) a = 6;
+        else if (ais("address")) a = 7;
+        else if (ais("port")) a = 8;
+        else if (ais("interfaces")) a = 9;
+        else return false;
+        if (attr) *attr = a;
+        *file = File::kBusAttr;
+        return true;
+    }
     if (!n || is(".")) *file = File::kDir;
     else if (is("devices")) *file = File::kList;
+    else if (is("ports")) *file = File::kPorts;
     else if (is("ctl")) *file = File::kCtl;
     else return false;
     return true;
@@ -406,13 +499,17 @@ Session* find_session(uint32_t id) {
 
 int32_t open_file(const abi::IpcMsg& m) {
     File file;
-    if (!lookup(m, &file)) return abi::kErrNoEnt;
+    uint32_t dev_id = 0;
+    uint8_t attr = 0;
+    if (!lookup(m, &file, &dev_id, &attr)) return abi::kErrNoEnt;
     if (file == File::kCtl && m.client_uid) return abi::kErrPerm;
     Session* s = usr::make<Session>();
     if (!s) return abi::kErrNoMem;
     s->id = g_next_session++;
     s->task = m.client_id;
     s->file = file;
+    s->dev_id = dev_id;
+    s->attr = attr;
     s->next = g_sessions;
     g_sessions = s;
     return static_cast<int32_t>(s->id);
@@ -435,7 +532,10 @@ int32_t handle(const abi::IpcMsg& m) {
     if (op == abi::OpCode::kOpen) return open_file(m);
     if (op == abi::OpCode::kStat) {
         File file;
-        return lookup(m, &file) ? (file == File::kDir ? 2 : 4) << 28 : static_cast<int32_t>(abi::kErrNoEnt);
+        if (!lookup(m, &file)) return abi::kErrNoEnt;
+        const uint32_t skind = (file == File::kDir || file == File::kBusDir || file == File::kBusDevDir) ? 2u
+                             : (file == File::kBusAttr) ? 1u : 4u;
+        return static_cast<int32_t>(skind << 28);
     }
     Session* s = find_session(m.fid);
     if (!s) return abi::kErrBadFd;
@@ -463,8 +563,57 @@ int32_t handle(const abi::IpcMsg& m) {
     int32_t n = abi::kErrInval;
     if (e && m.shm_offset <= e->size && m.len <= e->size - m.shm_offset) {
         usr::Vec<char> text;
-        if (s->file == File::kDir) add(text, "ctl\ndevices\n");
-        else list_devices(text);
+        if (s->file == File::kDir) {
+            add(text, "ctl");
+            (void)text.push('\0');
+            add(text, "devices");
+            (void)text.push('\0');
+            add(text, "ports");
+        } else if (s->file == File::kPorts) {
+            list_ports(text);
+        } else if (s->file == File::kList) {
+            list_devices(text);
+        } else if (s->file == File::kBusDir) {
+            for (const Device* d = g_devices; d; d = d->next) {
+                if (text.size()) (void)text.push('\0');
+                add_path(text, d);
+                (void)text.push('/');
+            }
+        } else if (s->file == File::kBusDevDir) {
+            static constexpr const char* kAttrs[] = {
+                "vendor", "product", "class", "subclass", "protocol", "speed", "address", "port", "interfaces"
+            };
+            for (size_t i = 0; i < sizeof(kAttrs) / sizeof(kAttrs[0]); ++i) {
+                if (i) (void)text.push('\0');
+                add(text, kAttrs[i]);
+            }
+        } else if (s->file == File::kBusAttr) {
+            if (const Device* d = device_find(s->dev_id)) {
+                auto add_hex2 = [&](uint8_t v) {
+                    static constexpr char kH[] = "0123456789abcdef";
+                    add(text, "0x");
+                    (void)text.push(kH[(v >> 4) & 0xFu]);
+                    (void)text.push(kH[v & 0xFu]);
+                };
+                if (s->attr == 1) { add(text, "0x"); add_hex(text, d->dev.vendor); (void)text.push('\n'); }
+                else if (s->attr == 2) { add(text, "0x"); add_hex(text, d->dev.product); (void)text.push('\n'); }
+                else if (s->attr == 3) { add_hex2(d->desc[4]); (void)text.push('\n'); }
+                else if (s->attr == 4) { add_hex2(d->desc[5]); (void)text.push('\n'); }
+                else if (s->attr == 5) { add_hex2(d->desc[6]); (void)text.push('\n'); }
+                else if (s->attr == 6) { add(text, kSpeeds[static_cast<uint8_t>(d->dev.speed)]); (void)text.push('\n'); }
+                else if (s->attr == 7) { add_num(text, d->dev.addr); (void)text.push('\n'); }
+                else if (s->attr == 8) { add_num(text, d->port + 1u); (void)text.push('\n'); }
+                else if (s->attr == 9) {
+                    each_default_interface(d, [&](uint8_t iface, uint8_t cls, uint8_t sub) {
+                        add(text, "iface");
+                        add_num(text, iface);
+                        (void)text.push('=');
+                        add_hex(text, (cls << 8) | sub);
+                        (void)text.push('\n');
+                    });
+                }
+            }
+        }
         n = static_cast<int32_t>(usr::read_slice(text.data(), text.size(), m.file_offset, base + m.shm_offset, m.len));
     }
     (void)g_shm.unmap(g_ring, m.shm_id);
@@ -506,10 +655,13 @@ int32_t receive(const abi::Sqe& recv) {
     return r;
 }
 
-[[noreturn]] void serve() {
+[[noreturn]] void serve(uint32_t pid) {
     (void)usr::take_stop_requests(g_ring);
     uint32_t checked = now_ms();
     bool look = true;
+    bool watch_pci = true;
+    uint32_t scanned = checked;
+    constexpr uint32_t kScanMs = 1000;
     abi::IpcMsg msg;
     bool has_reply = false;
     uint32_t reply_id = 0;
@@ -522,6 +674,11 @@ int32_t receive(const abi::Sqe& recv) {
         g_progress = false;
         (void)service_all();
         uint32_t now = now_ms();
+        if (watch_pci && now - scanned >= kScanMs) {
+            watch_pci = hosts_rescan(pid);
+            scanned = now = now_ms();
+            look = true;
+        }
         bool polled = false, unsure = false, announced = true;
         for (const Host* h = g_hosts; h; h = h->next) {
             const bool active = pending(h);
@@ -529,7 +686,7 @@ int32_t receive(const abi::Sqe& recv) {
             unsure |= active && !h->irq_seen;
             announced &= h->irq_seen && h->hcd->announces;
         }
-        const uint32_t every = announced ? kCheckAnnouncedMs : kCheckMs;
+        const uint32_t every = announced ? (watch_pci ? kScanMs : kCheckAnnouncedMs) : kCheckMs;
         look |= hosts_changed();
         if (look || now - checked >= every) {
             look = false;
@@ -548,7 +705,7 @@ int32_t receive(const abi::Sqe& recv) {
             look = hosts_changed();
             blocking = !service_all() && !look;
             if (blocking) {
-                const uint32_t check = every - (now - checked), wait = polled || unsure ? kPollMs : check;
+                const uint32_t check = every - (now - checked), wait = until_due(polled || unsure ? kPollMs : check);
                 bool irq = false;
                 for (const Host* h = g_hosts; h; h = h->next) irq |= h->hcd->irq_id != 0u;
                 recv.op_flags = abi::kIpcRecvTimeout | (irq ? abi::kIpcRecvWakeIrq : 0u);
@@ -617,6 +774,34 @@ void device_pipes_gone(Device* d) {
     }
 }
 
+void probe_dwc3_hosts() {
+    bool added = false;
+    usr::for_each_platform_dev(g_ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
+        UsbHcd* hcd = probe_dwc3_mmio(g_ring, info);
+        if (!hcd) return true;
+        Host* h = usr::make<Host>();
+        if (!h || !h->connected.resize(hcd->num_ports)) {
+            hcd->stop(hcd);
+            usr::destroy(h);
+            return true;
+        }
+        for (uint8_t& c : h->connected) c = 0u;
+        h->hcd = hcd;
+        if (hcd->irq_enable && info.irq) (void)hcd->irq_enable(hcd, info.irq);
+        Host** end = &g_hosts;
+        while (*end) {
+            h->number = (*end)->number + 1u;
+            end = &(*end)->next;
+        }
+        *end = h;
+        usr::KlogLine(g_ring).s("usb ").u(h->number).s(": ").s(hcd->name).s(" at platform DWC3")
+            .s(", ports ").u(hcd->num_ports).s(hcd->irq_id ? ", irq " : ", polled, irq ").u(info.irq);
+        added = true;
+        return true;
+    }, abi::kPlatformAppleDwc3);
+    if (added) usb_sleep_ms(g_ring, 100u);
+}
+
 } // namespace usb
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
@@ -628,9 +813,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     if (g_time_fd >= 0) {
         usb_wait_hook = wait_hook;
         hosts_init(static_cast<uint32_t>(task_id));
+        probe_dwc3_hosts();
         hosts_check(); // clients find the devices that were there at boot
+        static constexpr char kBusPath[] = "/dev/bus/usb";
         if (usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
-                                                 abi::kServePrefix, 0)) >= 0) serve();
+                                                 abi::kServePrefix, 0)) >= 0) {
+            g_bus_ep = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBusPath),
+                                                            sizeof(kBusPath) - 1, abi::kServePrefix, 0));
+            serve(static_cast<uint32_t>(task_id));
+        }
     }
     usr::exit(g_ring, 1);
 }

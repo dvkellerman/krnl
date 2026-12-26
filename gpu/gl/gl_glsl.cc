@@ -195,7 +195,6 @@ void pipe_shader_destroy(uint32_t id) {
 }
 
 void release_link(ProgObj& p) {
-    flush_tris();
     // Cached commands may name the program's shaders and samplers; its address may be reused
     state_changed(kSgAll);
     p.sg_stale = kSgAll;
@@ -248,6 +247,9 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.cs_id);
     p.cs_id = 0;
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
+    pipe_shader_destroy(p.vs_full_id), pipe_shader_destroy(p.vs_full_raw_id);
+    for (uint32_t& id : p.vs_full_clip_id) pipe_shader_destroy(id), id = 0;
+    p.vs_full_id = p.vs_full_raw_id = 0;
     p.vs_id = p.fs_id = p.gs_id = p.tc_id = p.te_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = p.views = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
@@ -310,7 +312,7 @@ bool str_eq(const char* a, size_t n, const char* b) {
 
 // "gl_LightSource[3].diffuse" -> kind of "LightSource.diffuse", index 3
 bool parse_builtin(const char* name, uint16_t& kind, uint16_t& index) {
-    if (name[0] != 'g' || name[1] != 'l' || name[2] != '_') return false;
+    if (!usr::starts_with(name, "gl_")) return false;
     char key[64];
     size_t n = 0;
     index = 0;
@@ -800,17 +802,23 @@ bool lower_position_clip(gpu::shader::Module& m, uint32_t slot) {
     return !m.failed() && S::validate(m);
 }
 
-// Last vertex stage of program p for the current user clip planes and vertex colour clamping
-uint32_t vs_variant_id(ProgObj& p) {
+// Last vertex stage of program p for the current user clip planes and vertex colour clamping; full: the vertex
+// stage with every output (prg.vs_full) for the raster position
+uint32_t vs_variant_id(ProgObj& p, bool full) {
     const GlContext& g = ctx();
-    const uint32_t s = p.prg.last(), base = stage_id(p, s);
-    const gpu::shader::Module& last = p.prg.stage(s);
+    const bool fv = full && !p.prg.vs_full.code.empty(); // only kept when the vertex stage is the last
+    if (fv && !p.vs_full_id && !(p.vs_full_id = create_vertex_shader(p.prg.vs_full, true)))
+        return set_err(GL_OUT_OF_MEMORY), stage_id(p, p.prg.last());
+    const uint32_t s = p.prg.last(), base = fv ? p.vs_full_id : stage_id(p, s);
+    const gpu::shader::Module& last = fv ? p.prg.vs_full : p.prg.stage(s);
+    uint32_t(&clip_id)[2] = fv ? p.vs_full_clip_id : p.vs_clip_id;
+    uint32_t& raw_id = fv ? p.vs_full_raw_id : p.vs_raw_id;
     const bool clamp = vertex_clamp(g);
     // Integer capable devices have the constants to spare; before GLSL 1.30 this clipping is undefined
     if (g.clip_plane_mask && p.own_vs && S()->opt.max_version >= 130 &&
         !(p.prg.flags & (sl::kPrgClipVertex | sl::kPrgClipDistance))) {
         const uint32_t slot = static_cast<uint32_t>(p.prg.defaults[s].size() / 4u); // after the stage's uniforms
-        uint32_t& id = p.vs_clip_id[clamp];
+        uint32_t& id = clip_id[clamp];
         if (!id) id = create_edited_shader(last, base, [&](gpu::shader::Module& m) {
             return lower_position_clip(m, slot) && (!clamp || lower_color_clamp(m) || true); // it may write no colour
         });
@@ -828,14 +836,14 @@ uint32_t vs_variant_id(ProgObj& p) {
         }
     }
     if (clamp) return base;
-    if (!p.vs_raw_id) p.vs_raw_id = create_vertex_shader(last, false);
-    return p.vs_raw_id ? p.vs_raw_id : base;
+    if (!raw_id) raw_id = create_vertex_shader(last, false);
+    return raw_id ? raw_id : base;
 }
 
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
 // colour output 0 against word ref of constant buffer 0, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp) {
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp, uint32_t abits) {
     namespace S = gpu::shader;
     uint32_t o = 0;
     while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
@@ -853,7 +861,16 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool 
             out.emit(S::Op::kKill);
         } else {
             // With fragment clamping the test sees the clamped colour (GL 3.0 section 3.8)
-            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp;
+            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp || (abits && !(abits & kAlphaSnorm));
+            if (abits) { // fixed-point buffers compare the alpha rounded to the buffer's representation (compatibility 17.3.2)
+                if (abits & kAlphaSnorm) {
+                    out.emit(S::Op::kMax, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(out.imm_f(-1.0f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+                    out.emit(S::Op::kMin, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(out.imm_f(1.0f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+                }
+                const uint32_t k = out.imm_f(alpha_steps(abits), 0.5f, 0.0f, 0.0f);
+                out.emit(S::Op::kMad, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(k, S::swz_rep(0)), S::msrc(k, S::swz_rep(1)));
+                out.emit(S::Op::kFloor, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)));
+            }
             out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(static_cast<uint8_t>(ref % 4u))));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
@@ -1067,7 +1084,6 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     for (uint32_t i = 0; i < p.block_bind.size(); ++i)
         if (p.prg.blocks[i].binding != sl::kNoSlot) p.block_bind[i] = p.prg.blocks[i].binding;
     p.clash = -1;
-    flush_tris();
     if (!create_stages(p) || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
         return void(log_no_memory(p.log));
@@ -1466,6 +1482,64 @@ uint32_t mirror(uint32_t id, size_t at, size_t n) {
 }
 
 
+static bool allocate_stream(GlslState* st, uint32_t sz, bool shared_only) {
+    uint32_t h = 0, shm_id = 0;
+    uint8_t* cpu = nullptr;
+    if (ctx().caps & abi::kDrmCapShmBuffer) {
+        abi::DrmReq r{};
+        r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm;
+        r.width = sz;
+        abi::DrmResp resp{};
+        h = gem_create(r, &resp);
+        if (h && resp.shm_id) {
+            cpu = shm_buf_map(resp.shm_id, sz);
+            if (cpu) shm_id = resp.shm_id;
+        }
+    }
+    if (shared_only && !cpu) {
+        gem_close(h);
+        return false;
+    }
+    if (!h) h = gem_buffer(sz);
+    if (!h) return false;
+    if (st->stream_shm_id) {
+        flush_cs();
+        if (!hw_fixed(ctx())) sync_finish();
+        shm_buf_unmap(st->stream_shm_id);
+    }
+    gem_close(st->stream_h);
+    // GEM creation has drained the command stream. Grow only for inline
+    // uploads on buffered displays. On failure the old window stays valid.
+    const GlContext& g = ctx();
+    if (!cpu && (g.spare_bo || g.deferred_mailbox) && inline_arrays(g))
+        (void)shm_reserve(kStreamWindow);
+    st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0, st->stream_slice = 0;
+    for (bool& f : st->stream_fenced) f = false;
+    st->stream_shm_id = shm_id, st->stream_cpu = cpu;
+    return true;
+}
+
+// A freshly replaced stream buffer can use the same fenced slices as client
+// arrays. Leave the mirror dirty for later reads through other bindings.
+bool stream_input(uint32_t id, uint64_t bytes) {
+    const GlContext& g = ctx();
+    constexpr uint32_t caps = abi::kDrmCapShmBuffer | abi::kDrmCapBufferedFlip;
+    if ((g.caps & caps) != caps || bytes > (256u << 10) || hw_fixed(g)) return false;
+    const GlBuffer* b = find_buf(g, id);
+    if (!b || b->usage != GL_STREAM_DRAW || b->mapped) return false;
+    GlslState* st = S();
+    const Mirror* m = st->mirrors.find(id);
+    if (!m || !m->dirty || m->gpu) return false;
+    // Frequent wraps stall on slice fences. Try a larger shared ring once,
+    // retaining the existing stream and direct bindings on allocation failure.
+    constexpr uint32_t size = 16u << 20;
+    if (!st->stream_draw_tried && st->stream_bytes < size) {
+        st->stream_draw_tried = true;
+        allocate_stream(st, size, true);
+    }
+    return st->stream_cpu && st->stream_bytes >= size;
+}
+
 // Space for one draw's streamed data; the buffer holds at least two draws so wrapping never overwrites
 // data of the draw being assembled.
 bool stream_reserve(uint32_t bytes) {
@@ -1473,30 +1547,7 @@ bool stream_reserve(uint32_t bytes) {
     if (2u * bytes > st->stream_bytes) {
         uint32_t sz = st->stream_bytes ? st->stream_bytes : 1u << 20;
         while (sz < 2u * bytes) sz *= 2u;
-        uint32_t h = 0, shm_id = 0;
-        uint8_t* cpu = nullptr;
-        if (ctx().caps & abi::kDrmCapShmBuffer) {
-            abi::DrmReq r{};
-            r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm;
-            r.width = sz;
-            abi::DrmResp resp{};
-            h = gem_create(r, &resp);
-            if (h && resp.shm_id) {
-                cpu = shm_buf_map(resp.shm_id, sz);
-                if (cpu) shm_id = resp.shm_id;
-            }
-        }
-        if (!h) h = gem_buffer(sz);
-        if (!h) return false;
-        if (st->stream_shm_id) {
-            flush_cs();
-            if (!hw_fixed(ctx())) sync_finish();
-            shm_buf_unmap(st->stream_shm_id);
-        }
-        gem_close(st->stream_h);
-        st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0, st->stream_slice = 0;
-        for (bool& f : st->stream_fenced) f = false;
-        st->stream_shm_id = shm_id, st->stream_cpu = cpu;
+        if (!allocate_stream(st, sz, false)) return false;
     }
     const bool sliced = st->stream_cpu != nullptr && !hw_fixed(ctx()) && st->stream_bytes >= kStreamSlices * 4096u;
     const uint32_t slice_sz = sliced ? (st->stream_bytes / kStreamSlices) : 0u;

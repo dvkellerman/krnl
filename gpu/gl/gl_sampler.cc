@@ -50,10 +50,8 @@ void sampler_set(GLuint name, GLenum pname, const float* v) {
     bool ok = true;
     sampling_set(next, pname, v, false, ok);
     if (!ok) return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgTexObj);
     static_cast<GlSampling&>(*s) = next;
-    ctx().state_dirty = true;
 }
 
 // Calls without a mapping to normalized values: border colours of integer textures
@@ -171,7 +169,7 @@ bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& 
     case GL_TEXTURE_COMPARE_MODE: if ((ok = e == GL_NONE || e == GL_COMPARE_R_TO_TEXTURE)) s.compare_mode = e; return true;
     case GL_TEXTURE_COMPARE_FUNC: if ((ok = e >= GL_NEVER && e <= GL_ALWAYS)) s.compare_func = e; return true;
     case GL_TEXTURE_SRGB_DECODE_EXT:
-        if ((ok = srgb_ok() && (e == GL_DECODE_EXT || e == GL_SKIP_DECODE_EXT))) s.srgb_decode = e;
+        if ((ok = srgb_tex_ok() && (e == GL_DECODE_EXT || e == GL_SKIP_DECODE_EXT))) s.srgb_decode = e;
         return true;
     default: return false;
     }
@@ -191,7 +189,7 @@ uint32_t sampling_get(const GlSampling& s, GLenum pname, float* v) {
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: return max_aniso() ? put(s.max_aniso) : 0u;
     case GL_TEXTURE_COMPARE_MODE: return put(s.compare_mode);
     case GL_TEXTURE_COMPARE_FUNC: return put(s.compare_func);
-    case GL_TEXTURE_SRGB_DECODE_EXT: return srgb_ok() ? put(s.srgb_decode) : 0u;
+    case GL_TEXTURE_SRGB_DECODE_EXT: return srgb_tex_ok() ? put(s.srgb_decode) : 0u;
     case GL_TEXTURE_BORDER_COLOR:
         for (int i = 0; i < 4; ++i) {
             const float c = s.border[i];
@@ -226,7 +224,6 @@ void glDeleteSamplers(GLsizei count, const GLuint* samplers) {
     if (begin_reject()) return;
     if (count < 0) return set_err(GL_INVALID_VALUE);
     GlContext& g = ctx();
-    flush_tris();
     state_changed(kSgTexObj);
     for (GLsizei i = 0; samplers && i < count; ++i) {
         GlSampler* s = find_sampler(samplers[i]);
@@ -236,7 +233,6 @@ void glDeleteSamplers(GLsizei count, const GLuint* samplers) {
         label_drop(GL_SAMPLER, samplers[i]);
         *s = GlSampler{};
     }
-    g.state_dirty = true;
 }
 
 GLboolean glIsSampler(GLuint sampler) {
@@ -249,10 +245,8 @@ void glBindSampler(GLuint unit, GLuint sampler) {
     if (begin_reject()) return;
     if (unit >= image_units()) return set_err(GL_INVALID_VALUE);
     if (sampler && !find_sampler(sampler)) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
     state_changed(kSgTexObj);
     ctx().tex_units[unit].sampler = sampler;
-    ctx().state_dirty = true;
 }
 
 void glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {

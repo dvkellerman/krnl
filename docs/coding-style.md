@@ -30,6 +30,11 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
 - **Process-local data and IPC between tasks on the same machine use native order**; anything that leaves the machine or persists should have a fixed order.
 - **Verification**: all eight architectures should build with zero warnings, checked in turn and not for each change (see Git Workflow); host tests and tools should avoid byte-order assumptions so they can also run on a big-endian host or emulator.
 
+## Alignment of Messages and Shared Memory
+`sparc64`, `mips` and older ARM cores trap on misaligned loads that x86 and AArch64 accept. `IpcMsg::data` starts at a
+multiple of 8, but a payload at a client-chosen offset (`shm_offset`, `cs_shm_off`, a field after a variable-length part)
+may sit anywhere: copy wider fields out with `memcpy`, or refuse misaligned offsets, instead of casting the pointer.
+
 ## Declarations & Formatting
 - **Group consecutive identical-type variable initializations on one line** when clear and readable (scalar types; avoid mixing pointer declarators like `T* a, b;` where `*` binds to the declarator):
   ```cpp
@@ -42,8 +47,11 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
   uint64_t words = 0;
   uint64_t bytes = 0;
   ```
+- **American English in API names** (maintainer, 2026-12-23): types, functions, constants, fields and options are spelled `color`, `gray`, `center`, `initialize`, not `colour`, `grey`, `centre`, `initialise`.
+- **Private members** (maintainer, 2026-12-23): where a data member needs a mark to tell it from locals, parameters and its accessor, it is a leading `_` and a lower-case letter: `_caps` with `caps()`, not `caps_`. Public fields of plain structs have none. The C++ standard reserves such names only in the global namespace, so globals and macros never start with `_`. Older code with a trailing `_` (`kern/`, `hal/`, drivers) changes when its owner works on it.
 - **Indentation**: 4 spaces, no tabs (except Makefiles).
 - **Braces & control flow**: K&R opening braces on the same line; single-line `if (...) return ...;` / `break;` / `continue;` allowed for concise guards.
+- **Kernel command line**: read it with `usr::cmdline_has()` (`user/common/cmdline.h`), not a private `/proc/cmdline` parser. Still open-coded, for their owners to move: `blk/drivers/nvme/driver.cc` (`cmdline_has_token`), `net/drivers/atl1c/driver.cc`, `net/drivers/probe.cc`.
 - **Constants & namespaces**: Prefer `constexpr` over `#define` in C++ code; keep file-local helpers in anonymous `namespace { ... }`.
 - **Zero warnings**: All 8 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `ppc64`, `mips64`, `sparc64`) must compile cleanly with `-Wall -Wextra -Werror`.
 
@@ -54,6 +62,32 @@ Decided by the maintainer on 2026-12-17, for the kernel, servers, libraries, com
 - **Where shared code lives**: `gpu/core/` for everything independent of the vendor (shader IR and its passes, formats, allocators, software paths), `gpu/drivers/common/` for what several drivers use, `gpu/drivers/<vendor>-common/` for one vendor, `user/common/` for servers. A driver's own directory only has what is specific to its hardware: registers, command and instruction encodings, limits.
 - **Move code up with its second user**: When a second driver needs something, move it to the shared place in that change and convert the first user. Differences between chips are data (tables, capabilities), not copies of functions.
 - **Shared code stays neutral**: No special cases for one vendor in it, and no sharing that makes both sides more complicated than two short versions would be.
+
+## Text Is UTF-8
+
+Decided by the maintainer on 2026-12-24: krnl is natively UTF-8 throughout, in the kernel, services, file systems, consoles, shells, libc
+and the tools of rivr. There is no locale and no other encoding to choose.
+
+- Never drop, replace or stop at bytes from 0x80 on. A filter for what a terminal or a log can show is `utf8::printable()`, not `c >= 32 && c < 127`.
+- The kernel passes names and text on as bytes. Only code that shows, edits, matches or converts text looks at characters.
+- `include/abi/utf8.h` has decoder, encoder, UTF-16 and columns; use it instead of further copies. In rivr it is `std.utf8`.
+- Count characters (`?` in a pattern, `${#v}`, `wc -m`) or columns (cursor, tables, line breaks), not bytes, unless the standard says bytes.
+  A wide character takes two columns, a combining mark none; erasing takes a character with its marks (`utf8::last()`).
+- Other encodings exist only at the boundary to what defines them, and are converted there: UTF-16 of FAT, exFAT, HFS+, UDF, SMB and UEFI,
+  code page 437 (`include/abi/cp437.h`) of FAT short names and VGA text. A name that such a volume cannot hold is an error (EINVAL), not a
+  name with `?` in it. Names that HFS+ stores decomposed read composed.
+- Where a font has no glyph, U+FFFD is shown in the columns of the character.
+- Tables are generated: widths by `scripts/make-utf8-width.py`, compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.
+- Tests: `tests/utf8.cc` on the host, `scripts/test-utf8.py` in a guest. New tests of names and input include a name such as `Größe €`.
+
+## Platform Drivers per Architecture
+Decided by the maintainer on 2026-12-24.
+- **Built only on the arches of their platforms**: SoC and machine-specific display drivers and render engines (Broadcom, Allwinner, Rockchip, Mali, Adreno, Tegra, Sun FFB, NuBus, NeXT, X68030, SGI, MAGIC Station II) are compiled into gpu-srv and probed only on the architectures that have a HAL for boards with that hardware. `FB_PLATFORM_<arch>` in the Makefile names them. Each driver defines `FB_OBJS_<driver>` and its probe.cc entry: `FB_PROBE_<driver>` for a display, `X(kind,probe)`, or `FB_RENDER_<driver>` for a render engine, `X(attach,displays)`. Apple DCP and AGX only list their objects: gpu-srv main.cc probes them through weak symbols. A new board on another arch adds the driver to that arch's list.
+- **Bus drivers stay generic**: PCI drivers, virtio-gpu, bochs-vbe and boot-fb are built on every arch with the bus.
+
+## Vendor Firmware
+Decided by the maintainer on 2026-12-26.
+- **Redistributable vendor firmware is welcome in-tree**: Keeping vendor firmware binaries alongside their redistribution `LICENSE`/`LICENCE` file under `lib/firmware/` (installed into root/ext2/NFS images or bundled for boot when a driver requires firmware before storage is mounted) is permitted for this project so supported hardware works out of the box.
 
 ## Memory, Buffers & Dynamic Scaling
 - **Avoid statically sized buffers**: Do not bake large fixed-size arrays (e.g. static `.bss` ring buffers, socket/RPC buffers, caches, or formatted-string scratch buffers) into the kernel, servers, or drivers.
@@ -75,11 +109,24 @@ Decided by the maintainer on 2026-12-17, for GPU drivers and all others.
 - **Measure first**: Before a larger emulation, a small probe on the real hardware shows that the idea works and what it costs. Normal paths must not get slower; only the cases that need the emulation pay for it.
 - **Offer it only when it works**: An extension or capability is reported when all of its functions and limits work. Where it goes beyond the version that a specification asks for, the driver's document says so.
 
+## Standards Conformance
+Decided by the maintainer on 2026-12-23, for libGL, libvk, the shader compilers, gpu-srv, the drivers and every other implementation of a published specification (POSIX, network protocols, file systems, buses).
+- **Follow the specification wherever that performs well**: Results should be what the specification defines, including the rarely used paths (feedback, selection, raster position, edge cases of formats and rounding). Cite the section in the code where the behaviour is not obvious.
+- **Performance is the only reason to deviate**: A deviation is acceptable only where the conformant way would cost noticeably on a common path, and only within what the specification leaves open or what real applications do not observe. Write down each deviation, its reason and what it costs to fix, in the component's document.
+- **Rare paths have no excuse**: Paths that are not performance critical (state queries, feedback, error checks) are always conformant; there is no "close enough" there.
+- **Early fixed-function cards prefer speed** (maintainer, 2026-12-24): Where an early-generation fixed-function card cannot draw a state exactly, its driver draws the closest mode in hardware and names it; exact software draws of such state are opt-in (`set fixed_sw 1`, docs/gpu-3d-interface.md). Missing features of programmable cards, which would otherwise fail, still go to software.
+- **Tests check the specification, not the implementation**: Expected values come from the specification or a reference, not from what the code happens to produce.
+
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
-- **Verify, merge to `main`, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, merge into `main` once verified, and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
+- **Verify, rebase onto `main`, fast-forward, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, rebase onto `main` once verified, fast-forward `main` (`git merge --ff-only <topic>`), and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.
+- **Rebase branches onto `main` for a linear history** (maintainer, 2026-12-23): Keep `main` linear—always rebase topic branches onto `main` (`git rebase main`) and fast-forward `main` (`git merge --ff-only <topic>`) rather than back-merging `main` into topic branches (`git merge main`) or creating unnecessary merge commits. Do not leave `Merge branch 'main' into <topic>` commits in history; if a multi-commit series is merged with `--no-ff`, rebase it onto `main` first so it sits cleanly on top of `main`.
 - **Merge fixes for vital regressions at once** (maintainer, 2026-12-17): A fix for a broken boot, network, disk, `sync` or build goes into `main` as soon as it works in one relevant test, on its own and before the rest of the branch, so that nobody spends time and tokens on finding the same fault again. Further tests follow on `main`. Look at the latest commits of `main` before you search for a regression, and tell the other agents about the fix.
 - **Run only tests that cover the change**: Compute is scarce and shared by all agents. Run the affected test on one architecture, others only for code that depends on them, and never repeat a passed run on the same code. The whole suite is for large changes to the kernel, libc or HAL.
-- **Two architectures at most for GPU work**: Build and test changes for modern, current and last generation GPUs on `x86_64` and at most one other architecture. Take a different RISC in turn (`ppc64`, `riscv64`, `aarch64`, then the others), so that all get covered over time. Do not build or test all of them for each change.
-- **No whole suite for minor merges without conflicts**: When `main` moved after the branch was tested, rebase or merge, build, and merge into `main`. Repeat tests only after conflicts or when both sides changed the same code, and then only those that cover it.
+- **Two architectures at most, the second in turn** (maintainer, 2026-12-23): Build and test a change on `x86_64` and at most one other architecture, never on all of them. The number of commits, counted after your own, chooses it, so that everybody takes turns without keeping a list and all get covered over time:
+
+      set -- riscv64 x86 aarch64 ppc64 mips64 ppc sparc64; shift $(($(git rev-list --count HEAD) % 7)); echo $1
+
+  Take another one only if the change concerns it, for instance `x86` (i586) for shared GPU code with 64-bit atomics or `__int128`.
+- **No whole suite for minor rebases without conflicts**: When `main` moved after the branch was tested, rebase onto `main` (`git rebase main`), build, and fast-forward `main` (`git merge --ff-only <topic>`). Repeat tests only after conflicts or when both sides changed the same code, and then only those that cover it.
 - **No local handover or session notes in git**: Never commit local handover files, session summaries, or scratch notes (e.g., `docs/RDNA.md`, `docs/MGA.md`, temporary test logs, or WIP patch dumps) to git or push them upstream. Keep them local and untracked (or under `tmp/`); only commit permanent technical documentation (architecture, register/hardware references, design specs, and test procedures).

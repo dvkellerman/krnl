@@ -35,10 +35,12 @@ struct Kernel {
     std::map<uint32_t, std::vector<uint8_t>> shm;
     std::map<uint32_t, uint32_t> granted; // objects of the server: the client that may map them
     uint32_t next_shm = 5000;
+    uint64_t shm_max_addr = 0; // the highest page end that the last kShmCreate asked for
     std::map<std::string, uint32_t> endpoints;
     uint32_t next_req = 1;
     std::string log;            // /dev/cons
     uint32_t polls = 0;         // receives that did not wait
+    bool hold_poll = false;     // the next of them waits for a request: one posted during a turn arrives right after it
     std::vector<uint32_t> order; // clients in the order their requests were answered
     std::map<uint32_t, uint32_t> files; // /dev/dri/card0 of each process when post() names no file
     std::vector<uint32_t> shm_unmapped; // objects the server unmapped, in order
@@ -59,7 +61,8 @@ struct Kernel {
         case abi::OpCode::kIpcRecv: {
             if (s.op_flags & abi::kIpcRecvNoWait) {
                 ++polls;
-                if (queue.empty()) return abi::kErrAgain;
+                if (hold_poll) hold_poll = false, wake.wait(lock, [&] { return !queue.empty(); });
+                else if (queue.empty()) return abi::kErrAgain;
             }
             if (s.op_flags & abi::kIpcRecvTimeout) {
                 if (!wake.wait_for(lock, std::chrono::milliseconds(s.aux[1]), [&] { return !queue.empty(); })) return abi::kErrAgain;
@@ -89,7 +92,7 @@ struct Kernel {
             return 0;
         }
         case abi::OpCode::kShmCreate:
-            shm[next_shm].resize((size_t{s.len} + 4095) & ~size_t{4095}), granted[next_shm] = s.handle;
+            shm[next_shm].resize((size_t{s.len} + 4095) & ~size_t{4095}), granted[next_shm] = s.handle, shm_max_addr = s.aux[2];
             return static_cast<int32_t>(next_shm++);
         case abi::OpCode::kShmUnmap: return shm_unmapped.push_back(s.handle), granted.erase(s.handle) ? shm.erase(s.handle), 0 : 0;
         case abi::OpCode::kDmaAlloc: { // pages at the addresses of the host

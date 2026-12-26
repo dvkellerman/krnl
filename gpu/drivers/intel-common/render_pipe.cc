@@ -112,8 +112,9 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatTexRgtc | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     if (hw.samples > 1) c.features |= abi::kPipeFeatTexMs;
-    c.features2 |= abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
+    c.features2 |= abi::kPipeFeat2SrgbRender | abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
                    abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     if (hw.sample_shading) c.features2 |= abi::kPipeFeat2SampleShading;
     if (hw.double_fma) c.features2 |= abi::kPipeFeat2DoubleFma;
@@ -133,7 +134,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
         c.max_tess_vec4s = eu::kMaxAttrs, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     }
     if (hw.storage_range) c.max_gfx_storage_bufs = P::kMaxGfxStorageBufs, c.max_storage_range = hw.storage_range;
-    if (hw.gfx_stores) c.features2 |= abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores, c.max_gfx_images = P::kMaxGfxImages;
+    if (hw.gfx_stores) c.features2 |= abi::kPipeFeat2FragmentStores, c.max_gfx_images = P::kMaxGfxImages;
+    if (hw.gfx_stores) c.features2 |= hw.vertex_storage ? abi::kPipeFeat2VertexStores : abi::kPipeFeat2FragmentStorage;
     if (hw.stream_out) c.features |= abi::kPipeFeatStreamOut;
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
@@ -154,22 +156,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
-uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
-    if (f == abi::PipeFmt::kS8Uint) return hw_caps(dev(self)).stencil_views ? abi::kFmtCapTexture : 0u;
-    uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
-    if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
-    const P::FmtInfo& i = P::fmt_info(f);
-    const bool bptc = f >= abi::PipeFmt::kBc6hUfloat && f <= abi::PipeFmt::kBc7Srgb;
-    const bool etc2 = f >= abi::PipeFmt::kEtc2Rgb8Unorm && f <= abi::PipeFmt::kEacRg11Snorm;
-    const bool tex = fmt_tex(f) != kNoSurfaceFormat && (!bptc || hw_caps(dev(self)).bptc) && (!etc2 || hw_caps(dev(self)).etc2);
-    const bool zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
-    if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
-    if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
-    if (!zs && !fmt_render(f)) return c;
-    const HwCaps& hw = hw_caps(dev(self));
-    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
-    return c | (zs || integer ? 0u : abi::kFmtCapBlend);
-}
+uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) { return fmt_caps(hw_caps(dev(self)), f); }
 
 // Program for a key, the bound images or streams and, when linked, outputs of the stage before in this order; compiled on
 // first use
@@ -204,7 +191,10 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     if (ok && key.borders) ok = S::int_tex_borders(*from, key.border, eu::kMaxTexUnits, bordered), from = &bordered;
     if (ok && key.pass) ok = eu::stream_pass(*from, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m), from = &m;
     if (ok && key.own_depth) ok = S::write_own_depth(*from, m), from = &m;
-    if (ok && key.tests.on) ok = S::test_fragments(*from, key.tests, m), from = &m;
+    if (ok && key.tests.on) {
+        ok = S::test_fragments(*from, key.tests, m), from = &m;
+        if (hw_caps(d).late_sample_count && key.tests.count) m.early_depth = true;
+    }
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
     o.pull_bufs = key.pull, o.prim_id_shift = key.id_shift;
@@ -315,16 +305,24 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
     return m;
 }
 
-// Gathers of integer textures whose constant one gather_surface() makes a float
-void gather_ones(const P::State& st, uint32_t stage, const eu::Program& prog, VarKey& k) {
+// Gathers of integer textures whose constant one gather_surface() makes a float. Ivy Bridge programs select the channels:
+// alpha and one become an integer one there, and gathers of green ask for blue (crocus_program.c, gather4 for RG32).
+void gather_ones(const Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, VarKey& k) {
+    constexpr uint16_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    const bool ivb = gfx_ip(d) == 700;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         const P::TexBinding& tb = st.tex[stage][u];
         if (!(prog.gather_mask >> u & 1) || !tb.bound()) continue;
-        if (tb.tex.fmt != abi::PipeFmt::kR32G32Uint && tb.tex.fmt != abi::PipeFmt::kR32G32Sint) continue;
+        const bool integer = tb.tex.fmt == abi::PipeFmt::kR32G32Uint || tb.tex.fmt == abi::PipeFmt::kR32G32Sint;
+        if (!integer && !(ivb && tb.tex.fmt == abi::PipeFmt::kR32G32Float)) continue;
+        uint16_t v = ivb && k.swizzle[u] ? k.swizzle[u] & 0xfff : kIdentity;
         for (uint32_t c = 0; c < 4; ++c) {
-            const uint8_t sel = channel_select(tb.tex.swizzle[c]);
-            if (sel == 1 || sel == 7) k.swizzle[u] |= static_cast<uint16_t>(0x1000u << c);
+            const uint8_t sel = ivb ? v >> 3 * c & 7 : channel_select(tb.tex.swizzle[c]);
+            if (!integer || (sel != 1 && sel != 7)) continue;
+            if (ivb) v = static_cast<uint16_t>((v & ~(7u << 3 * c)) | 1u << 3 * c);
+            else k.swizzle[u] |= static_cast<uint16_t>(0x1000u << c);
         }
+        if (ivb) k.swizzle[u] = (v == kIdentity ? 0 : v | eu::CgOptions::kTexSwizzle) | eu::CgOptions::kGatherBlue;
     }
 }
 
@@ -361,7 +359,7 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
     }
     for (uint32_t u = 0; !hw_caps(d).int_borders && u < eu::kMaxTexUnits; ++u)
         if (units >> u & 1 && st.tex[stage][u].bound() && int_border(st.tex[stage][u], k.border[u])) k.borders |= 1u << u;
-    gather_ones(st, stage, any, k);
+    gather_ones(d, st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
     for (const eu::PushRef& r : any.push)
@@ -737,6 +735,14 @@ static_assert(S::test_state_vec4s(abi::kPipeMaxViewports) == eu::kTestVec4s);
 // after one that discards, against the order of the API
 S::FragmentTests shader_tests(const Device& d, const P::State& st, const eu::Program& fs) {
     S::FragmentTests t;
+    // Haswell applies depth and stencil early but its counter sees the shader's discard.
+    // Count the surviving inputs before the shader instead, retaining fixed-function tests.
+    if (hw_caps(d).late_sample_count && fs.early_tests && fs.kills && st.count_samples && d.r3d->query[kCountSamples]) {
+        t.on = t.early = t.count = true;
+        t.unit = kTestUnit, t.state = eu::kDriverCb, t.first = eu::kTestState;
+        t.samples = static_cast<uint8_t>(P::target_samples(st));
+        return t;
+    }
     if (!hw_caps(d).early_rejects || !(fs.stores || fs.early_tests)) return t;
     constexpr abi::PipeCompare kAlways = abi::PipeCompare::kAlways;
     const P::DepthStencil& ds = st.ds;
@@ -837,7 +843,7 @@ bool setup_draw(Device& d, P::State& st, const P::Draw& dr, DrawSetup& s, StageB
     }
     if (st.fs && st.fs_ir) fkey.tests = shader_tests(d, st, any_program(ps(st.fs)));
     const S::FragmentTests& in_shader = fkey.tests;
-    if (in_shader.on) {
+    if (in_shader.on && !hw_caps(d).late_sample_count) {
         const uint32_t end = s.stage[1].image_end;
         eu::ImageAccess& a = images[1].access[kTestUnit];
         const bool apart = in_shader.depth_bits == 32 && has_stencil(st.zs);

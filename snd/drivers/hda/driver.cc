@@ -89,22 +89,19 @@ struct [[gnu::packed]] HdaBdlEntry {
 static_assert(sizeof(HdaBdlEntry) == 16);
 
 constexpr uint32_t kRingBytes = 64u * 1024u;
-constexpr uint32_t kMaxQueued = 40u * 1024u; // 213 ms at 48 kHz: what a program has written ahead of what is heard
-constexpr uint32_t kLead = 1024u;            // the controller may have fetched this much behind its position
-constexpr uint32_t kFillMs = 60u;            // a stream starts with this much, or this long after its first data
-constexpr uint32_t kTailMs = 20u;            // silence played before it stops
+constexpr uint32_t kLead = 1024u;    // the controller may have fetched this much behind its position
+constexpr uint32_t kBdlUnit = 128u; // alignment of a buffer
 
 struct HdaDmaMem {
     uint32_t    corb[256]; // each 128-byte aligned
     uint64_t    rirb[256];
-    HdaBdlEntry bdl[2];
-    uint8_t     pad[96];
+    HdaBdlEntry bdl[3];
+    uint8_t     pad[80];
     HdaBdlEntry capture_bdl[2];
     uint8_t     reserved[864];
     uint8_t     capture[kRingBytes];
-    uint8_t     pcm[kRingBytes];
 };
-static_assert(sizeof(HdaDmaMem) == 4096u + 2u * kRingBytes && sizeof(HdaDmaMem) <= abi::kDmaAllocMaxPages * 4096u);
+static_assert(sizeof(HdaDmaMem) == 4096u + kRingBytes && sizeof(HdaDmaMem) <= abi::kDmaAllocMaxPages * 4096u);
 
 struct HdaAmpNode {
     uint8_t nid;
@@ -138,6 +135,8 @@ struct CaptureRoute {
 
 struct HdaDev : SndDev {
     uintptr_t  mmio = 0;
+    uintptr_t dsp = 0, pp = 0;
+    bool array_running = false;
     uintptr_t  isd = 0;
     usr::Vec<CaptureRoute> routes{};
     bool recording = false, capture_overrun = false;
@@ -157,21 +156,14 @@ struct HdaDev : SndDev {
     usr::Vec<HdaOutPin> hp_pins{};  // jack-detectable headphone output pins
     usr::Vec<HdaOutPin> spk_pins{}; // internal speaker / fixed output pins
     bool shared_eapd = false;
+    bool digital_mic = false; // the 1001P records from pin 0x12 unless a microphone is plugged in
     int8_t     jack_state = -1;     // -1 = unknown, 0 = speakers, 1 = headphones
     bool       jack_dirty = false;  // unsolicited jack event seen in RIRB
     uint64_t   jack_us = 0;         // last jack-sense check timestamp
     uint32_t   rates = ~0u; // that all of them have
     uint16_t   rate_code = 0;
-    uint32_t   write_pos = 0;
-    uint32_t   played = 0; // position at the last look
-    int32_t    queued = 0; // bytes written and not played, negative: silence played since
-    uint32_t   silent = 0; // bytes of silence behind write_pos
-    uint64_t   looked_us = 0, filled_us = 0;
-    enum : uint8_t { kIdle, kFilling, kRunning } state = kIdle;
-
+    uint32_t   from = 0, ring_bytes = 0; // the offset where the controller has begun, and the size of the ring
     bool auto_jack() const { return !hp_pins.empty() && !spk_pins.empty(); }
-    uint32_t per_ms(uint32_t ms) const { return static_cast<uint32_t>(uint64_t{sample_rate} * 4u * ms / 1000u); }
-    uint32_t ms(uint32_t bytes) const { return static_cast<uint32_t>(uint64_t{bytes} * 1000u / (sample_rate * 4u)) + 1u; }
 };
 
 inline void hda_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -426,10 +418,10 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     }
     uint32_t codec = 0, board = 0;
     if (param(0u, 0x00u, codec) && hda_verb(d, cad, afg, 0xF20u, 0u, &board)) {
-        // The 1001P shares amplifier power across pins 0x14 and 0x15.
-        // Switch paths with pin control only. Turning off either EAPD
-        // also silences the other pin.
-        d->shared_eapd = codec == 0x10ec0269u && board == 0x104383ceu;
+        // Realtek pins may share the amplifier power: ALC269 of the 1001P and the Nokia Booklet 3G. The pin control alone
+        // switches paths, as Linux does (own_eapd_ctl, realtek.c).
+        d->shared_eapd = codec >> 16 == 0x10ecu;
+        d->digital_mic = codec == 0x10ec0269u && board == 0x104383ceu;
         for (const HdaAmpPins& a : kHdaAmpPins) {
             if (a.codec != codec || a.board != board >> 16) continue;
             (void)hda_verb(d, cad, afg, 0x716u, a.pins, nullptr); // used
@@ -468,7 +460,7 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
                                  hda_verb(d, cad, w.nid, 0xF09, 0, &sense) && (sense >> 31);
             if (d->routes.push(path) && d->inputs.push({w.nid, location, type == 10}) &&
                 type == 10 && (present || !d->inputs[d->input].mic ||
-                               (d->shared_eapd && !mic_plugged && w.nid == 0x12))) {
+                               (d->digital_mic && !mic_plugged && w.nid == 0x12))) {
                 d->input = static_cast<uint8_t>(d->inputs.size() - 1);
                 mic_plugged = present;
             }
@@ -537,50 +529,48 @@ bool wait_bits(abi::IoRing& ring, uintptr_t base, uintptr_t reg, uint32_t mask, 
     }
 }
 
-bool stream_stop(HdaDev* d, abi::IoRing& ring) {
-    d->state = HdaDev::kIdle;
-    w32(d->osd, kSdCtl, kSdTag);
-    return wait_bits(ring, d->osd, kSdCtl, kSdRun, 0);
+bool stream_reset(abi::IoRing& ring, uintptr_t sd) {
+    w32(sd, kSdCtl, kSdReset);
+    if (!wait_bits(ring, sd, kSdCtl, kSdReset, kSdReset)) return false;
+    w32(sd, kSdCtl, 0u);
+    return wait_bits(ring, sd, kSdCtl, kSdReset, 0);
+}
+
+void stream_set(uintptr_t sd, uint32_t tag, uint32_t format, uint32_t bytes, uint32_t entries, uint64_t bdl) {
+    hda_mb();
+    w8(sd, kSdCtl + 3u, 0x1Cu); // Clear sticky W1C BCIS/FIFOE/DESE status bits
+    w32(sd, kSdCtl, tag);
+    w32(sd, kSdCbl, bytes);
+    w16(sd, kSdLvi, static_cast<uint16_t>(entries - 1u));
+    w16(sd, kSdFmt, static_cast<uint16_t>(format));
+    w32(sd, kSdBdpl, static_cast<uint32_t>(bdl));
+    w32(sd, kSdBdpu, static_cast<uint32_t>(bdl >> 32));
 }
 
 bool prepare_dma(HdaDev* d, abi::IoRing& ring, uintptr_t sd, uint32_t tag, uint16_t rate,
                  uint8_t* samples, HdaBdlEntry* entries) {
-    w32(sd, kSdCtl, kSdReset);
-    if (!wait_bits(ring, sd, kSdCtl, kSdReset, kSdReset)) return false;
-    w32(sd, kSdCtl, 0u);
-    if (!wait_bits(ring, sd, kSdCtl, kSdReset, 0)) return false;
+    if (!stream_reset(ring, sd)) return false;
     __builtin_memset(samples, 0, kRingBytes);
     const auto pa = [&](const void* ptr) {
         return d->dma_pa + (reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(d->dma));
     };
-    const uint64_t pcm = pa(samples), bdl = pa(entries);
+    const uint64_t pcm = pa(samples);
     for (uint32_t i = 0; i < 2u; ++i)
         entries[i] = HdaBdlEntry{abi::cpu_to_le64(pcm + i * kRingBytes / 2u), abi::cpu_to_le32(kRingBytes / 2u), 0u};
-    hda_mb();
-    w8(sd, kSdCtl + 3u, 0x1Cu); // Clear sticky W1C BCIS/FIFOE/DESE status bits
-    w32(sd, kSdCtl, tag);
-    w32(sd, kSdCbl, kRingBytes);
-    w16(sd, kSdLvi, 1u);
-    w16(sd, kSdFmt, static_cast<uint16_t>(kHdaFmt16Stereo | rate));
-    w32(sd, kSdBdpl, static_cast<uint32_t>(bdl));
-    w32(sd, kSdBdpu, static_cast<uint32_t>(bdl >> 32));
-    return true;
-}
-
-bool stream_prepare(HdaDev* d, abi::IoRing& ring) {
-    if (!stream_stop(d, ring) || !prepare_dma(d, ring, d->osd, kSdTag, d->rate_code, d->dma->pcm, d->dma->bdl))
-        return false;
-    d->write_pos = d->played = 0, d->queued = 0, d->silent = kRingBytes - kLead;
+    stream_set(sd, tag, kHdaFmt16Stereo | rate, kRingBytes, 2, pa(entries));
     return true;
 }
 
 constexpr uint32_t kCaptureTag = 2u << 20;
+
+#include "dmic.h"
 
 void capture_stop(SndDev* self, abi::IoRing& ring) {
     auto* d = static_cast<HdaDev*>(self);
     d->capture_overrun = false;
     if (!d->recording) return;
     d->recording = false;
+    if (d->array_running) return sof_stop(d, ring);
     w32(d->isd, kSdCtl, kCaptureTag);
     (void)wait_bits(ring, d->isd, kSdCtl, kSdRun, 0);
     const auto& route = d->routes[d->input];
@@ -616,6 +606,10 @@ constexpr uint32_t digital_gain(uint32_t quarter_db) {
 static_assert(digital_gain(80) == 40960);
 
 bool capture_start(HdaDev* d, abi::IoRing& ring) {
+    if (d->dsp && d->inputs[d->input].pin == 0) {
+        d->gain_q12 = digital_gain(d->boost_db * 4u);
+        return sof_start(d, ring);
+    }
     if (!wait_bits(ring, d->isd, kSdCtl, kSdRun, 0) ||
         !prepare_dma(d, ring, d->isd, kCaptureTag, 0, d->dma->capture, d->dma->capture_bdl)) return false;
     const auto& route = d->routes[d->input];
@@ -666,9 +660,12 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
     if (d->recording || capture_start(d, ring)) {
         for (;;) {
             const uint64_t now = usr::clock_us(ring);
-            // At 192 bytes/ms a full lap takes 341 ms. Never return stale samples.
-            if (now - d->capture_us > 300000u || (r8(d->isd, 3) & 0x18u)) break;
-            const uint32_t pos = r32(d->isd, kSdLpib) % kRingBytes & ~3u;
+            // The DSP delivers 4 x S32, the codec 2 x S16. Avoid reading a stale lap.
+            const unsigned stride = d->array_running ? 16 : 4;
+            if (now - d->capture_us > (d->array_running ? 75000u : 300000u) || (r8(d->isd, 3) & 0x18u)) break;
+            // In decoupled mode the link position no longer follows the host DMA stream.
+            const uint32_t cursor = d->array_running ? r32(d->mmio, 0x1084) : r32(d->isd, kSdLpib);
+            const uint32_t pos = cursor % kRingBytes & ~(stride - 1u);
             if (pos != d->captured) {
                 d->unread += (pos + kRingBytes - d->captured) % kRingBytes;
                 d->captured = pos;
@@ -679,9 +676,19 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
                 const uint32_t at = (pos + kRingBytes - d->unread) % kRingBytes;
                 uint32_t n = d->unread - kLead;
                 if (n > kRingBytes - at) n = kRingBytes - at;
+                n = n / stride * 4;
                 if (n > bytes) n = static_cast<uint32_t>(bytes) & ~3u;
                 hda_mb();
-                __builtin_memcpy(out, d->dma->capture + at, n);
+                if (d->array_running) {
+                    // Use the first microphone pair for the sound server's stereo ABI.
+                    for (uint32_t i = 0; i < n; i += 4) {
+                        const auto* src = d->dma->capture + at + i * 4;
+                        abi::wr_le16(out + i, abi::rd_le32(src) >> 16);
+                        abi::wr_le16(out + i + 2, abi::rd_le32(src + 4) >> 16);
+                    }
+                } else {
+                    __builtin_memcpy(out, d->dma->capture + at, n);
+                }
                 if (d->gain_q12 != 4096) {
                     for (uint32_t i = 0; i < n; i += 2) {
                         const int16_t sample = static_cast<int16_t>(abi::rd_le16(out + i));
@@ -690,10 +697,10 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
                     }
                 }
                 d->frames_recorded += n / 4;
-                d->unread -= n;
+                d->unread -= n / 4 * stride;
                 return static_cast<int32_t>(n);
             }
-            usr::sleep_ms(ring, 1);
+            return 0; // not yet
         }
     }
     capture_stop(d, ring);
@@ -701,130 +708,55 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
     return abi::kErrIo;
 }
 
-// Takes what was played since the last look off the queue and puts silence in its place, as the controller goes round the ring
-void stream_follow(HdaDev* d, abi::IoRing& ring) {
-    const uint32_t at = r32(d->osd, kSdLpib) % kRingBytes;
-    const uint64_t now = usr::clock_us(ring), due = (now - d->looked_us) * d->sample_rate / 250000u;
-    uint64_t moved = (at + kRingBytes - d->played) % kRingBytes;
-    if (due > moved + kRingBytes / 2u) moved += (due - moved + kRingBytes / 2u) / kRingBytes * kRingBytes; // whole rounds
-    d->played = at, d->looked_us = now;
-    const int64_t queued = static_cast<int64_t>(d->queued) - static_cast<int64_t>(moved);
-    d->queued = queued < -static_cast<int64_t>(kRingBytes) ? -static_cast<int32_t>(kRingBytes) : static_cast<int32_t>(queued);
-
-    const uint32_t want = kRingBytes - kLead - static_cast<uint32_t>(d->queued > 0 ? d->queued : 0);
-    while (d->silent < want) {
-        const uint32_t from = (d->write_pos + d->silent) % kRingBytes, left = want - d->silent;
-        const uint32_t n = left < kRingBytes - from ? left : kRingBytes - from;
-        __builtin_memset(d->dma->pcm + from, 0, n);
-        d->silent += n;
-    }
-}
-
-void stream_run(HdaDev* d, abi::IoRing& ring) {
-    hda_mb();
-    d->looked_us = usr::clock_us(ring);
-    w32(d->osd, kSdCtl, kSdTag | kSdRun);
-    d->state = HdaDev::kRunning;
-}
-
-// Sleeps while bytes are played; false when the position no longer moves
-bool stream_wait(HdaDev* d, abi::IoRing& ring, uint32_t bytes) {
-    const uint32_t before = d->played;
-    for (uint32_t i = 0; i < 20u; ++i) {
-        usr::sleep_ms(ring, d->ms(bytes));
-        stream_follow(d, ring);
-        if (d->played != before) return true;
-    }
-    (void)stream_stop(d, ring);
-    return false;
-}
-
-int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
+bool hda_run(SndDev* self, abi::IoRing& ring, uint32_t, bool on) {
     auto* d = static_cast<HdaDev*>(self);
+    hda_mb();
+    w32(d->osd, kSdCtl, on ? kSdTag | kSdRun : kSdTag);
+    return wait_bits(ring, d->osd, kSdCtl, kSdRun, on ? kSdRun : 0u);
+}
+
+// The descriptors go round the ring from there: up to its end, and in two parts for at least two entries.
+bool hda_open(SndDev* self, abi::IoRing& ring, uint32_t, const PcmFormat& f, const PlayRing& mem, uint32_t& from) {
+    auto* d = static_cast<HdaDev*>(self);
+    const HdaRate* rate = nullptr;
+    for (const HdaRate& r : kHdaRates)
+        if (r.rate == f.rate && (d->rates & r.cap)) rate = &r;
+    if (!rate || f.channels != 2u || f.bits != 16u) return false;
     hda_check_jack(d, ring);
-    const uint32_t size = static_cast<uint32_t>(bytes & ~size_t{3});
-    if (!pcm || !size) return 0;
-    if (d->state == HdaDev::kIdle) {
-        if (!stream_prepare(d, ring)) return abi::kErrIo;
-        d->state = HdaDev::kFilling, d->filled_us = usr::clock_us(ring);
+    if (rate->rate != d->sample_rate) {
+        d->sample_rate = rate->rate, d->rate_code = rate->code;
+        for (size_t i = 0; i < d->dacs.size(); ++i) (void)hda_verb(d, d->cad, d->dacs[i], 0x02u, kHdaFmt16Stereo | d->rate_code, nullptr);
     }
-    const auto* src = static_cast<const uint8_t*>(pcm);
-    const int32_t scale = d->amps.size() ? 100 : d->volume * d->volume / 100;
-    for (uint32_t done = 0; done < size;) {
-        if (d->state == HdaDev::kRunning) {
-            stream_follow(d, ring);
-            if (d->queued <= 0) {
-                ++d->underruns;
-                d->write_pos = (d->played + kLead) % kRingBytes, d->queued = kLead, d->silent = kRingBytes - 2u * kLead;
-            }
-        }
-        const uint32_t room = d->queued < static_cast<int32_t>(kMaxQueued) ? kMaxQueued - static_cast<uint32_t>(d->queued) : 0u;
-        const uint32_t want = size - done < kMaxQueued / 4u ? size - done : kMaxQueued / 4u;
-        if (room < want) {
-            if (d->state == HdaDev::kFilling) stream_run(d, ring);
-            if (!stream_wait(d, ring, want - room)) return abi::kErrIo;
-            continue;
-        }
-        uint32_t n = size - done < room ? size - done : room;
-        if (n > kRingBytes - d->write_pos) n = kRingBytes - d->write_pos;
-        uint8_t* dst = d->dma->pcm + d->write_pos;
-        if (scale == 100) {
-            __builtin_memcpy(dst, src + done, n);
-        } else {
-            for (uint32_t i = 0; i < n; i += 2u) {
-                const int32_t v = static_cast<int16_t>(src[done + i] | src[done + i + 1u] << 8) * scale / 100;
-                dst[i] = static_cast<uint8_t>(v), dst[i + 1u] = static_cast<uint8_t>(v >> 8);
-            }
-        }
-        d->write_pos = (d->write_pos + n) % kRingBytes, d->queued += static_cast<int32_t>(n), done += n;
-        d->silent = d->silent > n ? d->silent - n : 0u;
+    if (!stream_reset(ring, d->osd)) return false;
+    from -= from % kBdlUnit;
+    const uint32_t half = mem.bytes / 2u / kBdlUnit * kBdlUnit;
+    uint32_t n = 0;
+    for (uint32_t at = from, left = mem.bytes; left; ++n) {
+        uint32_t part = at < half ? half - at : mem.bytes - at;
+        if (part > left) part = left;
+        d->dma->bdl[n] = HdaBdlEntry{abi::cpu_to_le64(mem.pa + at), abi::cpu_to_le32(part), 0u};
+        at = (at + part) % mem.bytes, left -= part;
     }
-    if (d->state == HdaDev::kFilling && d->queued >= static_cast<int32_t>(d->per_ms(kFillMs))) stream_run(d, ring);
-    d->frames_played += size / 4u;
-    return static_cast<int32_t>(size);
+    d->from = from, d->ring_bytes = mem.bytes;
+    stream_set(d->osd, kSdTag, kHdaFmt16Stereo | d->rate_code, mem.bytes, n, d->dma_pa + offsetof(HdaDmaMem, bdl));
+    return true;
+}
+
+uint32_t hda_position(SndDev* self, abi::IoRing&, uint32_t, uint32_t) {
+    auto* d = static_cast<HdaDev*>(self);
+    return (d->from + r32(d->osd, kSdLpib)) % d->ring_bytes;
 }
 
 uint32_t hda_poll(SndDev* self, abi::IoRing& ring) {
     auto* d = static_cast<HdaDev*>(self);
     hda_check_jack(d, ring);
     // Don't keep the mic powered if a reader leaves the descriptor idle.
-    if (d->recording && usr::clock_us(ring) - d->capture_us > 300000u) {
+    if (d->recording && usr::clock_us(ring) - d->capture_us > (d->array_running ? 75000u : 300000u)) {
         capture_stop(d, ring);
         d->capture_overrun = true;
     }
-    const uint32_t poll_ms = d->recording ? 100u : d->auto_jack() ? 500u : 0u;
-    if (d->state == HdaDev::kIdle) return poll_ms;
-    if (d->state == HdaDev::kFilling) {
-        const uint64_t us = usr::clock_us(ring) - d->filled_us;
-        if (us < kFillMs * 1000u) return kFillMs - static_cast<uint32_t>(us / 1000u);
-        stream_run(d, ring);
-    }
-    stream_follow(d, ring);
-    const int32_t left = d->queued + static_cast<int32_t>(d->per_ms(kTailMs));
-    if (left <= 0) return (void)stream_stop(d, ring), poll_ms;
-    const uint32_t play_ms = d->ms(static_cast<uint32_t>(left));
-    return (poll_ms && poll_ms < play_ms) ? poll_ms : play_ms;
-}
-
-uint32_t hda_set_rate(SndDev* self, abi::IoRing& ring, uint32_t rate) {
-    auto* d = static_cast<HdaDev*>(self);
-    const HdaRate* to = nullptr;
-    for (const HdaRate& r : kHdaRates) {
-        if ((d->rates & r.cap) && (r.rate == rate || (!to && r.cap == kRate48))) to = &r;
-        if (to && to->rate == rate) break;
-    }
-    if (to->rate == d->sample_rate) return d->sample_rate;
-    // What is queued plays at the old rate
-    if (d->state == HdaDev::kFilling) stream_run(d, ring);
-    while (d->state == HdaDev::kRunning) {
-        stream_follow(d, ring);
-        if (d->queued <= 0) (void)stream_stop(d, ring);
-        else (void)stream_wait(d, ring, static_cast<uint32_t>(d->queued));
-    }
-    d->sample_rate = to->rate, d->rate_code = to->code;
-    for (size_t i = 0; i < d->dacs.size(); ++i)
-        (void)hda_verb(d, d->cad, d->dacs[i], 0x02u, kHdaFmt16Stereo | d->rate_code, nullptr);
-    return d->sample_rate;
+    const uint32_t poll_ms = d->array_running ? 25u : d->recording ? 100u : d->auto_jack() ? 500u : 0u;
+    return poll_ms;
 }
 
 // Sizes and starts the command rings
@@ -855,6 +787,8 @@ void start_command_rings(HdaDev* d) {
     w8(d->mmio, kHdaCorbCtl, 0x02u);
     w8(d->mmio, kHdaRirbCtl, 0x02u);
 }
+
+#include "cnl.h"
 
 // nullptr when the device plays, else the reason why not
 const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -890,9 +824,12 @@ const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo
     if (usr::ring_call(ring, sqe) != 0) return "no DMA memory";
     d->dma = reinterpret_cast<HdaDmaMem*>(static_cast<uintptr_t>(va));
 
+    // The DSP loader temporarily changes PCI snooping. Finish before starting codec DMA.
+    if (pinfo.vendor == 0x8086 && pinfo.device == 0x9dc8 && !cnl_probe(d, ring, pinfo))
+        return "DSP loader could not restore DMA settings";
     start_command_rings(d);
     for (uint8_t cad = 0; cad < 15u; ++cad) {
-        if ((codecs >> cad & 1u) && hda_setup_codec(d, cad)) return stream_prepare(d, ring) ? nullptr : "stream does not reset";
+        if ((codecs >> cad & 1u) && hda_setup_codec(d, cad)) return stream_reset(ring, d->osd) ? nullptr : "stream does not reset";
     }
     return "no analog output";
 }
@@ -900,11 +837,13 @@ const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo
 } // namespace
 
 SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (abi::pci_bar_va(pinfo, 0) == 0 || pinfo.cls != abi::kPciClassMultimedia || pinfo.sub != abi::kPciSubHda) return nullptr;
+    if (abi::pci_bar_va(pinfo, 0) == 0 || !is_hda_pci(pinfo)) return nullptr;
     auto* d = usr::make<HdaDev>();
     if (!d) return nullptr;
     d->mmio = abi::pci_bar_va(pinfo, 0);
     const char* const why = hda_start(d, ring, pinfo);
+    if (!why && d->dsp && d->inputs.push({0, 0x10, true}))
+        d->input = static_cast<uint8_t>(d->inputs.size() - 1);
 
     char row[8];
     usr::pci_format_bdf(row, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func));
@@ -924,14 +863,17 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (d->auto_jack()) log.s(", auto-jack (").s(d->jack_state == 1 ? "hp" : "spk").s(")");
     d->name       = "hda";
     d->hw_present = true;
-    d->write_pcm  = hda_write_pcm;
-    d->set_volume = hda_set_volume;
+    d->streams    = 1;
+    d->dma_limit  = r16(d->mmio, kHdaGcap) & 1u ? 0 : uint64_t{1} << 32;
+    d->play_open  = hda_open;
+    d->play_run   = hda_run;
+    d->play_position = hda_position;
+    if (d->amps.size()) d->set_volume = hda_set_volume; // else the server scales the samples
     d->poll       = hda_poll;
     if (!d->inputs.empty() && !d->inputs.failed() && !d->routes.failed()) {
         d->read_pcm = capture_read;
         d->stop_capture = capture_stop;
     }
-    d->set_rate   = hda_set_rate;
     hda_boot_settings(d, ring);
     return d;
 }

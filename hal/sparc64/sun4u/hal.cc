@@ -4,19 +4,30 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "abi/platform.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/ofw_claim.h"
+#include "../../common/fdt_platform.h"
+#include "../../common/percpu.h"
+#include "../../common/report.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 #include "../../common/usercopy.h"
 
 extern "C" {
 extern char _trap_stack_top[];
+extern char _kernel_start[], _kernel_end[];
 [[noreturn]] void hal_enter_user_mode_asm(uint64_t entry, uint64_t user_sp, uint64_t arg0);
 
 // Physical address of the root page table of the loaded address space for the TLB miss handlers in trap.S, or 0.
 uint64_t g_cur_tte;
+// End of the RAM the direct map reaches, for the DTLB miss handler in trap.S.
+uint64_t g_direct_end;
+extern char hal_probe_insn[], hal_probe_fail[];
+uint64_t hal_probe_load(uint64_t va);
 }
 
 namespace {
@@ -25,7 +36,7 @@ namespace {
 constexpr uint64_t kSabrePciCfg = 0x1FE01000000ULL;
 constexpr uint64_t kSabrePciIo  = 0x1FE02000000ULL;
 constexpr uint64_t kSabrePciMem = 0x1FF00000000ULL;
-constexpr uint64_t kUartBase    = kSabrePciIo + 0x3F8ULL;
+constexpr uint64_t kUartBase    = kSabrePciIo + hw::kCom1;
 constexpr uint64_t kClockBase   = kSabrePciIo + 0x2000ULL + 0x1FF8ULL; // registers of the M48T59 on the EBus
 
 // QEMU sun4u UltraSPARC %tick frequency (~100 MHz).
@@ -35,6 +46,11 @@ constexpr uint64_t kUserVirtBase = 0x0000000010000000ULL;
 constexpr hal::IrqId kConsoleIrq = 1;
 constexpr size_t   kUserVirtSize = 1024u * 1024u * 1024u; // USER_VIRT_SHIFT in trap.S
 constexpr size_t   kPageSize     = 8192u;
+// All RAM is mapped at kDirectBase + PA, above the VA hole (DIRECT_MAP_SHIFT in trap.S).
+constexpr uintptr_t kDirectBase  = ~uintptr_t{0} << 43;
+// start.S locks 4 MiB ITLB and DTLB entries over the kernel image; the TLBs have 64 entries each (linker.ld).
+constexpr uint64_t kLockedPage   = 4u << 20;
+constexpr uint32_t kTlbEntries   = 64, kMinUnlocked = 16;
 static_assert(kUserVirtSize / kPageSize <= hal::SoftPageTable::kMaxPages);
 // AspaceIds double as 13-bit MMU contexts; context 0 is the kernel's.
 constexpr uint32_t kMaxContexts  = (1u << 13) - 1;
@@ -44,7 +60,7 @@ struct AspaceRec {
     hal::SoftPageTable pt;
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
-hal::MemRegion  g_mem_regions[1];
+hal::MemMap     g_mem{~uint64_t{0}, kDirectBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 inline uint8_t phys_io_r8(uint64_t addr) {
@@ -69,7 +85,7 @@ inline void phys_io_w32_le(uint64_t addr, uint32_t v) {
 
 void uart_putc_raw(char c) {
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((phys_io_r8(kUartBase + 5u) & 0x20u) != 0u) break;
+        if ((phys_io_r8(kUartBase + hw::kUartLsr) & hw::kUartLsrThre) != 0u) break;
     }
     phys_io_w8(kUartBase + 0u, static_cast<uint8_t>(c));
 }
@@ -159,10 +175,7 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame64*  g_current_task   = nullptr;
 hal::AspaceId g_current_aspace = 0;
 
-// The identity map cannot reach physical pages that alias the user window.
-uintptr_t phys_ptr(hal::PhysAddr pa) {
-    return (pa + kPageSize <= kUserVirtBase || pa >= kUserVirtBase + kUserVirtSize) ? static_cast<uintptr_t>(pa) : 0;
-}
+uintptr_t phys_ptr(hal::PhysAddr pa) { return kDirectBase + static_cast<uintptr_t>(pa); }
 
 void register_callbacks(const hal::KernelCallbacks* cb) {
     g_callbacks = cb;
@@ -275,19 +288,17 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     return true;
 }
 
-inline uintptr_t id_phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); }
-
 void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
-    hal::phys_write_bytes(dst, src, len, id_phys_ptr);
+    hal::phys_write_bytes(dst, src, len, phys_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
-    const uintptr_t end = static_cast<uintptr_t>(pa) + len;
-    for (uintptr_t a = static_cast<uintptr_t>(pa) & ~uintptr_t{7}; a < end; a += 8) asm volatile("flush %0" : : "r"(a) : "memory");
+    const uintptr_t end = phys_ptr(pa) + len;
+    for (uintptr_t a = phys_ptr(pa) & ~uintptr_t{7}; a < end; a += 8) asm volatile("flush %0" : : "r"(a) : "memory");
 }
 
 void phys_zero(hal::PhysAddr dst, size_t len) {
-    hal::phys_zero_bytes(dst, len, id_phys_ptr);
+    hal::phys_zero_bytes(dst, len, phys_ptr);
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
@@ -300,13 +311,13 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
     return hal::user_range_valid(src_va, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_from_user_pages<kPageSize>(dst, src_va, len, translate_user_page, id_phys_ptr);
+           hal::copy_from_user_pages<kPageSize>(dst, src_va, len, translate_user_page, phys_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
     return hal::user_range_valid(dst_va, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_to_user_pages<kPageSize>(dst_va, src, len, translate_user_page, id_phys_ptr);
+           hal::copy_to_user_pages<kPageSize>(dst_va, src, len, translate_user_page, phys_ptr);
 }
 
 bool user_writable(hal::VirtAddr va) { return (tte_at(g_current_aspace, va) & kTteWrite) != 0; }
@@ -545,6 +556,11 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
         return;
     }
 
+    if (!from_user && frame->tt == 0x68 && frame->tpc == reinterpret_cast<uintptr_t>(hal_probe_insn)) {
+        frame->tpc = reinterpret_cast<uintptr_t>(hal_probe_fail);
+        frame->tnpc = frame->tpc + 4u;
+        return;
+    }
     if (!from_user) {
         console_write("[sparc64] KERNEL TRAP tt=0x", 27);
         const char* hex = "0123456789abcdef";
@@ -573,8 +589,132 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 }
 
 extern "C" char hal_bootargs[]; // filled by start.S
+// The flattened device tree, in memory claimed from Open Firmware
+static hal::ofw::ClaimedTree g_tree;
 
-extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
+// UPA framebuffers: the board apertures from PROM up to and including DFB24B, buffer B (docs/FFB.md)
+static constexpr uint32_t kFfbApertureBytes = 0x0b000000u;
+static hal::PlatformDevice g_platform_devs[4];
+static uint32_t g_platform_dev_count = 0;
+
+static void discover_upa_framebuffers() {
+    hal::fdt::FdtView fdt{};
+    if (!g_tree.size || !hal::fdt::FdtView::parse(phys_ptr(g_tree.base), fdt)) return;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        using hal::fdt::detail::str_eq;
+        using hal::fdt::detail::str_starts_with;
+        static constexpr const char* kCompat[] = {"SUNW,ffb", "SUNW,afb"};
+        const char* compat = nullptr;
+        for (const char* c : kCompat)
+            if (str_eq(n.name, c) || (str_starts_with(n.name, c) && n.name[8] == '@')) compat = c;
+        uint64_t base = 0, size = 0;
+        if (!compat || g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0]) || !n.is_okay() ||
+            !n.get_reg_phys(0, base, size) || !base)
+            return;
+        hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
+        dev.phys = static_cast<hal::PhysAddr>(base);
+        dev.size = kFfbApertureBytes;
+        dev.irq = 0;
+        dev.kind = abi::kPlatformSunFfb;
+        hal::fdt::copy_compat_str(dev.compat, compat);
+        dev.fdt_node = n.offset + 1u;
+    });
+}
+
+// Runs before hal_main with the firmware's trap table and translations, which map claimed memory at VA = PA.
+extern "C" void hal_ofw_flatten(uint64_t of_entry) {
+    if (!of_entry) return;
+    using OfFn = void (*)(uint64_t*);
+    const auto fn = reinterpret_cast<OfFn>(static_cast<uintptr_t>(of_entry));
+    // No exact claim: OpenBIOS demaps what it releases or maps over, locked 4 MiB entries of the image included.
+    // Its claims stay inside RAM (ofmem_claim), so the range has no upper limit.
+    const uint64_t image_hi = (reinterpret_cast<uintptr_t>(_kernel_end) + kLockedPage - 1u) & ~(kLockedPage - 1u);
+    g_tree = hal::ofw::flatten_claimed<uint64_t>(fn, hal::ofw::kNoClaim,
+                                                 {kPageSize, ~uint64_t{0}, reinterpret_cast<uintptr_t>(_kernel_start), image_hi});
+}
+
+// RAM from the /memory nodes: what Open Firmware lists as available, without the kernel image and the tree.
+void discover_ram() {
+    g_direct_end = g_tree.base + g_tree.cap;
+    hal::fdt::FdtView fdt{};
+    if (!g_tree.size || !hal::fdt::FdtView::parse(phys_ptr(g_tree.base), fdt)) return;
+    hal::fdt::discover_memory(fdt, 0, [](uint64_t base, uint64_t size) {
+        if (base + size > g_direct_end) g_direct_end = base + size;
+    });
+    hal::fdt::discover_available_memory(fdt, [](uint64_t base, uint64_t size) {
+        const uint64_t skip = base < kPageSize ? kPageSize - base : 0; // physical address 0 means none
+        if (size > skip) g_mem.add(base + skip, size - skip);
+    });
+    const uint64_t kern = reinterpret_cast<uintptr_t>(_kernel_start);
+    g_mem.reserve(kern, reinterpret_cast<uintptr_t>(_kernel_end) - kern, kPageSize);
+    g_mem.reserve(g_tree.base, g_tree.cap, kPageSize);
+}
+
+// Valid, locked entries of the ITLB (ASI 0x55) or DTLB (ASI 0x5D) diagnostic data access.
+template <int Asi>
+uint32_t tlb_locked() {
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < kTlbEntries; ++i) {
+        uint64_t tte = 0;
+        asm volatile("ldxa [%1] %2, %0" : "=r"(tte) : "r"(i << 3), "i"(Asi));
+        n += (tte >> 63) != 0 && (tte & 0x40u) != 0;
+    }
+    return n;
+}
+
+uint32_t g_itlb_locked = 0, g_dtlb_locked = 0;
+bool g_map_check = false;
+
+// hal_probe_load below D register windows, each with a value live across its call: a resumed fault returns
+// through window fills (fill_0) of frames that the trap spilled.
+template <int D>
+[[gnu::noinline]] uint64_t probe_frames(uint64_t va, uint64_t salt) {
+    if constexpr (D == 0) {
+        return hal_probe_load(va);
+    } else {
+        uint64_t mine = salt * 7u + D;
+        asm volatile("" : "+r"(mine));
+        uint64_t r = probe_frames<D - 1>(va, salt + 1u);
+        asm volatile("" : "+r"(r));
+        return r * 3u + mine;
+    }
+}
+
+constexpr int kProbeDepth = 4;
+constexpr uint64_t probe_frames_expect(uint64_t loaded, uint64_t salt) {
+    uint64_t r = loaded;
+    for (int d = 1; d <= kProbeDepth; ++d) r = r * 3u + (salt + static_cast<uint64_t>(kProbeDepth - d)) * 7u + d;
+    return r;
+}
+
+// The direct map ends with RAM, the identity map with the kernel image: loads past them fault.
+bool check_kernel_maps() {
+    const uintptr_t past_image = (reinterpret_cast<uintptr_t>(_kernel_end) + kLockedPage - 1u) & ~(kLockedPage - 1u);
+    const uintptr_t in_ram = phys_ptr(g_direct_end - 8u), past_ram = phys_ptr(g_direct_end);
+    constexpr uint64_t kSalt = 0x5a;
+    return g_direct_end > kPageSize && hal_probe_load(in_ram) && !hal_probe_load(past_ram) && !hal_probe_load(past_image) &&
+           probe_frames<kProbeDepth>(past_ram, kSalt) == probe_frames_expect(0, kSalt) &&
+           probe_frames<kProbeDepth>(in_ram, kSalt) == probe_frames_expect(1, kSalt);
+}
+
+void boot_report(void (*put)(const char*, size_t)) {
+    hal::Report r{put};
+    uint64_t usable = 0;
+    for (const hal::MemRegion& m : g_mem) usable += m.size;
+    const uint64_t kern = reinterpret_cast<uintptr_t>(_kernel_start), end = reinterpret_cast<uintptr_t>(_kernel_end);
+    r.s("[hal] sun4u: kernel ").x(kern).s("-").x(end).s(" locked 4M pages=").u(static_cast<uint32_t>((end - kern + kLockedPage - 1u) / kLockedPage));
+    r.s(" itlb/dtlb locked=").u(g_itlb_locked).s("/").u(g_dtlb_locked).s(" of ").u(kTlbEntries).s("\n");
+    r.s("[hal] sun4u: direct map end=").x(g_direct_end).s(g_map_check ? " bounds check OK\n" : " bounds check FAILED\n");
+    r.s("[hal] sun4u: OF fdt=").x(g_tree.base).s(" size=").u(g_tree.size).s(" buf=").u(g_tree.cap);
+    r.s(" usable MiB=").u(static_cast<uint32_t>(usable >> 20)).s(" regions=").u(g_mem.count());
+    for (const hal::MemRegion& m : g_mem) r.s(" ").x(m.base).s("+").x(m.size);
+    r.s("\n");
+    if (kTlbEntries - (g_itlb_locked > g_dtlb_locked ? g_itlb_locked : g_dtlb_locked) < kMinUnlocked)
+        r.s("[hal] WARNING: fewer than ").u(kMinUnlocked).s(" unlocked TLB entries\n");
+    if (g_mem.lost()) r.s("[hal] WARNING: memory map full, unused KiB=").u(static_cast<uint32_t>(g_mem.lost() >> 10)).s("\n");
+}
+
+extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
     set_primary_ctx(0);
 
     // Clear %tick.NPT (bit 63) so user-mode `rd %tick` does not trap (0x11) for vDSO hrtimer.
@@ -584,13 +724,10 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         asm volatile("wrpr %0, 0, %%tick" : : "r"(tick & 0x7FFFFFFFFFFFFFFFULL));
     }
 
-    // 128 MiB RAM: reserve [0x00000000, 0x02000000) (32 MiB for OpenBIOS + kernel), usable = 96 MiB.
-    g_mem_regions[0] = hal::MemRegion{
-        .base = 0x02000000ULL,
-        .size = 96ULL * 1024 * 1024,
-        .kind = hal::kMemUsable,
-        .reserved = 0,
-    };
+    g_itlb_locked = tlb_locked<0x55>();
+    g_dtlb_locked = tlb_locked<0x5D>();
+    discover_ram();
+    g_map_check = check_kernel_maps();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -638,21 +775,23 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
+        .boot_report = boot_report,
     };
 
     hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
     probe_virtio(&blk_mmio_phys, &net_mmio_phys);
+    discover_upa_framebuffers();
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = 64,
         .boot_cpu_id = 0,
         .page_size = kPageSize,
-        .platform_blob = static_cast<hal::PhysAddr>(of_entry),
+        .platform_blob = g_tree.size ? g_tree.base : 0u,
         .timer_freq_hz = kSparcTickHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
-        .mem_regions = g_mem_regions,
-        .mem_region_count = 1,
+        .mem_regions = g_mem.begin(),
+        .mem_region_count = g_mem.count(),
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
@@ -673,7 +812,10 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .pci_io_phys = kSabrePciIo,
         .pci_mem_phys = kSabrePciMem,
         .call_frame = 48, // the six register arguments, above the save area of task_init_context
+        .phys_map_base = kDirectBase,
         .cmdline = hal_bootargs,
+        .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
+        .platform_device_count = g_platform_dev_count,
     };
 
     kern_main(ops, boot);

@@ -92,7 +92,7 @@ void ping_step(Query* q) {
     Hop hop;
     if (!route_find(q->target, Ip{}, nullptr, &hop)) return ping_result(q, " no_route", 0, 0);
     if (q->tries == kPingTries) {
-        const bool deaf = hop.ifc->nic && !neigh_mac(hop.ifc, hop.next);
+        const bool deaf = hop.ifc->ether() && !neigh_mac(hop.ifc, hop.next);
         return ping_result(q, q->kind == QueryKind::kPing6 ? " timeout" : deaf ? " no_arp" : " icmp_timeout", 0, 0);
     }
     const uint32_t seq = ++q->tries;
@@ -189,7 +189,7 @@ void dns_step(Query* q) {
 }
 
 void find_servers(Query* q) {
-    static constexpr IfKind kOrder[] = {IfKind::kWired, IfKind::kWifi};
+    static constexpr IfKind kOrder[] = {IfKind::kWireguard, IfKind::kWired, IfKind::kWifi};
     for (const IfKind kind : kOrder) {
         for (const Iface* i : g_ifaces) {
             if (i->kind != kind || !i->online()) continue;
@@ -210,7 +210,7 @@ void start_lookup(Query* q) {
         return resolved(q, &ip);
     }
     if (word_is(n, len, "gateway")) return resolved(q, route_gateway(!q->want6, &ip, &ifc) ? &ip : nullptr);
-    if (parse_ip(n, len, &ip)) return resolved(q, &ip);
+    if (parse_ip(n, len, &ip)) return resolved(q, q->want6 && ip.v4() ? nullptr : &ip);
     find_servers(q);
     q->stage = Stage::kResolving;
     q->id = static_cast<uint16_t>(random32());

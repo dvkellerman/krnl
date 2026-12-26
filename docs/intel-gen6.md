@@ -6,15 +6,19 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 | Chip | verx10 | State |
 |---|---|---|
 | Haswell GT1 to GT3, ULT, ULX | 75 | 2D, 3D and display, tested on `8086:0a26` (HD 5000) |
-| Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
+| Ivy Bridge GT1, GT2 | 70 | 2D, 3D, compute and display written for `INTEL_IVB_IDS`; nothing tested on hardware |
 | Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768; 3D tested on `8086:0116` with `glsuite` and `gltest` |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`). What Sandy
 Bridge can do after Intel's manual, with the state of the driver, is in [intel-gen6-prm.md](intel-gen6-prm.md).
 
+On Haswell ULT GT2 (`8086:0a16`), `intel.vcs=1` enables
+[hardware H.264 decode and IDR encode](intel-h264.md).
+
 ## Memory (`gtt.cc`)
 
-- BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half. BAR2: CPU aperture, 256 MiB here.
+- BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half, mapped uncached (write-combining
+  could merge or reorder register writes). BAR2: CPU aperture, 256 MiB here, write-combining.
 - `FbDev::pixels` starts at the firmware framebuffer, whose entries stay. Behind it the aperture maps the rest of
   stolen memory and then system memory, at most an eighth of it.
 - A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
@@ -235,13 +239,122 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - A start finds the cursor and the surface of an instance that was killed, and puts the firmware's framebuffer back.
 - Flips and cursor work on the MacBook Air: 60 frames per second over 900 flips, `glsuite --present`, the cursor looked right.
 
-### Haswell
+### Connectors and EDID (`outputs.cc`)
 
-- The driver keeps the pipe, link and timing of the firmware. It shows the native size of the panel; smaller modes go
-  through the panel fitter, which keeps their shape.
-- The plane is off while size and fitter change. IPS and the LP watermarks are switched off before that.
+- Sandy and Ivy Bridge (CPT/PPT) find their ports by the PCH straps: LVDS bit 1 of `0xe1180`, "port detected" bit 2 of HDMI
+  B/C/D (`0xe1140`, `0xe1150`, `0xe1160`), of DP B/C/D (`0xe4100` + 0x100 n) and of DP A (`0x64000`). The DAC is always probed.
+  Haswell reads the Lynx Point fuse straps (`SFUSE_STRAP` `0xc2014`: DDI B bit 2, C bit 1, D bit 0, DAC off bit 6); DDI D and
+  the DAC exist on LPT-H only, the ULT parts (device IDs 0x0Axx) have LPT-LP.
+- GMBUS pin pairs (GMBUS0, SNB vol. 3 part 3, IVB vol. 3 part 4): 2 analog, 3 LVDS, 4 port C, 5 port B, 6 port D. The SNB text
+  lacks the 101b row (port B); IVB and i915 have it. The same numbers hold for LPT (2 is LPT-H only).
+- A digital EDID on the DAC (DVI-D behind DVI-I) and an analog one on a digital port are not taken.
+- DP and eDP answer over AUX first: DP A at `0x64010`, the PCH ports at `0xe4110` + 0x100 n, data at control + 4. Send bits:
+  400 us timeout, the PRM default precharge (DP A 3, PCH 5, in 2 us), a 2 MHz bit clock: cdclk / 2 = 200 for DP A (400 MHz on
+  SNB/IVB), raw clock / 2 for the PCH (`RAWCLK_FREQ` `0xc6204` in MHz, 125 → 63). Ports with both straps try AUX, then GMBUS,
+  so a DP++ port with an HDMI sink works. The link rate is capped at 2.7 GHz.
+- eDP is DP A, or DP C/D when `PP_ON_DELAYS` bits 31:30 select them. While the panel is off, AUX needs VDD: `PP_CONTROL` bit
+  3, every write with the key `0xabcd` in 31:16, then the power-up delay of `PP_ON_DELAYS` 28:16 (100 us units). After VDD
+  goes off the next VDD waits the power cycle delay of `PP_DIVISOR` 4:0 (100 ms units, programmed + 1).
+- gpu-srv gets the EDID of the lit port. Monitors list their EDID timings within the sink, 350 MHz and the pool; panels the
+  native timing and the sizes the fitter shows.
+
+### Mode setting on Sandy and Ivy Bridge (`modeset.cc`)
+
+Monitors get a timing of their own when gpu-srv asks for another size; panels keep their timing and the fitter scales.
+A failed mode set falls back to the EDID's preferred timing. The sequence is that of the PRM "Display Mode Set Sequence"
+(SNB vol. 3 part 2 section 1.1.2, IVB vol. 3 part 3 section 2.1):
+
+- Disable: backlight and panel power off (wait for the sequencer), planes, pipe (wait for its state bit), PCH DP port, fitter;
+  then either the eDP port, its PLL and the 120 MHz CPU reference, or FDI TX/RX (IVB clears auto-train in the same write), the
+  PCH port, the transcoder (wait, IVB clears the timing override of `TRANS_CHICKEN2` `0xf0064`), `TRANS_DP_CTL` with port none,
+  the `DPLL_SEL` enable, the PLL if no other transcoder uses it, PCDCLK, the FDI PLLs.
+- Enable: the non-spread reference (SSC only for a panel the firmware ran on SSC); for eDP the CPU output and its PLL
+  (`DP_A` 17:16 frequency, bit 14); else the FDI RX PLL, PCDCLK, the TX PLL. Then pipe timings and M/N, WM0, the pipe, the
+  plane; FDI training; the LVDS port (before its PLL, PRM LVDS register); the PCH PLL, `DPLL_SEL`, transcoder timings and DP
+  M/N, `TRANS_DP_CTL`, IVB timing override, the transcoder; the port (DP in pattern 1); panel power (after the power cycle
+  delay); DP link training (`dp_link_train` of intel-common); the eDP backlight bit.
+- PCH PLL: ref 120 MHz, dot = ref (5 (M1 + 2) + M2 + 2) / (N + 2) / (P1 P2); limits of i915 (`intel_dpll.c:201`, `:214`, `:227`)
+  within the PRM table; the closest dividers within 0.5 %. PCH DP uses the fixed dividers of `g4x_dp.c:39`. CB tune follows
+  the PRM rule M / N < 21 with the actual N divisor (example 1: N 4, M 83); i915 compares with the programmed N (`intel_dpll.c`
+  `ilk_needs_fb_cb_tune()`), which sets it far less often.
+- FDI: lanes for the clock with 5 % headroom at 2.7 GHz (`ilk_fdi_compute_config()`). Sandy Bridge trains pattern 1 until bit
+  lock and pattern 2 until symbol lock through the vswing entries 0x00, 0x3a, 0x39, 0x38 (no SNB FDI_TX_CTL in the PRM; entries
+  of i915 `intel_fdi_regs.h:56`, the same codes as the IVB PRM), pattern 2 going on from the entry of the bit lock. Ivy Bridge
+  trains by hand (each entry twice, links off between attempts, composite sync, FDI delay 0x90) for all steppings, as i915
+  does; the PRM auto-train is not used.
+- Ivy Bridge pipes B and C share FDI lanes (`SOUTH_CHICKEN1` `0xc2000` bit 12): B gets 4 lanes only with C off, C at most
+  2; the share is set for B with up to 2 lanes and for C, and changes only with FDI B and C off. A mode that does not fit is
+  refused before anything goes dark.
+- The CPU eDP port drives at most swing 2 and pre-emphasis 2 (i915 `g4x_dp.c:1374-1380`); the codes are those of the PRM
+  DP_A tables. SNB pairs swing 0/1 and 1/2 on one code ("400/600 mV"), IVB has no 0.6 V + 6 dB code.
+- WM0 for a new timing: plane by rate, cursor by lines at the WM0 latency (bits 5:0 of `0x145d10`), as `ilk_compute_wm_level()`;
+  clamped to 127 and 31 (SNB) or 63. The LP watermarks are off during the mode set.
+- Sandy Bridge now has `hw_set_mode` as Haswell: the panel of the MacBook Air goes through the fitter.
+- Host model and tests in `tmp/gen6-disp` (not committed).
+- Ivy Bridge takes over the firmware's display as Haswell does (`display_init()`: the firmware timing stays when a size fits),
+  the pipe is the one whose `PIPECONF` and plane are on (`find_pipe_ivb()`). Planes have `DSPLINOFF` and `DSPTILEOFF` as on
+  Sandy Bridge, trickle feed off in plane and cursor (i915 `i9xx_plane.c:165`, `intel_cursor.c:405`), cursors at the pipe
+  stride with `CUR_FBC_CTL` as on Haswell. Underruns and CRC completion are in `GEN7_ERR_INT` `0x44040`, the CRC of the pipe
+  is that of the fitter (2 at bits 30:29, result `0x60064`, i915 `intel_pipe_crc.c:337`). No LP watermarks yet.
+- Open: interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
+  (multiplier); the IVB "enable during vertical active with inverted VSYNC" HDMI workaround; backlight PWM (the firmware's is
+  kept); eDP on PCH port D without the VBT.
+
+### Haswell (`modeset_hsw.cc`, `iclk.cc`)
+
+- The firmware's pipe, link and timing are kept as long as gpu-srv asks for nothing else; the panel shows its native size,
+  smaller modes go through the fitter. The plane is off while size and fitter change; IPS and the LP watermarks are off.
 - Page flips write `DSPSURF`; with vsync they wait for `DSPSURFLIVE`.
-- Open: link training and mode setting from cold, HDMI and DisplayPort hotplug, backlight, EDID of the panel.
+- Ports: eDP is DDI A when its strap (`DDI_BUF_CTL_A` bit 0) is set; it has 4 lanes with the lane capability bit 4, else
+  2 and DDI E has the other 2 for FDI. DP or HDMI on DDI B to D from the fuse straps. AUX: DDI A on the CD clock / 2 MHz,
+  the PCH ports on 125 MHz (LPT-H) or 24 MHz (LPT-LP) / 2 MHz, precharge 3, timeout 1600 us; LPT-H retries a failed DPCD
+  read with divider 72 (PRM AUX_CH_CTL note). Rates up to HBR2 (ULX HBR); pixel clock limits: the CD clock
+  (450 MHz, 540 alternate, ULX 337.5), DVI 165, HDMI 300, VGA 171.4 (FDI x2 at 2.7 GHz) and 180.
+- Mode set (vol. 11a "Display Mode Set Sequence" for DP, HDMI/DVI and CRT, p.166-178): power well 2 (`PWR_WELL_CTL2`
+  request, wait for the state), off on the pipe and on any other pipe on the same DDI, then on. Disable: backlight, planes,
+  `PIPE_CONF` (2 frames), `TRANS_DDI_FUNC_CTL` with DDI select none, fitter, `TRANS_CLK_SEL`; for VGA the DAC, the PCH
+  transcoder, the timing override, the VGA clock and FDI RX before DDI E (PRM workaround); `DDI_BUF_CTL`, `DP_TP_CTL`,
+  wait for idle, panel power, `PORT_CLK_SEL` none; PLLs no port selects are disabled, `CLKOUT_DP` only when no PLL uses the
+  PCH SSC reference any more.
+- DP: `PORT_CLK_SEL` on the LCPLL output for the rate, DDI translations (vol. 11a p.222-224), `DP_TP_CTL` pattern 1 and the
+  buffer, training through `dp_link_train` (swing at most 2), idle pattern, then `DP_TP_STATUS` min idles and normal for
+  DDI B to D; DDI A has no status register and goes to normal after `PIPE_CONF`. eDP uses the EDP transcoder (`0x6f000`) with
+  input A on/off (pipe A) or B/C, `PIPE_VTOTAL` copied for B/C. MSA: synchronous clock, 8 bpc.
+- HDMI/DVI: a free WRPLL (`wrpll.h` of intel-common, LCPLL reference), `DDI_BUF_CTL` enabled after `PIPE_CONF`.
+- VGA (LPT-H only, refused if DDI A has 4 lanes or another DDI runs on the SPLL or on the PCH SSC): `CLKOUT_DP` over the
+  sideband (`SBI_*` `0xc6000`, iCLK `SSCCTL1`, FDI mPHY reset in `SOUTH_CHICKEN2` and the mPHY table, `GEN0`), SPLL on the
+  SSC at 1350 MHz, `FDI_RX_MISC` power down, TP1-to-TP2 time and delay 0x90, RX PLL and PCDCLK, DDI E with the FDI
+  translations and the TX BMU workaround (`0x6c01c` 24:12 = 0x1a28), auto training at each translation entry twice; then
+  the VGA pixel clock (iCLK `SSCDIVINTPHASE5`/`SSCAUXDIV5`: divisor 172.8 GHz / f in 64 phase steps, 20 MHz with the final
+  /2), `PIXCLK_GATE`, the PCH transcoder with the timing override, the DAC.
+- WM0 latency from the new field of `SSKPD` (bits 63:56, else 3:0), cursor up to 63; `WM_LINETIME` (`0x45270`) gets the line
+  time and on pipe A the IPS line time. With one other pipe running, the planes wait for 2 of its vertical blanks.
+- Open: backlight PWM (the firmware's is kept), interlaced modes, HDMI 12 bpc and audio, power well 2 is never released,
+  the HSW-X0 `TRANS_DDI_FUNC_CTL` workaround, LPT:H:A stepping (FDI RX power down always programmed), hotplug.
+- DDI C trains at pre-emphasis 0 only: vol. 2c p.614 `DDI_BUF_CTL` "Only the 0dB selections can be used for DDI C" (no
+  project tag; not in the BDW PRM, i915 does not limit it).
+
+### Boot policy and hardware tests
+
+- Fastset is the default: the firmware's pipe, port and timing stay when its plane is linear and its size fits; gpu-srv's
+  size requests then get a timing of their own (monitors) or the fitter (panels).
+- `intel_gen6_modeset=1` on the kernel command line (`usr::cmdline_has()`, `user/common/cmdline.h`) sets the preferred EDID
+  timing of the lit port's sink at boot (Sandy Bridge and Haswell); without a known lit port the first port with a sink.
+  Haswell does the same when the firmware's plane shows X tiles or no size fits. A DDI the firmware left on without a
+  transcoder goes off before it is enabled.
+- Without a firmware framebuffer the driver finds the sinks first, maps the scanout for the preferred timing at GTT offset 0
+  to the start of stolen memory (below `0x1082c0` reserved, else the last MiB), or to system pages when stolen memory is too
+  small, and anchors the pool there; the mode set follows. The plane reads through the GTT, so the pages need not be
+  contiguous; the base is 4 KiB aligned (256 KiB at 0), the 128 PTEs behind the surface are mapped with the pool, the linear
+  stride is a multiple of 64 bytes and at most 32 KiB (HSW vol. 2c p.725-727, the same limit in SNB/IVB `DSPSTRIDE`).
+- After a mode set WM0 and the line time are those of the new timing; the LP watermarks of self refresh are computed again
+  when self refresh was on.
+- Order on hardware (TWO, desktop Haswell with LPT-H; Surface Pro 3 for eDP on DDI A):
+  1. Fastset: boot unchanged, the firmware's picture stays, `/dev/fb0/ctl` lists the modes of the sink.
+  2. `intel_gen6_modeset=1`: full mode set at boot ("full mode set at boot on port" in the log), picture at the preferred
+     timing, DP links trained ("dp: link trained").
+  3. Mode changes through gpu-srv on the same port (HDMI on a WRPLL, DP at HBR2, VGA over FDI).
+  4. Port switches: HDMI, DP and VGA in turn on pipe A and next to each other; a DP sink on DDI C trains at pre-emphasis 0.
 
 ## 3D on Haswell (`rcs.cc`, `render_state.cc`, `layout.cc`)
 
@@ -292,6 +405,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
     limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
     be refused (`UrbSplit::fits`).
+- Haswell reads pulled constants with sampler LD from a buffer of R32G32B32A32_UINT texels. Each index selects one
+  16-byte vector. The L3 partition in `l3_partitions()` gives ways to read-only data and sets `ConvertDC_UC`, so
+  repeated untyped data port reads of the same constant miss out on that cache. Storage and scratch still use raw buffers.
 - Scratch memory on Haswell is a raw buffer in the binding table of the stage, entry 240 (`eu::kBtScratch`), not the stateless
   surface of index 255. The PRM allows that one (volume 7, Stateless Model), but byte scattered reads on it now and then used the
   surface state behind entry 255 of the table instead of the base in their header:
@@ -311,7 +427,8 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
   empty project column. The first ends at 64 bits (`R16G16B16A16_UINT`) and fits what Mesa does on Haswell, the second has 128 bit
   formats, too. Which one is for Haswell is open. Such a surface has at most 1 GiB (`HwCaps::raw_range`, Haswell PRM,
-  `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB.
+  `RENDER_SURFACE_STATE`, Height). Sandy Bridge counts 16 bytes an entry, up to 2 GiB, for storage buffers; its images have
+  one byte an entry and end at 2^27 bytes (V4P1 2.11.2.1.1).
 - The counts of an indirect dispatch must not be 0 (Haswell PRM volume 7, "MMIO Registers for GPGPU Indirect Dispatch"). With
   0 x 5 x 5 groups the render engine of a Surface Pro 3 did not get done within minutes. A predicate skips such a walker.
 - All graphics stages read and write storage buffers and images (`HwCaps::storage_range`, `gfx_stores`), as compute shaders do.
@@ -324,6 +441,10 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     set it: a draw that reads or writes what an earlier one of the batch wrote starts a new batch, behind a flush.
   - `Early Depth/Stencil Control` is `EDSC_PREPS` with `early_fragment_tests`, and `EDSC_PSEXEC` for others that store: they
     run for pixels that fail the tests, too.
+  - On Haswell HD 4400, `PS_DEPTH_COUNT` omits samples discarded by the shader even with `EDSC_PREPS`.
+    With an active occlusion query and an early-test shader that can discard, the shader counts samples at entry
+    in a separate query slot. Depth and stencil stay in hardware. `glsuite --gl43 fs_early_tests` checks both
+    discarded samples and a query spanning draws with early and late tests.
   - Vertex and geometry threads hold two vertices or primitives, four channels each, and all four have the same values. The
     first channel stores for them and its answer goes to the others. The VS unit switches off the half without a vertex in the
     execution mask (7, "Vertex Shader Stage"), the GS unit in its dispatch mask (2b, `3DSTATE_GS`, Dispatch Mode).
@@ -399,6 +520,46 @@ pass while another client keeps the pool full.
 That client's blits of 2048×2048 RGBA32F take 13.2 ms each on the Surface and the ring holds about 2000 of them, so the server once
 answered nobody for 26 to 28 s. It now limits the unfinished work of each client, see "Unfinished work of a client" in
 `docs/gpu-3d-interface.md`: the next client after such a kill waits 0.1 s.
+
+## 3D on Ivy Bridge (`render_state70.cc`, `render_compute70.cc`)
+
+`render_state.cc` and `render_compute.cc` are built twice: `GEN6_VERX10` 75 gives namespace `gen6::hsw` with gen75 packets,
+70 gives `gen6::ivb` with gen70 (`render_cmd7.h`). The Ivy Bridge differences, after the IVB PRM and crocus:
+
+- Surfaces have no channel selects and no integer flag, samplers only float borders: `HwCaps::surface_swizzle` and
+  `int_borders` are false, as on Sandy Bridge, and the programs select channels and make integer borders.
+- No `3DSTATE_VF`: restart is `CutIndexEnable` of `3DSTATE_INDEX_BUFFER` with all ones only (volume 2 part 1), other
+  restart indices are rewritten (`any_restart`).
+- No general purpose registers, `MI_MATH` or `MI_LOAD_REGISTER_REG`. Constants in GPU memory are copied through
+  `3DPRIM_BASE_VERTEX` (`crocus_copy_mem_mem`); indirect dispatches are refused (`cs_indirect`). The end of pipe sync
+  has no read after the flush, which only Haswell needs.
+- No UAV bits in the stage packets, no `PSUAVonly`, sample mask only in `3DSTATE_SAMPLE_MASK`, the line stipple only in
+  `3DSTATE_WM`, no `StencilBufferEnable` (the address decides).
+- Compute: no constants for all threads. Each thread's CURBE part has the push constants in front of its local ids
+  (`ComputeThreads::copies`), `ConstantURBEntryReadLength` covers both. Scratch memory of compute counts in 1 KiB steps up
+  to 12 KiB a thread (`MEDIA_VFE_STATE`), larger programs are refused; it is indexed by thread up to `max_cs_threads`.
+- Threads and URB: Mesa `intel_device_info.c` (GT1 36 VS and 48 PS threads, GT2 128 and 172), 16 KB of push constants in
+  128 or 256 KB of URB (volume 2 part 1, 1.11). 16 samplers a stage. No tessellation, `ps_count_shift` 0.
+- Gathers of R32G32 surfaces use the FLOAT_LD format like Haswell; the programs ask for blue in place of green
+  (`CgOptions::kGatherBlue`) and make the ones of integer formats (`gather_ones()` in `render_pipe.cc`).
+- L3: the same partitions as Haswell with gen70's credit fields. `rcs.cc` sets the workarounds of `ivb_init_clock_gating()`,
+  `ivb_gt_workarounds_init()`, `gen7_ctx_workarounds_init()` and `rcs_engine_wa_init()`, and uses two hardware contexts
+  of the size `GEN7_CXT_SIZE` reports, switched without the sleep messages of Haswell's other engines.
+- Doubles are 32-bit code for now, see "Doubles of Haswell" and [intel-xe.md](intel-xe.md), "Gfx7.0 programs".
+
+`tmp/gen6-test/ivb_test.cc` (host, Mesa 21.3.9 decoder for `8086:0162`) draws and dispatches on GT2 and GT1 and checks the
+points above; `ivb_mutate.sh` breaks each of them. Not yet run on an Ivy Bridge: everything in this section.
+
+To check on an Ivy Bridge, first those no PRM table settles:
+
+- The render engine comes up: the context size read from `GEN7_CXT_SIZE`, the self-test, the context switches.
+- The L3 credits of `L3SQCREG1` (`0xb010`): high priority 3 at bits 19:16 and general priority 7 at bits 23:20, the
+  defaults of Mesa's `gen7.xml` and `IVB_L3SQCREG1_SQGHPCI_DEFAULT` 0x00730000 in `crocus_state.c:1058` (Haswell: 4 and
+  12). Then `L3CNTLREG2` with and without shared memory.
+- Draws, primitive restart with 2 and 4 byte indices, constants in GPU memory (the copies through `3DPRIM_BASE_VERTEX`).
+- Gathers of green from R32G32 Float and Uint, with and without view swizzles.
+- Compute: the per-thread constants with 8, 64 and 200 invocations, shared memory, scratch memory up to 12 KiB.
+- The program side: split CMP (WaCMPInstFlagDepClearedEarly), untyped messages on DC0.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 

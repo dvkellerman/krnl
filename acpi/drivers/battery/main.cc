@@ -2,11 +2,20 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "acpi/client/client.h"
 #include "acpi/drivers/battery/battery.h"
 #include "i2c/client/client.h"
 #include "user/common/klog.h"
 #include "user/common/mem.h"
+
+KRNL_MOD_NAME("acpi-battery-drv");
+KRNL_MOD_ROLE("battery");
+KRNL_MOD_CAPS("server,super"); // /dev/acpi/eval runs firmware methods, including _PSR and _BST.
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_ACPI("ACPI0003");
+KRNL_MATCH_ACPI("PNP0C0A");
+KRNL_MATCH_ACPI("ACPI0002");
 
 namespace {
 
@@ -45,7 +54,7 @@ struct Events {
     static void run(uintptr_t arg) {
         Events& e = *reinterpret_cast<Events*>(arg);
         usr::ring_init(e.ring);
-        const int32_t fd = usr::p9_open(e.ring, "/acpi/event", abi::kOpenRead);
+        const int32_t fd = usr::p9_open(e.ring, "/dev/acpi/event", abi::kOpenRead);
         usr::SharedPage page(e.ring);
         for (int32_t n; fd >= 0 && (n = page.read(fd, 0)) > 0;) {
             e.text = page.data(), e.len = static_cast<size_t>(n);
@@ -62,7 +71,7 @@ public:
     explicit Service(abi::IoRing& ring) : ring_(ring), acpi_(ring), smbus_(ring) {}
 
     [[noreturn]] void run(Events& events) {
-        const int32_t ep = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3));
+        const int32_t ep = usr::ring_call(ring_, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3), 0644));
         if (ep < 0) {
             usr::KlogLine(ring_).s("[battery] cannot serve ").s(kFile);
             usr::exit(ring_, 1);
@@ -210,19 +219,17 @@ private:
 
     void show() {
         text_.clear();
-        const auto put = [&](const char* s) { text_.append(s, usr::cstr_len(s)); };
         for (const Device* d : devices_) {
-            char b[12];
             const uint32_t index = index_of(*d);
             const bool adapter = d->kind == Device::Kind::kAdapter;
             if (!adapter && d->known && d->present) battery::format(text_, index, d->info, d->status);
             else {
-                put(adapter ? "ac" : "battery"), text_.append(b, usr::append_uint(b, 0, index));
-                put(!d->known ? " state=unknown" : !adapter ? " state=absent" : d->online ? " online=1" : " online=0");
+                (void)text_.fmt("%s%u%s", adapter ? "ac" : "battery", index,
+                                !d->known ? " state=unknown" : !adapter ? " state=absent" : d->online ? " online=1" : " online=0");
             }
-            put(" path="), put(d->path.data()), put("\n");
+            (void)text_.fmt(" path=%s\n", d->path.data());
         }
-        if (text_.empty()) put("none\n");
+        if (text_.empty()) (void)text_.fmt("none\n");
     }
 
     void answer(const abi::IpcMsg& msg) {

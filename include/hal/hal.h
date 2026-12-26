@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include "abi/calendar.h"
 #include "abi/cpuidle.h"
+#include "abi/platform.h"
 #include "abi/vm.h"
+#include "kern/mem.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,8 +22,8 @@ using CpuId = uint32_t;
 using IrqId = uint32_t;
 using AspaceId = uint32_t;
 
-inline constexpr uint32_t kAbiVersion = 15;
-inline constexpr size_t kMaxBootModules = 64;
+inline constexpr uint32_t kAbiVersion = 16;
+inline constexpr size_t kMaxBootModules = 128;
 inline constexpr AspaceId kInvalidAspace = 0;
 
 enum MemRegionKind : uint32_t {
@@ -87,6 +90,12 @@ struct alignas(16) TaskContext {
         uint32_t vrsave;
         uint8_t valid;
     } altivec;
+#elif defined(__sparc__) && !defined(__arch64__)
+    // User register windows a trap could not spill to their unmapped stack yet
+    struct WindowBuf {
+        uint32_t count;
+        uint32_t win[7][17]; // %sp, %l0..%l7, %i0..%i7
+    } wbuf;
 #endif
     uint8_t fpu_valid;
     bool step; // set with ctx_set_step
@@ -112,10 +121,10 @@ inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ct
     if (!ctx || idx >= n) return false;
     const uint8_t* p = ctx->storage + t[idx].off;
     uint64_t v = 0;
-    if (t[idx].bytes == 8) __builtin_memcpy(&v, p, 8);
+    if (t[idx].bytes == 8) memcpy(&v, p, 8);
     else {
         uint32_t w;
-        __builtin_memcpy(&w, p, 4);
+        memcpy(&w, p, 4);
         v = w;
     }
     out = {t[idx].name, static_cast<Word>(v), t[idx].role};
@@ -126,14 +135,22 @@ inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx,
     uint8_t* p = ctx->storage + t[idx].off;
     auto merge = [&](auto w) {
         const auto mask = static_cast<decltype(w)>(t[idx].writable);
-        __builtin_memcpy(&w, p, sizeof(w));
+        memcpy(&w, p, sizeof(w));
         w = (w & ~mask) | (static_cast<decltype(w)>(value) & mask);
-        __builtin_memcpy(p, &w, sizeof(w));
+        memcpy(p, &w, sizeof(w));
     };
     if (t[idx].bytes == 8) merge(uint64_t{});
     else merge(uint32_t{});
     return true;
 }
+
+// Further range of a device without a devicetree node: kDevMapPlatform aux[2] = 1 + its index.
+// PlatformDevice::regions points to static HAL data that lives as long as the boot information.
+struct PlatformRegion {
+    PhysAddr phys;
+    uint64_t size;
+    uint32_t map_flags; // kMapDevice, kMapWriteCombine; 0 for memory the CPU caches
+};
 
 struct PlatformDevice {
     PhysAddr phys;
@@ -141,12 +158,18 @@ struct PlatformDevice {
     IrqId irq;
     uint32_t kind;
     uint8_t mac[6] = {};
-    uint16_t clock_khz = 0;
+    uint32_t clock_khz = 0;
     bool (*media_present)() = nullptr;
     char compat[32] = {};
+    uint32_t fdt_node = 0; // Devicetree node: structure block offset + 1, 0 without one
+    uint32_t map_flags = kMapDevice; // of phys, as PlatformRegion::map_flags
+    const PlatformRegion* regions = nullptr;
+    uint32_t region_count = 0;
+    uint64_t dma_offset = 0; // bus address of the device's DMA minus the physical one
 };
 
-// Platform-normalized boot information passed from the pre-loaded HAL to the microkernel.
+// Platform-normalized boot information passed from the pre-loaded HAL to the microkernel. HAL and kernel are linked
+// into one image (kexec loads a new image with its own HAL); new fields go at the end and bump kAbiVersion.
 struct BootInfo {
     uint32_t abi_version;
     uint32_t word_bits;
@@ -178,6 +201,7 @@ struct BootInfo {
     const char* arch_name;
     const char* platform_name;
     PhysAddr fb_phys = 0;      // Boot/firmware-initialized linear framebuffer PA (or 0)
+    PhysAddr fb_uncached_phys = 0; // Optional uncached alias physical address of the same framebuffer
     uint64_t fb_dma = 0;       // Bus address for the platform GPU, 0 unless reserved and DMA-safe
     PhysAddr fb_spares = 0;    // Two reserved page-rounded frames with identity DMA addressing
     uint32_t fb_spare_bytes = 0; // Per frame, including any padding the GPU needs
@@ -192,6 +216,8 @@ struct BootInfo {
     PhysAddr pci_mem_phys = 0; // CPU address of PCI memory address 0
     uint32_t call_frame = 0;   // bytes above its stack pointer that a called function may use, by the ABI
     uintptr_t phys_map_base = 0; // Kernel direct-map base for physical RAM (0 = identity, KSEG0 on mips64)
+    PhysAddr high_mem = 0;         // Start of RAM outside of the direct map (0 = none); the kernel's own data stays below
+    uintptr_t high_mem_base = 0;   // Kernel address of high_mem; may miss in the TLB, unlike the direct map
     PhysAddr acpi_lapic_base = 0;  // ACPI MADT Local APIC physical base (or 0)
     PhysAddr acpi_ioapic_base = 0; // ACPI MADT IOAPIC physical base (or 0)
     PhysAddr acpi_ecam_base = 0;   // ACPI MCFG PCIe ECAM physical base (or 0)
@@ -212,6 +238,11 @@ struct BootInfo {
     uint32_t platform_device_count = 0;
     uint32_t console_flags = 0;
     PhysAddr dma_limit = 0; // If nonzero, usable pages below this address are reserved for uncached DMA.
+    PhysAddr isa_dma_end = 0; // Usable pages below this address are kept for requests that name an address limit.
+    PhysAddr uncached_ram_base = 0; // Base of optional uncached DRAM alias window
+    uint64_t uncached_ram_size = 0; // Size of optional uncached DRAM alias window
+    const MemRegion* held_ram = nullptr; // part of mem_regions that starting the other CPUs needs: free after that
+    uint32_t held_ram_count = 0;
 };
 
 // Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).
@@ -225,13 +256,34 @@ struct CpuTopology {
     uint32_t valid;
 };
 
-// Result of the optional read-only hardware register ops below.
+enum class PmuOp : uint8_t {
+    kNone, kStartLlc, kStart, kStartAll, kFrontend, kMemory, kExecution, kBranch, kSimd, kFp32, kFp64,
+    kAlignment, kRecovery, kTransitions, kPorts, kMlp, kRead, kStopLlc, kStop
+};
+struct PmuCounters {
+    enum Index { kRefs, kMisses, kBranches, kMispredicts, kProgrammable, kPorts = 6, kInstructions = kPorts, kCycles, kRefCycles, kCount };
+    static constexpr unsigned selectors(PmuOp op) {
+        return op == PmuOp::kStartLlc ? kBranches : op == PmuOp::kPorts ? kPorts : kProgrammable;
+    }
+    uint64_t base[kCount], value[kCount];
+    uint64_t mask, fixed_mask, added;
+    PmuOp group;
+    uint8_t gp_count;
+    bool all_rings;
+};
+
+// Result of the optional hardware register ops below.
 enum HwRegStatus : int32_t {
     kHwRegOk     = 0,
     kHwRegDenied = -1, // not on the HAL allow-list
     kHwRegFault  = -2, // the access faulted (x86 #GP) or returned a bus error
     kHwRegAbsent = -3, // the register space does not exist on this machine
+    kHwRegBusy   = -4, // counter already in use
 };
+
+// A virtual machine and one of its CPUs, as the HAL knows them
+struct Vm {};
+struct Vcpu {};
 
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
 enum class DebugTrap : uint8_t { kBreakpoint, kStep };
@@ -246,6 +298,10 @@ struct KernelCallbacks {
     void (*on_irq)(IrqId irq);
     PhysAddr (*alloc_pt_page)() = nullptr;
     void (*free_pt_page)(PhysAddr pa) = nullptr;
+    PhysAddr (*alloc_pt_block)(size_t pages) = nullptr; // a power of two, at a multiple of its size, not zeroed
+    void (*free_pt_block)(PhysAddr pa, size_t pages) = nullptr;
+    // Every other online CPU has called tlb_flush_cpu when this returns.
+    void (*tlb_shootdown_all)() = nullptr;
 };
 
 // Address range the CPU forwards to the PCI root complex; raw holds the registers for the boot log.
@@ -331,6 +387,14 @@ struct HalOps {
     void (*phys_zero)(PhysAddr pa, size_t len);
     // Makes all CPUs fetch the code now in memory; null where the hardware does that.
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
+    // Set where icache_sync reaches only the calling CPU's caches: its data cache goes to memory, its instruction cache is
+    // emptied. The kernel runs it on the other online CPUs after icache_sync (icache_sync_other_cpus).
+    void (*icache_sync_cpu)() = nullptr;
+    // Writes back CPU data cache lines covering a physical range before a non-coherent device reads it.
+    void (*cache_clean)(PhysAddr pa, size_t len) = nullptr;
+    // Set where cache_clean reaches only the calling CPU's caches (x86 WBINVD): writes all of them back. The kernel runs
+    // it on the other online CPUs after cache_clean (cache_wb_other_cpus).
+    void (*cache_wb_cpu)() = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
 
@@ -351,6 +415,12 @@ struct HalOps {
     // The task traps after its next instruction; null where the CPU cannot do this.
     void (*ctx_set_step)(TaskContext* ctx, bool on) = nullptr;
     void (*task_grant_io)(TaskContext* ctx);
+    // Single port ranges of an address space, for PCI I/O BARs; null where ports are memory windows.
+    bool (*aspace_io_allow)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
+    void (*aspace_io_revoke)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
+    // Kernel accesses to chipset index/data ports; null without port instructions.
+    uint8_t (*io_read8)(uint16_t port) = nullptr;
+    void (*io_write8)(uint16_t port, uint8_t v) = nullptr;
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
 
@@ -358,6 +428,11 @@ struct HalOps {
     // Offsets 0x100..0xFFF (PCIe extended space) are only reachable through ECAM.
     uint32_t (*pci_read32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
     void (*pci_write32)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val);
+    // Narrow config writes where the bus has them (x86); without them callers read-modify-write the dword.
+    void (*pci_write16)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint16_t val) = nullptr;
+    void (*pci_write8)(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint8_t val) = nullptr;
+    // False where a config access would never complete (e.g. empty slots on the PLDA root complex).
+    bool (*pci_addr_valid)(uint8_t bus, uint8_t slot) = nullptr;
 
     // Multi-kernel SMP & power.
     CpuId (*cpu_id)();
@@ -369,7 +444,8 @@ struct HalOps {
     void (*shutdown)();
     void (*reboot)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
-    bool (*kexec)(uint32_t entry, PhysAddr scratch, bool execute) = nullptr;
+    // image: the entry of a kernel relocated in place, or the staged copy of one that has to move to a fixed address.
+    bool (*kexec)(uint32_t image, PhysAddr scratch, bool execute) = nullptr;
     // Secondary CPUs can be spinning on the kernel lock with IRQs masked.
     void (*reboot_poll)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;
@@ -381,8 +457,12 @@ struct HalOps {
     // Message signalled interrupts of a started CPU; false when it has none left.
     bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
     void (*msi_free)(IrqId irq) = nullptr;
-    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists.
+    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists,
+    // or at any time where unmap_mmio is set; unmap_mmio returns once no CPU holds the mapping.
     void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
+    void (*unmap_mmio)(void* va, size_t len) = nullptr;
+    // This CPU drops its translations of non-global pages (on a TLB shootdown when it runs no address space).
+    void (*tlb_flush_cpu)() = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)();
     // Idle states, shallow ones first; false past the last one. Without them only wait_for_interrupt is used.
@@ -400,8 +480,15 @@ struct HalOps {
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
     // Writes one of the few registers that set the speed of the calling CPU.
     int32_t (*cpu_reg_write)(uint32_t reg, uint64_t value) = nullptr;
+    // Kernel-only registers on the calling CPU, never for user requests (i386: the AMD K7 SYSCFG and IORRs).
+    int32_t (*cpu_reg_kernel)(uint32_t reg, uint64_t* val, bool write) = nullptr;
+    // Kernel-only performance monitoring on the calling CPU.
+    int32_t (*pmu)(PmuOp op, PmuCounters& counters) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
+    // Broadcast TLB invalidation for coprocessors sharing the CPU's ASID space (Apple AGX): asid 0xFFFF drops all,
+    // else [va, va + bytes) of asid, all of it when bytes is 0.
+    void (*coproc_tlbi)(uint32_t asid, uint64_t va, uint64_t bytes) = nullptr;
     // Host bridge address routing; pci_host_window returns false past the last slot.
     bool (*pci_host_info)(PciHostInfo* out) = nullptr;
     bool (*pci_host_window)(uint32_t idx, PciHostWindow* out) = nullptr;
@@ -421,31 +508,59 @@ struct HalOps {
     bool (*iommu_detach_device)(uint16_t bdf) = nullptr;
 
     bool (*vm_query)(abi::VmCaps* out) = nullptr;
-    int32_t (*vm_create)() = nullptr;
-    void (*vm_destroy)(int32_t vm_id) = nullptr;
-    bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr;
-    bool (*vm_get_regs)(int32_t vm_id, abi::VmRegs* out) = nullptr;
-    bool (*vm_set_regs)(int32_t vm_id, const abi::VmRegs& in) = nullptr;
-    bool (*vm_run)(int32_t vm_id, abi::VmExit* out) = nullptr;
-    bool (*vm_attach_pci)(int32_t vm_id, uint16_t bdf) = nullptr;
+    Vm* (*vm_create)(uint32_t flags) = nullptr; // abi::kVmCreate*
+    void (*vm_destroy)(Vm& vm) = nullptr; // and its vCPUs
+    // Contiguous pages of the host, or with hpa 0 none. vCPUs that run meanwhile see the change after their next exit.
+    bool (*vm_map)(Vm& vm, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable) = nullptr;
+    bool (*vm_set_descriptor)(Vm& vm, uint32_t index, uint64_t descriptor) = nullptr; // of the LDT
+    bool (*vm_attach_pci)(Vm& vm, uint16_t bdf) = nullptr;
+    Vcpu* (*vcpu_create)(Vm& vm) = nullptr;
+    bool (*vcpu_get_regs)(Vcpu& vcpu, abi::VmRegs* out) = nullptr;
+    bool (*vcpu_set_regs)(Vcpu& vcpu, const abi::VmRegs& in) = nullptr;
+    // Called without the kernel lock and with interrupts off; false for an event the guest cannot take
+    bool (*vcpu_run)(Vcpu& vcpu, abi::VmRun* run) = nullptr;
+    // An interrupt controller of the guest in the kernel (abi::kVmCreateIrqChip, kVmSetIrq), with the kernel lock
+    bool (*vm_irqchip)(Vm& vm, uint64_t a0, uint64_t a1, uint64_t a2) = nullptr;
+    bool (*vm_set_irq)(Vm& vm, uint32_t vcpu, uint32_t irq, bool level) = nullptr;
+    // After kVmExitHlt: true if the vCPU has no interrupt to take. Its thread then waits until vm_wake names the
+    // vCPU or the time `until` of timer_now() (0: none).
+    bool (*vcpu_wait)(Vcpu& vcpu, uint64_t* until) = nullptr;
+    // After vm_set_irq and each vcpu_run, until it returns 0: the number + 1 of a vCPU whose thread goes on
+    uint32_t (*vm_wake)(Vm& vm) = nullptr;
+
+    // kDevMapPlatformCall for the driver of dev; data holds call.data_len bytes, copied back after the call.
+    // Refuses by default: kErrNotImpl for kinds without ops. Each kind's ops are an allowlist that checks its
+    // arguments, numbered and laid out in an include/abi header shared with the driver (abi/sony_rsx.h).
+    // Runs under g_kern_lock: no op may block or wait.
+    int32_t (*platform_call)(const PlatformDevice& dev, abi::PlatformCall& call, void* data) = nullptr;
+
+    // 64 bits of the CPU's true random number generator; false when it has none or it fails.
+    bool (*random)(uint64_t* out) = nullptr;
+    // This CPU drops all its translations, the kernel's global ones too (tlb_shootdown_all on each CPU).
+    void (*tlb_flush_global_cpu)() = nullptr;
+    // A kernel read that returns false instead of faulting
+    bool (*probe_read)(const void* va, uint64_t* out) = nullptr;
+    // After the last cpu_start, every started CPU in the kernel: start code may lose its mappings or rights
+    void (*cpus_started)() = nullptr;
+    // Raw general PMU group on the calling CPU, after successful setup.
+    // Instructions, cycles, reference cycles, LLC refs/misses, branches/misses.
+    bool (*task_pmu_read)(uint64_t* values) = nullptr;
+#ifdef KRNL_SELFTEST
+    // TLB self-test (tlbtest): a global kernel mapping of one page, and its removal on this CPU only
+    void* (*test_map_page)(PhysAddr pa) = nullptr;
+    void (*test_unmap_page)(void* va) = nullptr;
+    // NX self-test (nxtest): call the kernel's mapping of pa, which holds a ret (false when it faulted); store into
+    // the HAL's code and read-only data (how many stores went through).
+    bool (*probe_exec_phys)(PhysAddr pa) = nullptr;
+    uint32_t (*probe_write_image)() = nullptr;
+#endif
+    // Calibrated x86-64 TSC frequency, or zero when the clock is unsuitable.
+    uint64_t (*trace_tsc_hz)() = nullptr;
+    // Interrupted frame during on_timer_tick(): mode 1 = user (aux = fp), 2 = kernel (aux = caller), 3 = guest (aux = cs).
+    bool (*irq_sample)(Word& pc, Word& aux, uint8_t& mode) = nullptr;
 };
 
-// Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.
-inline uint64_t civil_to_unix(uint32_t y, uint32_t m, uint32_t d,
-                              uint32_t hh, uint32_t mm, uint32_t ss) {
-    if (y < 1970u || m < 1u || m > 12u || d < 1u || d > 31u) return 0u;
-    int64_t yr = static_cast<int64_t>(y) - (m <= 2u ? 1 : 0);
-    const int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
-    const uint32_t yoe = static_cast<uint32_t>(yr - era * 400);
-    const uint32_t doy = (153u * (m + (m > 2u ? static_cast<uint32_t>(-3) : 9u)) + 2u) / 5u + d - 1u;
-    const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    const int64_t days = era * 146097 + static_cast<int64_t>(doe) - 719468;
-    if (days < 0) return 0u;
-    return static_cast<uint64_t>(days) * 86400ULL +
-           static_cast<uint64_t>(hh) * 3600ULL +
-           static_cast<uint64_t>(mm) * 60ULL +
-           static_cast<uint64_t>(ss);
-}
+using abi::civil_to_unix;
 
 } // namespace hal
 

@@ -10,6 +10,7 @@
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "drivers/nic.h"
+#include "bond_hash.h"
 
 namespace net {
 
@@ -28,6 +29,9 @@ extern uint32_t g_pid;
 inline bool due(uint32_t t) { return static_cast<int32_t>(g_now - t) >= 0; }
 void wake_at(uint32_t t); // the timers run again at `t` or earlier
 uint32_t random32();
+bool secure_random(void* p, size_t n); // for keys; false while the kernel has no good seed
+bool utc_time(uint64_t* sec, uint32_t* nsec);
+uint64_t ram_bytes();
 
 // --- Addresses and text (addr.cc) ---
 
@@ -104,8 +108,8 @@ private:
 
 // --- Interfaces and neighbours (iface.cc) ---
 
-enum class IfKind : uint8_t { kLoopback, kWired, kWifi };
-enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter };
+enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard, kBridge, kVlan };
+enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
 
 struct IfAddr {
     Ip ip;
@@ -118,12 +122,56 @@ struct IfAddr {
 
 struct DhcpLease;
 struct Capture;
+struct Port;
+struct Iface;
+
+// Where a bridge has seen an Ethernet address last: on a port, or on the wire of an interface
+struct Station {
+    uint8_t mac[6]{};
+    bool used = false;
+    Port* port = nullptr;
+    Iface* wire = nullptr;
+    uint32_t seen = 0;
+};
+struct WgTunnel;
+
+struct Iface;
+// The 14 identity bytes of an LACP information TLV, in network order, then state.
+struct LacpInfo {
+    uint8_t id[14]{};
+    uint8_t state = 0;
+};
+
+enum class LacpRx : uint8_t { kDisabled, kExpired, kDefaulted, kCurrent };
+
+struct LacpPort {
+    LacpInfo actor, partner;
+    LacpRx rx = LacpRx::kDisabled;
+    uint32_t expires = 0, periodic = 0, tx_after = 0, attach_at = 0;
+    bool matched = false, attached = false, pending = false;
+};
+
+struct Bond : NicDev {
+    bool lacp = false, passive = false, fast = true;
+    BondHash hash = BondHash::kLayer23;
+    uint32_t min_links = 1, distributing = 0;
+    Vec<Iface*> ports;
+    Iface* selected = nullptr;
+    bool initialized = false;
+};
 
 struct Iface {
     char name[16]{};
     IfKind kind = IfKind::kWired;
     uint32_t unit = 0;
-    NicDev* nic = nullptr;
+    NicDev* nic = nullptr;       // null for the loopback and tunnels
+    WgTunnel* tunnel = nullptr;
+    Bond* bond = nullptr; // virtual NIC, owned by this interface
+    LacpPort lacp;
+    uint64_t bond_tx_frames = 0, bond_tx_bytes = 0; // data since joining, excluding slow protocols
+    bool was_up = false;
+    uint32_t saved_mtu4 = 0, saved_mtu6 = 0;
+    bool restore_mac = false;
     uint8_t mac[6]{};
     uint32_t mtu = 1500;  // of the hardware
     uint32_t mtu4 = 1500; // as configured by DHCP or a command
@@ -136,20 +184,81 @@ struct Iface {
     Vec<Ip> static_dns;
     DhcpLease* dhcp = nullptr;
     Capture* captures = nullptr;
-    uint8_t promisc_readers = 0;
+    Port* ports = nullptr;
+    Iface* bond_master = nullptr; // member of this bond
+    Iface* parent = nullptr; // VLAN lower interface
+    Iface* vlans = nullptr;
+    Iface* vlan_next = nullptr;
+    uint16_t vid = 0;
+    Iface* master = nullptr; // the bridge this interface is the wire of
+    Vec<Station> stations;   // of a bridge: a hash table by the address
+    size_t station_count = 0;
+    uint32_t promisc_readers = 0;
     bool restore_filter = false; // retry an unacknowledged reset on the next link poll
     uint8_t rs_left = 0; // router solicitations to send
     uint32_t rs_at = 0;
     bool slaac = false;
     uint32_t link_at = 0; // next carrier check
     uint32_t created = 0;
+    uint32_t vlan_zone = 0; // distinct across parents and interface recreation
     uint32_t active = 0;  // last frame received
     uint64_t rx_frames = 0, rx_bytes = 0, tx_frames = 0, tx_bytes = 0, dropped = 0;
     uint32_t rx6 = 0, tx6 = 0, ndp = 0;
+    bool allows_ports() const {
+        return (kind == IfKind::kWired || kind == IfKind::kBridge) && !vlans && !master && !bond_master && !bond;
+    }
     bool online() const { return up && link; }
-    uint32_t metric() const { return kind == IfKind::kLoopback ? 0u : (kind == IfKind::kWifi ? 600u : 100u) + unit; }
+    bool watched() const { return captures || ports || master; } // whole frames with checksums are needed
+    bool ether() const { return nic || parent || kind == IfKind::kBridge; } // has Ethernet frames and neighbors
+    bool bridges() const { return ports || kind == IfKind::kBridge; }
+    bool loopback() const { return kind == IfKind::kLoopback; }
+    uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
     uint32_t ip_mtu(bool v4) const { return v4 ? mtu4 : mtu6; }
 };
+
+int32_t iface_promisc(Iface* ifc, bool on); // counts its users
+void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
+void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow = {}); // to its hardware as it is, at least kMinFrame
+void link_changed(Iface* ifc);
+int32_t vlan_command(Words& w);
+void vlan_link(Iface* parent);
+void vlan_detach(Iface* i);
+void vlan_input(Iface* parent, const uint8_t* frame, size_t len);
+uint8_t* vlan_tag(Iface* i, const uint8_t* frame, size_t len);
+
+// --- Ethernet ports, one for each open file (port.cc) ---
+
+int32_t port_open(Iface* ifc, Port** out);
+void port_close(Port* p);
+void port_detach(Iface* ifc);
+
+// --- Bridges (port.cc): an interface of its own (br0) with ports and the wires of other interfaces, or a wired interface
+// with ports. The frames of the host's stack, of each port and of each wire go where their address was seen, else to all.
+
+// A frame that came in by a port or a wire; true if the stack of the bridge shall have it, too
+bool bridge_forward(Iface* sw, const uint8_t* frame, size_t len, Port* from_port, Iface* from_wire);
+void bridge_output(Iface* sw, const uint8_t* frame, size_t len); // of the stack
+int32_t bridge_add(const char* name, size_t n);                  // "br0"
+int32_t bridge_join(Iface* wire, Iface* sw);                     // a wired interface becomes a wire of the bridge
+void bridge_leave(Iface* wire);
+void bridge_free(Iface* ifc); // before an interface goes
+void bridge_text(const Iface* ifc, Text& out);
+uint32_t port_events(const Port* p);
+int32_t port_read(Port* p, uint8_t* dst, size_t n);
+int32_t port_write(Port* p, const uint8_t* src, size_t n);
+
+int32_t bond_create(const char* name, size_t n, bool lacp);
+void lacp_update(Iface* master);
+void lacp_withdraw(Iface* port);
+Iface* lacp_tx_port(const Bond* b, const uint8_t* frame, size_t len, BondFlow flow);
+void bond_tx(const Bond* b, const uint8_t* frame, size_t len, BondFlow flow);
+void lacp_input(Iface* port, const uint8_t* frame, size_t len);
+void lacp_status(const Iface* master, Text& t);
+bool lacp_collecting(const Iface* port);
+void port_tx(Iface* port, const uint8_t* frame, size_t len);
+int32_t bond_port(Iface* master, Iface* port, bool add);
+void bond_select(Iface* master);
+void bond_changed(Iface* master, bool carrier);
 
 // --- Per-open capture streams (capture.cc) ---
 
@@ -164,15 +273,17 @@ int32_t capture_read(Capture* c, uint8_t* dst, size_t n);
 struct Packet { // a packet kept for later
     Packet* next;
     size_t len;
+    BondFlow flow;
     alignas(8) uint8_t frame[];
 };
+Packet* keep_packet(const uint8_t* pkt, size_t len, BondFlow flow = {}); // a copy of an IP packet, at frame + kEthHdr
 
 extern Vec<Iface*> g_ifaces; // [0] is the loopback interface
 constexpr size_t kEthHdr = 14;
 constexpr size_t kMinFrame = 60;
 
 bool ifaces_init();
-void scan_nics();
+void scan_nics(const char* pci_slot = nullptr);
 void check_hotplug(); // USB adapters that came or went
 bool iface_remove(Iface* ifc);
 Iface* iface_named(const char* s, size_t n); // by name or PCI address
@@ -185,12 +296,17 @@ void iface_set_up(Iface* ifc, bool up);
 bool iface_configuring(); // an interface with a link waits for its first address
 void ifaces_timers();
 bool poll_all(); // receives what has arrived; true if there may be more
+void tx_kick_all(); // flushes batched TX doorbells on all NICs
 bool arm_wait(abi::Sqe& recv, uint32_t timeout); // false: poll again at once
 void note_wakeup(bool expired, uint32_t timeout); // after a wait without a message
 
 // `pkt` is an IP packet with kEthHdr writable bytes before it and room for a minimum frame.
 bool link_broadcast(const Iface* ifc, const Ip& ip); // all hosts, or all of a subnet of the link
-bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len);
+bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow flow = {});
+// Zero-copy scatter-gather TX; `pkt_hdr` has kEthHdr writable bytes before it and >= kMinFrame total buffer room.
+bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
+                     const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                     const TxOffload* offload);
 void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create);
 const uint8_t* neigh_mac(const Iface* ifc, const Ip& ip); // null while unresolved
 void neigh_resolve(Iface* ifc, const Ip& ip);
@@ -212,14 +328,15 @@ struct Route {
 struct Hop {
     Iface* ifc = nullptr;
     Ip next, src;
+    bool control = false; // DHCP, neighbour discovery and refusals of the packet filter, which it lets through
 };
 constexpr uint32_t kForever = 0xFFFFFFFFu;
 
-// Way to `dst`; `src` (or unspecified) and `ifc` (or null) restrict the choice.
-bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out);
+// Way to `dst`; `src` (or unspecified) and `ifc` (or null) restrict the choice. The packets of tunnels do not use tunnels.
+bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels = true);
 bool route_gateway(bool v4, Ip* via, Iface** ifc);
 bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s);
-bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via);
+bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via, const Origin* origin = nullptr);
 void route_drop(const Iface* ifc, const Origin* origin); // null = every origin
 void routes_timers();
 void routes_text(Text& out);
@@ -235,20 +352,27 @@ struct Rx {
     bool group;         // to a multicast or broadcast address
     const uint8_t* pkt; // whole IP packet, or its first fragment's headers
     size_t pkt_len;
+    bool csum_ok = false; // hardware already verified L4 checksum
 };
 
 extern bool g_forward;
 
 uint8_t* tx_l4(bool v4); // where the transport header of the next packet is built
 bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t ttl = 64, bool dont_fragment = false);
-void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group);
+// The same with the transport header anywhere, behind kEthHdr + 40 writable bytes.
+bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, size_t len, uint8_t ttl, bool dont_fragment);
+bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
+                   const uint8_t* l4_hdr, size_t l4_hdr_len,
+                   const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                   uint8_t ttl = 64, bool dont_fragment = false, const TxOffload* offload = nullptr);
+void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_ok = false);
 void ip_timers();
 void ip_text(Text& out);
 void ip_detach(const Iface* ifc);
 void ip_undeliverable(const uint8_t* pkt, size_t len); // the next hop of a queued packet does not answer
 
 enum class IcmpErr : uint8_t { kNoRoute, kNoHost, kNoPort, kTooBig, kExpired, kReassembly, kProhibited, kNoProto };
-void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu = 0);
+void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu = 0, bool control = false);
 void icmp_echo(const Hop& hop, const Ip& dst, uint16_t id, uint16_t seq);
 
 bool ndp_input(const Rx& rx, const uint8_t* m, size_t len);
@@ -282,7 +406,7 @@ struct Dgram {
 struct Udp {
     uint32_t id = 0;
     uint32_t open = 0; // files, one bit per kind
-    bool records = false; // /net/udp/datagram
+    bool records = false; // family-specific /net/udp/datagram or datagram6
     bool broadcast = false;
     bool nonblock = false;
     bool connected = false;
@@ -301,11 +425,14 @@ Udp* udp_create(); // with an unused port
 void udp_free(Udp* u);
 int32_t udp_bind(Udp* u, const Ip& ip, uint16_t port);
 int32_t udp_send(Udp* u, const Ip& dst, uint16_t port, const void* data, size_t len);
+// Sends `data`, behind kUdpRoom writable bytes for the headers, from `src` or an address that suits; not through tunnels.
+constexpr size_t kUdpRoom = kEthHdr + 40 + 8;
+int32_t udp_send_in_place(Udp* u, const Ip& src, const Ip& dst, uint16_t port, Iface* ifc, uint8_t* data, size_t len);
 void udp_pop(Udp* u);
 void udp_input(const Rx& rx, const uint8_t* d, size_t len);
 void udp_error(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
 void udp_detach(const Iface* ifc);
-// Sends one datagram to a link before it has an address.
+// Sends one datagram of the DHCP client, also before the link has an address.
 void udp_raw(Iface* ifc, const Ip& src, uint16_t sport, const Ip& dst, uint16_t dport, const void* data, size_t len);
 
 // --- TCP (tcp.cc) ---
@@ -317,8 +444,8 @@ enum class TcpState : uint8_t {
 
 Conn* tcp_create();
 void tcp_release(Conn* c); // the files are closed: sends what is queued, then goes away
-int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc);
-int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port);
+int32_t tcp_connect(Conn* c, const Ip& ip, uint16_t port, uint16_t lport, Iface* ifc, const Ip& local);
+int32_t tcp_listen(Conn* c, const Ip& ip, uint16_t port, bool single_family);
 Conn* tcp_accept(Conn* c);
 void tcp_shutdown(Conn* c);
 void tcp_abort(Conn* c);
@@ -332,6 +459,8 @@ int32_t tcp_error(const Conn* c); // kErrOk while usable
 bool tcp_readable(const Conn* c); // data, or the end of the stream
 bool tcp_congested(const Conn* c); // more is queued than a writer may leave behind
 void tcp_input(const Rx& rx, const uint8_t* seg, size_t len);
+void tcp_refuse(const Rx& rx, const uint8_t* seg, size_t len, bool control = false); // with a reset
+bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu);
 void tcp_detach(const Iface* ifc);
 void tcp_flush(); // acknowledgements of what poll_all() received
@@ -339,6 +468,17 @@ void tcp_timers();
 void tcp_text(const Conn* c, Text& out);
 void tcp_remote(const Conn* c, Ip* ip, uint16_t* port);
 void tcp_local(const Conn* c, Ip* ip, uint16_t* port);
+
+// --- WireGuard (wg.cc) ---
+
+int32_t wg_add(const char* name, size_t n); // "wg0", ...
+void wg_free(Iface* ifc);
+void wg_detach(const Iface* ifc); // forgets endpoints that are on that link
+int32_t wg_set_up(Iface* ifc, bool up);
+int32_t wg_command(Iface* ifc, Words& w);
+bool wg_output(Iface* ifc, const uint8_t* pkt, size_t len);
+void wg_timers();
+void wg_text(const Iface* ifc, Text& out);
 
 // --- Queries of /net/{dns,ping,ping6,ntp,tftp} (query.cc) ---
 
@@ -355,10 +495,22 @@ const Vec<char>& query_result(const Query* q);
 void query_echo(const Rx& rx, uint16_t id, uint16_t seq);
 void queries_timers();
 
+// --- Packet filter (firewall.cc, conntrack.cc) ---
+
+extern bool g_firewall; // there are rules; the functions for packets are called only then
+bool fw_in(const Rx& rx, const uint8_t* d, size_t len); // the whole datagram; false = drop
+bool fw_out(const Hop& hop, const Ip& dst, const uint8_t* pkt, size_t have, size_t len); // `have` of `len` bytes are at `pkt`
+bool fw_forward(const Rx& rx, const Hop& hop);
+Packet* fw_released(); // fragments that waited for the one just forwarded
+int32_t fw_load(const char* text, size_t n, Text& why); // replaces all rules or none
+void fw_text(Text& out);
+void fw_connections(Text& out);
+void fw_timers();
+
 // --- Files (files.cc) ---
 
 bool files_init();
-void files_message(const abi::IpcMsg& msg);
+void files_message(abi::IpcMsg& msg);
 void files_retry(); // answers waiting requests that can go on
 void files_timers();
 

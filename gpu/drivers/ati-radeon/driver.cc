@@ -3,50 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "radeon_internal.h"
-#include "drivers/amd-common/legacy_3d_draw.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::radeon {
-
-
-uintptr_t radeon_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001E0000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20020000U);
-#else
-    return driver_fixed_va(0x101E0000U);
-#endif
-}
 
 RadeonDev g_radeon{};
 
 void radeon_invalidate_cache(RadeonDev* r) {
-    r->reg_cache_valid = false;
     r->pipe_valid = r->pipe_stipple_valid = false;
-    r->last_rb3d_cntl  = 0xFFFFFFFFu;
-    r->last_blendcntl  = 0xFFFFFFFFu;
-    r->last_zstencil   = 0xFFFFFFFFu;
-    r->last_stencilref = 0xFFFFFFFFu;
-    r->last_pp_cntl    = 0xFFFFFFFFu;
-    r->last_pp_misc    = 0xFFFFFFFFu;
-    r->last_pp_fog     = 0xFFFFFFFFu;
-    r->last_se_cntl    = 0xFFFFFFFFu;
-    r->last_dst_off    = 0xFFFFFFFFu;
-    r->last_dst_pitch  = 0xFFFFFFFFu;
-    r->last_z_off      = 0xFFFFFFFFu;
-    r->last_z_pitch    = 0xFFFFFFFFu;
-    r->last_re_tl      = 0xFFFFFFFFu;
-    r->last_re_wh      = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < 2u; ++i) {
-        r->last_txfilter[i] = 0xFFFFFFFFu;
-        r->last_txformat[i] = 0xFFFFFFFFu;
-        r->last_txoffset[i] = 0xFFFFFFFFu;
-        r->last_txsize[i]   = 0xFFFFFFFFu;
-        r->last_txpitch[i]  = 0xFFFFFFFFu;
-        r->last_txcblend[i] = 0xFFFFFFFFu;
-        r->last_txablend[i] = 0xFFFFFFFFu;
-    }
 }
 
 RadeonChipset radeon_classify(uint16_t dev_id) {
@@ -58,6 +21,30 @@ RadeonChipset radeon_classify(uint16_t dev_id) {
             return RadeonChipset::kR100;
         case abi::kPciDevAtiRv200:
             return RadeonChipset::kRv200;
+        case abi::kPciDevAtiR200Bb:
+        case abi::kPciDevAtiR200Qh:
+        case abi::kPciDevAtiR200Ql:
+        case abi::kPciDevAtiR200Qm:
+            return RadeonChipset::kR200;
+        case abi::kPciDevAtiRv250If:
+        case abi::kPciDevAtiRv250Ig:
+        case abi::kPciDevAtiM9Ld:
+        case abi::kPciDevAtiM9Lf:
+        case abi::kPciDevAtiM9Lg:
+            return RadeonChipset::kRv250;
+        case abi::kPciDevAtiRv2805960:
+        case abi::kPciDevAtiRv2805961:
+        case abi::kPciDevAtiRv2805962:
+        case abi::kPciDevAtiRv2805964:
+        case abi::kPciDevAtiRv2805965:
+        case abi::kPciDevAtiM9p5c61:
+        case abi::kPciDevAtiM9p5c63:
+            return RadeonChipset::kRv280;
+        case abi::kPciDevAtiRs3005834:
+        case abi::kPciDevAtiRs3005835:
+        case abi::kPciDevAtiRs3507834:
+        case abi::kPciDevAtiRs3507835:
+            return RadeonChipset::kRs300;
         default:
             return RadeonChipset::kRv100;
     }
@@ -67,11 +54,14 @@ const char* radeon_chip_name(RadeonChipset c) {
     switch (c) {
         case RadeonChipset::kR100:  return "ati-r100";
         case RadeonChipset::kRv200: return "ati-rv200";
+        case RadeonChipset::kR200:  return "ati-r200";
+        case RadeonChipset::kRv250: return "ati-rv250";
+        case RadeonChipset::kRv280: return "ati-rv280";
+        case RadeonChipset::kRs300: return "ati-rs300";
         default:                    return "ati-rv100";
     }
 }
 
-const i2c::BitBangOps kRadeonDdcOps = {radeon_ddc_set, radeon_ddc_get_sda, radeon_ddc_get_scl};
 
 void radeon_wait_fifo(uintptr_t mmio, uint32_t entries) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
@@ -254,7 +244,9 @@ void radeon_init_2d(RadeonDev* r) {
     w32(mmio, kRegScBottomRight, (0x1FFFu << 16) | 0x1FFFu);
     w32(mmio, kRegDpWriteMask, 0xFFFFFFFFu);
     w32(mmio, kRegIsyncCntl, 0x0000001Fu); // Hardware 2D<->3D auto-sync
-    w32(mmio, kRegSeCntlStatus, kSeTclBypass);
+    // R200: SE_VAP_CNTL_STATUS and RE_CNTL, the TCL bypassed only on the IGP as in the X driver
+    const bool vap = radeon_is_r200(r->chipset) && r->chipset != RadeonChipset::kRs300;
+    w32(mmio, kRegSeCntlStatus, vap ? 0u : kSeTclBypass);
     w32(mmio, kRegSeCoordFmt, 0u);
     radeon_flush_caches_mmio(mmio);
     radeon_invalidate_cache(r);
@@ -279,6 +271,35 @@ void radeon_fill(RadeonDev* r, uint32_t off, uint32_t pitch, uint32_t cpp, const
     if (!r->cp_enabled) radeon_wait_idle(&r->base);
 }
 
+namespace {
+size_t r100_vram_bytes(const RadeonDev& r) {
+    const uint32_t hw_mem = r32(r.mmio, kRegConfigMemSize);
+    size_t vram = 32u * 1024u * 1024u;
+    if (hw_mem >= 4u * 1024u * 1024u && hw_mem < vram) vram = hw_mem;
+    return vram;
+}
+
+// Memory the CPU sees through BAR0 (as Linux r100_vram_init_sizes): the IGP's share of the north bridge from NB_TOM; the
+// second aperture only on the RV280's second generation PCI interface, one otherwise (no multifunction check)
+size_t r200_vram_bytes(const RadeonDev& r) {
+    uint32_t mem = r32(r.mmio, kRegConfigMemSize);
+    if (r.chipset == RadeonChipset::kRs300) {
+        const uint32_t tom = r32(r.mmio, kRegNbTom);
+        mem = ((tom >> 16) - (tom & 0xFFFFu) + 1u) << 16;
+        w32(r.mmio, kRegConfigMemSize, mem);
+    } else if (!mem) {
+        mem = 8u * 1024u * 1024u;
+        w32(r.mmio, kRegConfigMemSize, mem);
+    }
+    size_t aper = r32(r.mmio, kRegConfigAperSize);
+    if (r.chipset == RadeonChipset::kRv280) {
+        w32(r.mmio, kRegHostPathCntl, r32(r.mmio, kRegHostPathCntl) | kHdpAperCntl);
+        aper *= 2u;
+    }
+    return aper && aper < mem ? aper : mem;
+}
+} // namespace
+
 } // namespace fb::radeon
 
 namespace fb {
@@ -299,18 +320,13 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Read internal memory controller framebuffer base (MC_FB_LOCATION[15:0] << 16) & VRAM size (up to 32 MiB).
     const uint32_t mc_loc = r32(r.mmio, kRegMcFbLocation);
     r.mc_fb_base = (mc_loc & 0xFFFFu) << 16;
-    const uint32_t hw_mem = r32(r.mmio, kRegConfigMemSize);
-    size_t vram = 32u * 1024u * 1024u;
-    if (hw_mem >= 4u * 1024u * 1024u && hw_mem < vram) vram = hw_mem;
+    size_t vram = radeon_is_r200(r.chipset) ? r200_vram_bytes(r) : r100_vram_bytes(r);
     if (pinfo.bar[0].map_size < vram) vram = static_cast<size_t>(pinfo.bar[0].map_size);
 
     r.base.name        = radeon_chip_name(r.chipset);
     r.base.hw_present  = true;
     r.base.hw_2d_accel = true;
     r.base.hw_3d_accel = true;
-    r.base.hw_warp1    = true;
-    r.base.hw_dual_tex = true;
-    r.base.hw_tex16    = true;
     r.base.hw_stencil  = true;
     r.base.hw_cursor   = true;
     r.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
@@ -322,20 +338,10 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_set_mode           = radeon_hw_set_mode;
     r.base.hw_set_scanout        = radeon_hw_set_scanout;
     r.base.hw_wait_idle          = radeon_wait_idle;
-    r.base.hw_clear_z16          = radeon_hw_clear_z16;
-    r.base.hw_clear_z24s8        = radeon_hw_clear_z24s8;
-    r.base.hw_draw_gouraud_tri   = radeon_hw_draw_gouraud_tri;
-    r.base.hw_draw_tex_tri       = radeon_hw_draw_tex_tri;
-    r.base.hw_draw_tex_tris      = radeon_hw_draw_tex_tris;
-    r.base.hw_draw_tex_tris_f    = radeon_hw_draw_tex_tris_f;
-    r.base.hw_draw_dual_tex_tris = radeon_hw_draw_dual_tex_tris;
-    r.base.hw_draw_dual_tex_tris_f = radeon_hw_draw_dual_tex_tris_f;
-    r.base.hw_set_3d_state       = amd_common::amd_set_3d_state<RadeonDev>;
-    legacy_3d_bind_hooks<RadeonDev>(r.base);
-    r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
-    radeon_init_pipe(r.base);
+    if (radeon_is_r200(r.chipset)) r200_init_pipe(r.base);
+    else radeon_init_pipe(r.base);
 
     // Claim PCI IRQ for CP software-interrupt fence completion.
     if (pinfo.irq != 0u) {
@@ -346,11 +352,12 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Allocate 16 KiB contiguous <4 GiB DMA memory for the CP bus-mastering ring buffer.
     // Activates automatically if CP microcode is already running; otherwise uses MMIO FIFO.
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, radeon_dma_va_base(), 16384u, 0, 132);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 16384u, 0, 132);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + 16384u <= 0x100000000ULL) {
-        r.cp_dma_va = radeon_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + 16384u <= 0x100000000ULL) {
+        r.cp_dma_va = static_cast<uintptr_t>(dma_va);
         r.cp_dma_pa = static_cast<uint32_t>(dma_pa);
         auto* z = reinterpret_cast<uint8_t*>(r.cp_dma_va);
         for (size_t i = 0; i < 16384u; ++i) z[i] = 0;

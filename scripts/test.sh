@@ -34,8 +34,8 @@ for arg in "$@"; do
     --smp) SMP=1 ;;
     --intel-pci) INTEL_PCI=1 ;;
     --limits) limits; exit 0 ;;
-    riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
-    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
+    riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64|mipsel|mips) TARGETS+=("$arg") ONLY=1 ;;
+    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64|mipsel|mips]..." >&2; exit 2 ;;
     esac
 done
 if [[ $INTEL_PCI == 1 ]]; then
@@ -44,8 +44,18 @@ if [[ $INTEL_PCI == 1 ]]; then
         make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
     done
 elif [[ $ONLY == 0 ]]; then
-    TARGETS=(riscv64 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
+    TARGETS=(riscv64 riscv32 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
+if [[ $SMP == 1 && $ONLY == 1 ]]; then
+    for arch in "${TARGETS[@]}"; do
+        case $arch in
+        riscv64|riscv32|aarch64|x86_64) ;;
+        *) echo "$0: --smp has no run with more CPUs for $arch" >&2; exit 2 ;;
+        esac
+    done
+fi
+
+python3 scripts/test-trace.py
 
 test_arch() {
     local arch=$1 cpus=${2:-2}
@@ -60,19 +70,40 @@ test_arch() {
     local dl_pattern='\[dltest\] PASS \(needed=OK ctor=OK tls=OK pthread_tls=OK dlopen=OK fork=OK\)'
     # ld.lld creates no relocatable programs for it
     [[ $arch == sparc64 ]] && pie_pattern='\[sh\] pie SKIP' && dl_pattern='\[sh\] dltest SKIP'
-    rm -f build/test-disk.img
+    # Arches that boot with a device tree in QEMU: the HAL has to pass it
+    local fdt_pattern=''
+    [[ $arch == ppc || $arch == ppc64 || $arch == aarch64 || $arch == riscv64 || $arch == riscv32 || $arch == sparc64 ]] &&
+        fdt_pattern='\[kern\] fdt: nodes=[1-9]'
+    local img=build/${arch}/test-disk.img # tests of other architectures can run at the same time
+    rm -f "$img"
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
-        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all > /dev/null
-        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=build/test-disk.img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
+        make --no-print-directory ARCH="${arch}" DISK_IMG=$img all > /dev/null
+        out="$(timeout 60 script -qec "make --no-print-directory ARCH=${arch} DISK_IMG=$img run" /dev/null < /dev/null 2>&1 | tr -d '\r' || true)"
     else
-        make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
-        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
+        make --no-print-directory ARCH="${arch}" DISK_IMG="$img" all "$img" > /dev/null
+        out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=$img run < /dev/null 2>&1 || true)"
     fi
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
+    # usr/include and the rivr tools (cat, test, sort, httpget, ...) come with the native rivr compiler, which not
+    # every arch has: there only the core ext2 checks pass, and `test` is no program.
+    local usr_dir='usr/ '
+    local ext2_pat='\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)'
+    local wait1_pat='\[sh\] wait pid=[0-9]+ exit=1'
+    if [[ ! -f build/${arch}/user/rivr_native.elf ]]; then
+        usr_dir=''
+        ext2_pat='\[sh\] ext2_rw FAIL \(h=1 m=1 w=1 u=1 r=1 e=1 p=1 '
+        wait1_pat='\[sh\] bg FAIL: no such program'
+    fi
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
+    if grep -q '\[kern\] BUG:' <<<"${out}"; then
+        echo "FAIL (${arch}): kernel bug: $(grep -m1 '\[kern\] BUG:' <<<"${out}")"
+        echo "${out}"
+        exit 1
+    fi
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
+    local missing=""
     # The fault and the watchdog must refer to the server started by restarttest.
     tmpfs_pid=$(sed -nE 's/.*\[sh\] server_restart OK .*respawned=#([0-9]+), read=OK\).*/\1/p' <<<"$sh_out")
     for pattern in \
@@ -84,22 +115,21 @@ test_arch() {
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] boot/ dev/ etc/ ext2/ net/ proc/ srv/ tmp/' \
+        "\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ ${usr_dir}var/" \
         '\[sh\] \$ mounts' \
-        'cons-srv /dev/cons devfs rw 0 0' \
+        'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
-        '\[sh\] cons\(kind=' \
-        '\[sh\] \$ cat /ext2/etc/motd' \
+        '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
-        '\[sh\] \$ cat /net/mac' \
-        '\[sh\] \$ cat /net/arp' \
+        '\[sh\] \$ cat /dev/net/mac' \
+        '\[sh\] \$ cat /dev/net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
         '\[sh\] lo loopback mtu 65535 up link' \
         "$route_pattern" \
-        '\[sh\] \$ cat /net/dns' \
+        '\[sh\] \$ cat /dev/net/dns' \
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         '\[sh\] ip=' \
@@ -121,8 +151,8 @@ test_arch() {
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
-        '\[sh\] disk_exec OK \(/ext2/tmp/bin/hello, bytes=[0-9]+, exit=0' \
-        '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
+        '\[sh\] disk_exec OK \(/var/tmp/bin/hello, bytes=[0-9]+, exit=0' \
+        '^(\[sh\] pipeline_out=)?lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
         '\[sh\] smp_xcore_pipe OK \(rx=hello-from-core1! exit=0\)' \
@@ -137,18 +167,19 @@ test_arch() {
         'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=ext2,tmpfs mount_read=OK umount=ENOENT\)' \
-        '\[sh\] klog_syslog OK \(klog=OK syslog=/ext2/var/log/syslog exit=0\)' \
+        '\[sh\] klog_syslog OK \(klog=OK syslog=/var/log/syslog exit=0\)' \
         '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
-        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/ext2/tmp/rc\)' \
-        '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
+        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/var/tmp/rc\)' \
+        '\[sh\] multiuser_svc OK \(uid_perm=OK svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         "$pie_pattern" \
         "$dl_pattern" \
+        "$fdt_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
         '\[sh\] lost_memory OK \(perf=OK init=OK blk=OK killed=OK\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
@@ -156,49 +187,51 @@ test_arch() {
         '\[sh\] ns_scale OK \(unshare=OK whiteout=OK shm16k=OK exit=0\)' \
         '\[sh\] net2_rng OK \(backlog=2 dhcp=OK urandom=OK\)' \
         '\[sh\] posix_libc OK \(fork_pipe=OK malloc=OK snprintf=OK urandom=OK exit=0\)' \
-        '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
+        "${ext2_pat}" \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
-        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
+        '\[sh\] trace OK' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
-        '\[sh\] pipeline_out=last-line-ok' \
+        '^(\[sh\] pipeline_out=)?last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
-        '\[sh\] stat /ext2/etc kind=2' \
+        '\[sh\] stat /etc kind=2' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
-        '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
+        '^(\[sh\] pipeline_out=)?MULTI-PROC-PIPE!' \
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
-        '\[sh\] wait pid=[0-9]+ exit=1' \
-        'PATH=/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
+        "${wait1_pat}" \
+        'PATH=/bin:/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \
         '\[sh\] server_restart OK \(killed=#4, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
+        '\[init\] tmpfs-srv #4 ended, another task took its exit status' \
         "\[kern\] user fault isolated! killing task #$tmpfs_pid \(tmpfs-srv\)" \
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
         '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
-        '\[sh\] 0:svc\(/dev/cons\) 1:ticks' \
+        '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
         '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
-        '\[sh\] cap_audit OK \(init=0xff cons=0x3 blk=0x6 net=0xa sh=0x70\)' \
-        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 tmpfs-srv:#4 restarts=0' \
+        '\[sh\] cap_audit OK \(init=0x1ff cons=0x3 blk=0x6 net=0xa sh=0x170\)' \
+        '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[filetest\] POSIX tty OK' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '^\[sh\] \$ env' '^PATH=/ext2/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
-        '\[sh\] pipeline_out=hello-grep-ok' \
-        '\[sh\] pipeline_out=first-line' \
-        '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
+        '^\[sh\] \$ env' '^PATH=/bin:/ext2/bin:/boot' '^TMPDIR=/tmp' '^USER=krnl' \
+        '^(\[sh\] pipeline_out=)?hello-grep-ok' \
+        '^(\[sh\] pipeline_out=)?first-line' \
+        '^(\[sh\] pipeline_out=)?(00000000  )?6b 72 6e 6c' \
         '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
         '\[sh\] rshd_pty OK \(rx=pty-rsh-ok exit=0\)' \
-        '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats svc 0/ ' \
-        '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
+        '\[sh\] ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf trace loadavg limits taskstats (cpuidle )?svc 0/ ' \
+        '\[sh\] .* bus/ .*cpu/ (dt/ )?null zero random urandom klog kcons power rtc ticks time ' \
         '\[sh\] cd: /nonexistent: no such directory' \
-        '\[sh\] cd: /ext2/persist: not a directory' \
-        '\[sh\] \$ cd /ext2' \
-        '\[sh\] /ext2$' \
+        '\[sh\] cd: /persist: not a directory' \
+        '\[sh\] \$ cd /$' \
+        '\[sh\] /$' \
         '\[sh\] \$ cat persist' \
         '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ c1_cache=[0-9]+ tasks=[0-9]+' \
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
@@ -208,19 +241,26 @@ test_arch() {
         "\[kern\] all client tasks exited"
     do
         if ! grep -Eq "${pattern}" <<<"${out}" && ! grep -Eq "${pattern}" <<<"${sh_out}"; then
-            echo "FAIL (${arch}): missing expected pattern: ${pattern}"
-            echo "--- Full output ---"
-            echo "${out}"
-            exit 1
+            missing+="FAIL (${arch}): missing expected pattern: ${pattern}"$'\n'
         fi
     done
+    if [[ -n $missing ]]; then
+        echo "--- Full output ---"
+        echo "${out}"
+        echo -n "$missing"
+        exit 1
+    fi
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ||
+          "${arch}" == mips* && "${arch}" != "mips64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
+        local probe_pattern='cpu1 t='
+        [[ $arch == x86_64 ]] && probe_pattern="\\[sh\\] cpu_probe OK \\(cpus=${cpus}\\)"
         for pattern in \
             "$smp_pattern" \
-            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]'
+            'cpu1 t=[0-9]+ sw=[1-9][0-9]* sys=[1-9][0-9]* ipi=[0-9]+ idle=[01]' \
+            "$probe_pattern"
         do
             if ! grep -Eq "${pattern}" <<<"${sh_out}" && ! grep -Eq "${pattern}" <<<"${out}"; then
                 echo "FAIL (${arch}): missing SMP evidence: ${pattern}"
@@ -230,9 +270,15 @@ test_arch() {
         done
     fi
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+    if [[ $arch == x86 ]] && ! grep -Fq '[vmtest] vm86 PASS' <<<"${out}"; then
+        echo "FAIL (${arch}): the VM86 guest did not run"
+        grep -F '[vmtest]' <<<"${out}" || true
+        exit 1
+    fi
+
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"
+            echo "FAIL (${arch}): missing sh cat /etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -273,8 +319,8 @@ test_arch() {
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "virtio-blk\(.*virtio-net\(" <<<"${out}"; then
-            echo "FAIL (${arch}): missing /dev/bus VirtIO device registry entries"
+        if ! grep -q "blk0: virtio-blk (" <<<"${out}" || ! grep -Eq "eth0 wired .* driver virtio-net " <<<"${out}"; then
+            echo "FAIL (${arch}): the VirtIO disk or network card has no driver"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -287,7 +333,8 @@ test_arch() {
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[0-9]+" \
             "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
-            "virtio-blk\(.*virtio-net\("
+            "blk0: virtio-blk \(" \
+            "eth0 wired .* driver virtio-net "
         do
             if ! grep -Eq "${netpat}" <<<"${out}" && ! grep -Eq "${netpat}" <<<"${sh_out}"; then
                 echo "FAIL (${arch}): missing real VirtIO-net-pci pattern: ${netpat}"
@@ -298,7 +345,7 @@ test_arch() {
     # Verify real PCI bus enumeration & devmgr driver binding on PCI-capable platforms.
     if [[ "${arch}" != "mips64" ]]; then
         if grep -q '\[libctest\] path_max skipped' <<<"${out}"; then
-            echo "FAIL (${arch}): libctest found no /ext2"
+            echo "FAIL (${arch}): libctest found no /var/tmp"
             exit 1
         fi
         if ! grep -q '\[sh\] sync OK' <<<"${sh_out}"; then
@@ -318,11 +365,11 @@ test_arch() {
     fi
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
-        dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 status=none
-        if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
+        dd if="$img" of=build/test-ext2-${arch}.img bs=512 skip=2048 status=none
+        if ! /sbin/e2fsck -fn build/test-ext2-${arch}.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
-            /sbin/e2fsck -fn build/test-ext2.img || true
+            /sbin/e2fsck -fn build/test-ext2-${arch}.img || true
             exit 1
         fi
     fi
@@ -334,11 +381,90 @@ for arch in "${TARGETS[@]}"; do
     test_arch "$arch"
     # A migrated boot service can fault even when the shell exits zero.
     # Repeat all checks on modern VirtIO in addition to the standalone SMP boot.
-    if [[ $SMP == 1 && ( $arch == riscv64 || $arch == aarch64 ) ]]; then
+    if [[ $SMP == 1 && ( $arch == riscv64 || $arch == riscv32 || $arch == aarch64 ) ]]; then
         test_arch "$arch" 4
     fi
 done
+# Swapping under memory pressure, in an interactive x86_64 build (a console session, as test-users.py)
+if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
+    echo "=== Testing x86_64 swap: 64 MiB, page 0 of the areas, no swap onto ext2, swap full ==="
+    if ! swap_out="$(python3 scripts/test-swap.py 2>&1)"; then
+        echo "FAIL (x86_64-swap)"
+        echo "${swap_out}"
+        exit 1
+    fi
+    echo "PASS (x86_64-swap)"
+    # TCG keeps global entries across interrupts and idle, so a missing flush of them shows (KVM may flush on its own).
+    # The self-test code is only in the SELFTEST=1 kernel.
+    echo "=== Testing x86_64 kernel TLB shootdown and NX (tlbtest nxtest, 4 CPUs) ==="
+    make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/krnl.bzImage
+    tlb_out="$(timeout 30 qemu-system-x86_64 -accel tcg -machine pc -smp 4 -nographic -no-reboot -m 256M -net none \
+        -kernel build/x86_64-efi-selftest/krnl.bzImage -append "console=ttyS0 tlbtest nxtest" < /dev/null 2>&1 || true)"
+    if ! grep -q '\[kern\] tlb self-test: OK' <<<"${tlb_out}" || ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${tlb_out}" ||
+       ! grep -q '\[hal\] nx: kernel code .* read-only, the rest not executable' <<<"${tlb_out}"; then
+        echo "FAIL (x86_64-tlb): $(grep -a 'self-test\|\[hal\] nx' <<<"${tlb_out}")"
+        exit 1
+    fi
+    echo "PASS (x86_64-tlb)"
+    # EFI only: the zstd module frames inside the image's read-only data go to the PMM and must be writable
+    echo "=== Testing x86_64 EFI NX with released module frames (nxtest) ==="
+    make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI
+    efi_out="$(timeout 120 qemu-system-x86_64 -machine q35,accel=kvm:tcg -smp 2 -nographic -no-reboot -m 1G -net none \
+        -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+        -kernel build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI -append "console=ttyS0 nxtest" < /dev/null 2>&1 || true)"
+    if ! grep -Eq '\[hal\] nx self-test: [1-9][0-9]* module frame pages released, 0 not writable' <<<"${efi_out}" ||
+       ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${efi_out}"; then
+        echo "FAIL (x86_64-efi-nx): $(grep -a 'self-test\|\[hal\] nx' <<<"${efi_out}")"
+        exit 1
+    fi
+    echo "PASS (x86_64-efi-nx)"
+fi
+smp_many() {
+# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
+# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
+ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
+while read -r arch cpus cores limit args; do
+    [[ " ${TARGETS[*]} " == *" ${arch} "* ]] || continue
+    echo "=== Testing ${cpus} CPUs (${arch}) ==="
+    rm -f build/test-disk.img
+    # The self-test kernel: test-swap.py leaves the interactive one behind
+    make -s ARCH="$arch" DISK_IMG=build/test-disk.img all build/test-disk.img
+    blk="virtio-blk-device" net="virtio-net-device" boot=()
+    case $arch in
+    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
+    x86_64)
+        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
+        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
+    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
+    esac
+    qemu=qemu-system-$arch
+    [[ $arch == x86 ]] && qemu=qemu-system-i386
+    # shellcheck disable=SC2086
+    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
+        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
+        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
+          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
+    if [[ $cores != 0 ]]; then
+        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
+    fi
+    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
+        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
+    fi
+    for pat in "${pats[@]}"; do
+        if ! grep -Eq "${pat}" <<<"${many_out}"; then
+            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
+            echo "${many_out}"
+            exit 1
+        fi
+    done
+    echo "PASS (${arch} ${cpus} CPUs)"
+done <<'ROWS'
+x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
+ROWS
+}
 if [[ $ONLY == 1 ]]; then
+    [[ $SMP == 1 ]] && smp_many
     exit 0
 fi
 
@@ -352,10 +478,15 @@ e1k_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-null -device e1000,netdev=net0,mac=52:54:00:12:34:56 \
     -netdev user,id=net1 -device e1000,netdev=net1,mac=52:54:00:12:34:57 -device pci-testdev \
-    -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+    -kernel build/x86-pc-bios/krnl.elf -append root=UUID=$(/sbin/blkid -p -O 1048576 -s UUID -o value build/test-disk.img) < /dev/null 2>&1 || true)"
 for pat in \
-    'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
+    'eth0 wired mac 52:54:00:12:34:56 driver e1000 pci [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] ' \
+    '\[sh\] ext2_rw OK ' \
     'dma memory of a driver that did not stop its device ok' \
+    'io ports of a driver are its I/O BARs ok' \
+    'smbus ports of a driver are its SMBus base 0x[0-9a-f]+\+16, PM -1, IMC 0, stranger -4 ok' \
+    'agp gart only for the driver of the device ok' \
+    '\[kern\] runtime mmio: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] framebuffer seen from the first address space ok' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
@@ -384,7 +515,7 @@ fb_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M 
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[sh\] hid_input OK \(drv=virtio-input kbd=A mouse=5,2,L\)' \
-    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK \(320x200x32 pitch=1280 fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=bochs-vbe hw=1 hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
     '\[sh\] gpu_drv OK \(drv=bochs-vbe-drv 320x200x32 pitch=1280\)' \
     '\[sh\] hid_drv OK \(drv=virtio-input-drv hw=1\)' \
     '\[sh\] exit 0'
@@ -428,16 +559,14 @@ echo "=== Testing x86_64 UEFI Q35 (ACPI MADT + IOAPIC + AHCI + GOP) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86_64 DISK_IMG=build/test-disk.img build/test-disk.img
 cp build/test-disk.img build/test-spare.img
-# PCI discovery sees the add-in controller first. The onboard ICH9
-# carries both the spare disk and the FAT disk.
+# PCI discovery sees the add-in controller first, with the root disk. The spare disk is alone on the onboard
+# ICH9: blk-srv lets the controller go when the self test detaches it, for the standalone ahci-drv.
 q35_out="$(timeout 60 qemu-system-x86_64 -machine q35 -smp 4 -nographic -no-reboot -m 128M \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -drive file=build/test-spare.img,format=raw,if=none,id=hd1 \
     -device ahci,id=bootahci -device ide-hd,drive=hd0,bus=bootahci.0 \
     -device ide-hd,drive=hd1,bus=ide.0 \
-    -drive format=raw,file=fat:rw:build/x86_64-efi/esp,if=none,id=esp0 \
-    -device ide-hd,drive=esp0,bus=ide.1 \
     -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append root=/dev/blk0p2 \
     -device pcie-root-port,id=rp0,slot=1 -device pci-testdev \
     -device pcie-root-port,id=rp1,slot=2 \
@@ -447,6 +576,8 @@ for pat in \
     '\[acpi\] madt cpus=4 lapic=0xfee00000 ioapic=0xfec00000 ioapics=1 lines=24 iso0=2 ecam=0x[0-9a-f]+ buses=0\.\.[0-9]+' \
     '\[smp\] online_cpus=4 mask=0xf ipi_all=OK' \
     'dma memory of a driver that did not stop its device ok' \
+    'io ports of a driver are its I/O BARs ok' \
+    'agp gart only for the driver of the device ok' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] acpi=ok cpus=4 lapic=0xfee00000 ioapic=0xfec00000 hpet=0x[0-9a-f]+( hpet_hz=[1-9][0-9]*)? ecam=0x[0-9a-f]+ bus=0\.\.[0-9]+' \
     '\[sh\] ext2_rw OK' \
@@ -457,7 +588,7 @@ for pat in \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
     '\[sh\] blk_drv OK \(drv=ahci-drv pid=[0-9]+ caps=0x2 mbr=0x55aa\)' \
     '\[sh\] httpd OK \(meminfo=200 fs=200 exit=0\)' \
-    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z_]+=[^ ]+)* px=0x112233 term=OK\)' \
+    '\[sh\] fb_gfx OK .*drv=boot-fb hw=1 hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
     '\[sh\] exit 0'
 do
     if ! grep -Eq "${pat}" <<<"${q35_out}"; then
@@ -489,68 +620,40 @@ if [[ $INTEL_PCI == 1 ]]; then
 fi
 
 if [[ $SMP == 1 ]]; then
-# CPU data is sized at boot; with 8 GiB the firmware loads the kernel above 4 GiB.
-# Each row: arch, CPUs, SMT cores (0 = no SMT), time limit, QEMU arguments.
-ones() { printf 'f%.0s' $(seq $(($1 / 4))); }
-while read -r arch cpus cores limit args; do
-    echo "=== Testing ${cpus} CPUs (${arch}) ==="
-    rm -f build/test-disk.img
-    make -s ARCH="$arch" DISK_IMG=build/test-disk.img build/test-disk.img
-    blk="virtio-blk-device" net="virtio-net-device" boot=()
-    case $arch in
-    x86) blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on" boot=(-kernel build/x86-pc-bios/krnl.elf) ;;
-    x86_64)
-        blk="virtio-blk-pci,disable-modern=on" net="virtio-net-pci,disable-modern=on"
-        boot=(-drive if=pflash,format=raw,readonly=on,file="$OVMF" -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI) ;;
-    *) boot=(-kernel "build/${arch}-qemu-virt/krnl.elf") ;;
-    esac
-    qemu=qemu-system-$arch
-    [[ $arch == x86 ]] && qemu=qemu-system-i386
-    # shellcheck disable=SC2086
-    many_out="$(timeout "$limit" "$qemu" $args -nographic -no-reboot \
-        -drive file=build/test-disk.img,format=raw,if=none,id=hd0 -device "$blk,drive=hd0" \
-        -netdev user,id=net0 -device "$net,netdev=net0" "${boot[@]}" -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
-    pats=("\[smp\] online_cpus=${cpus} mask=0x$(ones "$cpus") ipi_all=OK"
-          '\[sh\] thread_futex OK' '\[sh\] sched_prio OK \(prio=OK aff=OK exit=0\)' '\[sh\] exit 0')
-    if [[ $cores != 0 ]]; then
-        pats+=("\[smp\] smt: cores=${cores} threads=${cpus}" '\[sh\] smt_place OK')
-    fi
-    if [[ $args == *"-cpu max"* && $arch == x86_64 ]]; then
-        pats+=("\[acpi\] madt cpus=${cpus} .*x2apic=on")
-    fi
-    for pat in "${pats[@]}"; do
-        if ! grep -Eq "${pat}" <<<"${many_out}"; then
-            echo "FAIL (${arch} ${cpus} CPUs): missing expected pattern: ${pat}"
-            echo "${many_out}"
-            exit 1
-        fi
-    done
-    echo "PASS (${arch} ${cpus} CPUs)"
-done <<'ROWS'
-x86_64 32 16 90 -machine pc -cpu max -smp 32,cores=16,threads=2 -m 8G
-ROWS
+    smp_many
 fi
 
-echo "=== Testing NVMe PCIe Storage + ext2 (x86, zero-BootInfo) ==="
+# Root on other disks than virtio; the size of an SD card is a power of two
+while read -r disk opts; do
+echo "=== Testing ${disk} + ext2 (x86, zero-BootInfo) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
-nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
+[[ $disk != sdhci ]] || truncate -s 128M build/test-disk.img
+# shellcheck disable=SC2086
+disk_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device nvme,drive=hd0,serial=krnl-nvme \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    $opts \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=on \
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+# The NIC is a virtio 1.0 device without legacy registers
 for pat in \
+    'eth0 wired mac 52:54:00:12:34:56 driver virtio-net .*up link' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
     '\[sh\] exit 0'
 do
-    if ! grep -Eq "${pat}" <<<"${nvme_out}"; then
-        echo "FAIL (nvme): missing expected pattern: ${pat}"
-        echo "${nvme_out}"
+    if ! grep -Eq "${pat}" <<<"${disk_out}"; then
+        echo "FAIL (${disk}): missing expected pattern: ${pat}"
+        echo "${disk_out}"
         exit 1
     fi
 done
-echo "PASS (nvme)"
+echo "PASS (${disk})"
+done <<'ROWS'
+nvme -device nvme,drive=hd0,serial=krnl-nvme
+sdhci -device sdhci-pci -device sd-card,drive=hd0
+ROWS
 
 # One USB controller serves a keyboard, a mouse, a disk, an Ethernet adapter and a sound card at once
 while read -r hc speed opts; do
@@ -568,7 +671,6 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[kern\] spawned task #5 \(usb-srv\)' \
-    'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:000[13] ${speed} cfg=1/1 if=0:blk-srv" \
@@ -603,11 +705,36 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-r
 build/test-hid-report | grep -v '^ok'
 rm -f build/test-hid-report
 
+echo "=== Task PMU accounting and trace export (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -I. -Iinclude scripts/test-task-pmu.cc -o build/test-task-pmu
+build/test-task-pmu
+rm -f build/test-task-pmu
+g++ -std=c++20 -O2 scripts/pmu-report.cc scripts/pmu-report-data.cc -o build/test-trace-pmu-report
+PMU_REPORT=build/test-trace-pmu-report python3 scripts/test-trace-pmu.py
+rm -f build/test-trace-pmu-report
+
 echo "=== Energy and idle state counters of Intel CPUs (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -Iinclude -Iuser -Ihwmon -I. -o build/test-cpu-power scripts/test-cpu-power.cc hwmon/cpu/intel_power.cc
 build/test-cpu-power
 rm -f build/test-cpu-power
+
+echo "=== Intel performance counters (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-llc scripts/test-llc.cc
+build/test-llc
+rm -f build/test-llc
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined \
+    -fno-sanitize-recover=undefined -o build/test-pmu-report scripts/test-pmu-report.cc scripts/pmu-report-data.cc
+build/test-pmu-report
+rm -f build/test-pmu-report
+
+echo "=== Kernel-only AMD K7 SYSCFG and IORR allow-list (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -I. \
+    -o build/test-k7-regs scripts/test-k7-regs.cc
+build/test-k7-regs
+rm -f build/test-k7-regs
 
 echo "=== x86 system clock from the cycle counters (host) ==="
 g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
@@ -762,9 +889,10 @@ fi
 echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+# The disk is a virtio 1.0 device without legacy registers
 multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -device virtio-blk-pci,drive=hd0,disable-legacy=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -netdev user,id=net1,net=10.0.3.0/24 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
     -netdev user,id=net2,net=10.0.4.0/24 -device rtl8139,netdev=net2,mac=52:54:00:12:34:58 \
@@ -807,6 +935,56 @@ do
     fi
 done
 echo "PASS (x86_64-pxe)"
+
+echo "=== Testing x86_64 with two displays (one gpu-srv each, GL on card 1) ==="
+make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j4
+two_out="$(python3 - <<'PYEOF'
+import os, re, subprocess, threading, time
+cmd = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-no-reboot", "-m", "256M", "-nographic",
+       "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF']}",
+       "-drive", "format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide", "-vga", "std", "-device", "bochs-display,addr=0x5"]
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+out = bytearray()
+def collect():
+    while chunk := os.read(proc.stdout.fileno(), 8192):
+        out.extend(chunk)
+reader = threading.Thread(target=collect)
+reader.start()
+def command(line, done=b"$ ", limit=60):
+    deadline, seen = time.monotonic() + limit, out.count(done)
+    if line:
+        proc.stdin.write(line + b"\n"); proc.stdin.flush()
+    while out.count(done) <= seen and time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+command(b"")
+command(b"echo start gpu-srv > /proc/svc", b"serving /dev/fb1")
+card1 = re.search(rb"\[init\] gpu-srv #(\d+) runs with pci=00:05\.0 bound", out)
+for line in (b"GPU_CARD=1 gldemo 1", b"cat /dev/fb1/ctl", b"cat /dev/fb0/ctl") + ((b"cat /proc/" + card1[1] + b"/status",) if card1 else ()):
+    command(line)
+proc.kill()
+reader.join()
+# Kernel lines split the others
+print(re.sub(r"\[kern\][^\n]*\n", "", out.decode(errors="replace")))
+PYEOF
+)"
+for pat in \
+    '\[init\] gpu-srv card0 pci=00:02\.0 console' \
+    '\[init\] gpu-srv card1 pci=00:05\.0' \
+    '\[gpu-srv\] serving /dev/fb0 /dev/dri/card0 pci=00:02\.0 console drv=boot-fb' \
+    '\[gpu-srv\] serving /dev/fb1 /dev/dri/card1 pci=00:05\.0 drv=bochs-vbe' \
+    '\[gldemo\] drv=bochs-vbe 320x200 ' \
+    '\[gldemo\] done rendered=1 .* err=0' \
+    '320x200x32 .*drv=bochs-vbe .* pipe_sw=[1-9]' \
+    '1280x800x32 .*drv=boot-fb .* pipe_sw=0 ' \
+    'pid=[0-9]+ name=gpu-srv .* caps=0x2 '
+do
+    if ! grep -Eq "${pat}" <<<"${two_out}"; then
+        echo "FAIL (x86_64-two-displays): missing expected pattern: ${pat}"
+        echo "${two_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-two-displays)"
 
 if [ -r /dev/dri/renderD128 ]; then
     echo "=== Testing x86_64 VirtIO-GPU VirGL 3D (OpenGL gldemo/glgears + Vulkan SPIR-V vkdemo) ==="

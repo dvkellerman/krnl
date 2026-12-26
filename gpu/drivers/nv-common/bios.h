@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi VBIOS: image shadowing, BIT, DCB 4.x, CCB, connector, GPIO and output device tables
+// NVIDIA NV30 to Fermi VBIOS: image shadowing, BIT, DCB 2.x to 4.x, CCB, connector, GPIO and output device tables
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -37,12 +37,14 @@ struct DcbOutput {
     bool duallink = false;
     uint32_t crt_maxfreq = 0; // kHz
     uint16_t hasht = 0, hashm = 0;
+    uint8_t dp_bw = 0, dp_lanes = 0; // DisplayPort MxLR as link rate / 27 MHz (0x06..0x1e) and MxLM lane count
 };
 bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out);
 
-inline constexpr uint8_t kCcbUnused = 0xff, kCcbNvioBit = 0x05, kCcbNvioAux = 0x06, kCcbPmgr = 0x80;
+inline constexpr uint8_t kCcbUnused = 0xff, kCcbNv04Bit = 0x00, kCcbNv4eBit = 0x04, kCcbNvioBit = 0x05, kCcbNvioAux = 0x06, kCcbPmgr = 0x80;
+// NV04_BIT: drive and sense are VGA CRTC indices; NV4E_BIT: drive is the register 0x600800 + drive
 struct CcbEntry {
-    uint8_t type = kCcbUnused, drive = kCcbUnused, share = kCcbUnused, auxch = kCcbUnused;
+    uint8_t type = kCcbUnused, drive = kCcbUnused, share = kCcbUnused, auxch = kCcbUnused, sense = kCcbUnused;
 };
 bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e);
 uint8_t ccb_default(const Bios& b, bool secondary); // CCB index of the primary/secondary bus
@@ -63,6 +65,24 @@ struct OcfgEntry {
 bool ied_outp_match(const Bios& b, uint16_t type, uint16_t mask, OutpEntry& e);
 bool ied_ocfg_match(const Bios& b, const OutpEntry& o, uint8_t proto, uint8_t flags, OcfgEntry& e);
 uint16_t ied_oclk_match(const Bios& b, uint16_t cmp, uint32_t khz);
+
+// DP info table from BIT 'd' versions 0x30 and 0x40-0x42 (nouveau bios/dp.c): per output scripts BeforeLinkTraining,
+// AfterLinkTraining, EnableSpread, DisableSpread, DisableLT and the link rate script table.
+struct DpOutp {
+    uint32_t table = 0, data = 0;
+    uint16_t type = 0, mask = 0;
+    uint16_t script[5]{};
+    uint16_t lnkcmp = 0;
+    uint8_t ver = 0, flags = 0;
+};
+struct DpCfg {
+    uint8_t pc = 0, dc = 0, pe = 0, tx_pu = 0; // post cursor 2, drive current, pre-emphasis, TX power-up
+};
+bool dp_outp_match(const Bios& b, uint16_t type, uint16_t mask, DpOutp& out);
+// Drive settings for the requested post cursor 2, voltage swing and pre-emphasis levels (0-3 each).
+bool dp_cfg_match(const Bios& b, const DpOutp& o, uint8_t pc, uint8_t vs, uint8_t pe, DpCfg& out);
+// The link rate script of the lnkcmp table for `bw` (link rate / 27 MHz), 0 if none.
+uint16_t dp_lnkcmp(const Bios& b, const DpOutp& o, uint8_t bw);
 
 // DCB GPIO table (bios/gpio.c): `n`-th raw entry address and its version, 0 past the end.
 inline constexpr uint8_t kGpioUnused = 0xff;

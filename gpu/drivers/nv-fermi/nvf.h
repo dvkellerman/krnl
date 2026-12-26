@@ -5,6 +5,9 @@
 #pragma once
 
 #include "drivers/nv-common/gpu.h"
+#include "drivers/nv-common/gr_gf100.h"
+#include "drivers/nv-common/pushbuf.h"
+#include "drivers/nv-common/vm_gf100.h"
 
 namespace fb::nvf {
 
@@ -16,29 +19,23 @@ using nv::Mmio;
 using nv::Pramin;
 using nv::VramHeap;
 
-inline constexpr uint32_t kGpcMax = 32;
-inline constexpr uint32_t kTpcMax = 64;
+using nv::gf100::GrTopo;
+using nv::gf100::kGpcMax;
+using nv::gf100::kTpcMax;
 
-// One shared GPU VM: VRAM is mapped linearly (kind 0) at kVmBase and, for the BAR1-visible part, again through
-// the block-linear color and depth kinds so gpu-srv BOs can be used as textures, render targets and zeta.
-inline constexpr uint64_t kVmBlBase = 0x2000000000ull; // block-linear color alias (kind 0xfe) of BAR1
-inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
-inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
-inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
-inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
-// storage kinds of envytools gf100_vm.xml (uncompressed)
-inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
-                          kKindBlColor = 0xfe;
+using nv::gf100::kKindBlColor;
+using nv::gf100::kKindPitch;
+using nv::gf100::kKindZ16;
+using nv::gf100::kKindZ24S8;
+using nv::gf100::kKindZ32F;
+using nv::gf100::kKindZ32S8;
+using nv::gf100::kVmBlBase;
+using nv::gf100::kVmZ16Base;
+using nv::gf100::kVmZ24Base;
+using nv::gf100::kVmZ32FBase;
+using nv::gf100::kVmZ32S8Base;
 
 inline constexpr uint64_t kUserdSize = 128 * 0x1000;
-
-struct GrTopo {
-    uint32_t gpc_nr = 0, rop_nr = 0, tpc_total = 0, tpc_max = 0, sm_nr = 0;
-    uint32_t screen_tile_row_offset = 0;
-    uint8_t tpc_nr[kGpcMax]{};
-    uint8_t tile[kTpcMax]{};
-    struct { uint8_t gpc, tpc; } sm[kTpcMax]{};
-};
 
 struct Gr {
     GrTopo topo;
@@ -97,42 +94,10 @@ void gr_poll_errors(Device& d);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
-// lost.cc: gives the channel up and drops the 2D and fixed-function hooks; the pipe hooks stay, gpu-srv refuses
+// lost.cc: gives the channel up and drops the 2D hooks and 3D flags; the pipe hooks stay, gpu-srv refuses
 // their work while hw_lost
 void accel_lost(Device& d);
 
-// Push buffer writer: method headers per cl906f, data written straight into the BAR1 ring.
-class Pb {
-public:
-    Pb(Device& d, uint32_t words) : d_(d), p_(push_reserve(d, words)), end_(p_ ? p_ + words : nullptr) {}
-    ~Pb() {
-        if (p_) push_commit(d_, p_);
-    }
-    Pb(const Pb&) = delete;
-    Pb& operator=(const Pb&) = delete;
-
-    [[nodiscard]] bool ok() const { return p_ != nullptr; }
-    void word(uint32_t v) {
-        if (p_ && p_ < end_) *p_++ = abi::cpu_to_le32(v);
-        else if (p_) d_.fail("push: reservation overflow");
-    }
-    void hdr(uint32_t op, uint32_t subc, uint32_t mthd, uint32_t n) { word(op | n << 16 | subc << 13 | mthd >> 2); }
-    template <class... V> void sq(uint32_t subc, uint32_t mthd, V... v) {
-        hdr(0x20000000, subc, mthd, sizeof...(v));
-        (word(static_cast<uint32_t>(v)), ...);
-    }
-    void ni(uint32_t subc, uint32_t mthd, uint32_t n) { hdr(0x60000000, subc, mthd, n); }
-    void one_inc(uint32_t subc, uint32_t mthd, uint32_t n) { hdr(0xa0000000, subc, mthd, n); }
-    // Immediate form carries 13 data bits; wider values use a one-word method packet.
-    void imm(uint32_t subc, uint32_t mthd, uint32_t v) {
-        if (v <= 0x1fff) hdr(0x80000000, subc, mthd, v);
-        else sq(subc, mthd, v);
-    }
-
-private:
-    Device& d_;
-    volatile uint32_t* p_;
-    volatile uint32_t* end_;
-};
+using Pb = nv::Pb<Device>;
 
 } // namespace fb::nvf

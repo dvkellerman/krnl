@@ -33,6 +33,7 @@ start, so SMBus, CPU temperature and power counters have their drivers without a
 since `_PRT` is usually a method that returns other lines for the I/O APIC. An entry gives a line, or names an interrupt
 link (`PNP0C0F`). A link keeps the line of its `_CRS` when `_PRS` offers it; otherwise it gets the least used one
 through `_SRS`.
+The kernel itself does not touch the router: functions have the lines of the firmware until then, and without ACPI.
 
 The kernel takes the list with `kDevMapPciRoutes`. It knows no ACPI: an entry is bus, device, pin, line, trigger and
 polarity. Functions behind a bridge without entries use those of the bridge, with the pin rotated by the slot. Drivers
@@ -65,6 +66,39 @@ acpi eval '\_SB.PCI0._STA'
 acpi eval '\_SB.PCI0.ABCD' 3 text @00ff   # integer, string and buffer arguments
 acpi event
 ```
+
+## Laptop hotkeys
+
+For a PS/2 keyboard sending extended Set-1 codes, E0 2E and E0 30
+adjust the first sound card by five percentage points. E0 20 toggles
+mute once per press. Check `vol` and `mute` in `cat /dev/snd/controlC0`.
+The ordinary D, C and B codes have no E0 prefix and stay keyboard input.
+
+Use `acpi event` to check for brightness notifications. The button
+driver handles 0x86 (up) and 0x87 (down) from a device providing
+`_BCL` levels. It steps the brightness reported by `/dev/fb0/ctl` by
+five percentage points within 5–100%. This needs a graphics driver
+that exposes the brightness control. A keyboard that produces neither
+notification needs a separate source of key direction.
+
+## Intel HD Graphics 620 panel brightness
+
+On the HP EliteBook 1040 G4 (8086:5916), start `gpu-srv` if it is not
+already running. Read `brightness=` from `cat /dev/fb0/ctl` and record
+the original value. Use `echo set brightness 60 > /dev/fb0/ctl` to set
+60%, then repeat with the original value to restore it. The driver
+accepts 1–100% when the eDP panel and its firmware-configured PWM are
+active. It changes only the duty cycle. On this laptop ACPI `_BQC`
+echoed the level requested through `_BCM` even when the screen stayed
+at full brightness.
+
+On the 1040 G4 with DSDT OEM ID `HPQOEM` and table ID `8417`, the
+keyboard sends extended Set-1 codes E0 12 (down) and E0 17 (up).
+The HID service steps the backlight by five percentage points per
+press within 5–100%. Plain E and I stay keyboard input. From 100%, four
+down presses and one up press should give 85%. For a more visible test,
+start at 30% and press up ten times to reach 80%. Restore the original
+level after testing.
 
 ## Eee PC panel brightness
 

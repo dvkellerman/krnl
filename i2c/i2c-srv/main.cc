@@ -3,10 +3,34 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/i2c.h"
+#include "abi/modinfo.h"
 #include "busses/busses.h"
+#include "common/vec.h"
 #include "common/ring_client.h"
 #include "sensors/sensors.h"
 #include "../../gpu/core/mem.h"
+
+#ifndef KRNL_VF2_I2C
+#define KRNL_VF2_I2C 0
+#endif
+
+KRNL_MOD_NAME("i2c-srv");
+KRNL_MOD_ROLE("i2c");
+KRNL_MOD_CAPS("server");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_PCI_CLASS("0c:05");
+KRNL_MATCH_PCI_CLASS("0c:80");
+KRNL_MATCH_PCI("8086:9d60");
+KRNL_MATCH_PCI("8086:9d61");
+KRNL_MATCH_ACPI("ACPI0001");
+KRNL_MATCH_ACPI("ACPI0005");
+KRNL_MATCH_DT("brcm,bcm2835-i2c");
+#if KRNL_VF2_I2C
+KRNL_MATCH_DT("snps,designware-i2c");
+#endif
+KRNL_MATCH_DT("allwinner,sun6i-a31-i2c");
+KRNL_MATCH_DT("bcm-i2c");
+KRNL_MATCH_DT("sunxi-twi");
 
 namespace {
 
@@ -36,13 +60,14 @@ struct Pending {
     uint32_t fid;
 };
 
-enum class FidKind : uint8_t { kFree, kList, kSpd, kAdapter };
+enum class FidKind : uint8_t { kFree, kDir, kList, kSpd, kAdapter };
 
 struct Fid {
     FidKind      kind = FidKind::kFree;
     uint32_t     adapter = 0;
     uint32_t     client = 0;
     uint16_t     uid = 0;
+    uint32_t     caps = 0; // of the client at its last write
     Vec<uint8_t> req;    // request bytes collected over (possibly chunked) writes
     Vec<uint8_t> resp;   // I2cResp + data of the last transaction
 };
@@ -235,23 +260,26 @@ bool protected_addr(uint16_t a) {
     return (a >= 0x50 && a <= 0x57) || (a >= 0x30 && a <= 0x37) || (a >= 0x09 && a <= 0x0B);
 }
 
-// SPD EEPROMs and their write-protect/page commands, and the charger, manager and battery of a Smart Battery System
-// are off limits unless root forces it.
+// Writes need kCapHwCtl. SPD EEPROMs and their write-protect/page commands, and the charger, manager and battery of a
+// Smart Battery System are off limits unless kCapHwCtl forces it.
 int32_t check_policy(const abi::I2cReq& r, const abi::I2cMsg* msgs, const Fid& f) {
     const bool force = (r.flags & abi::kI2cReqForce) != 0;
-    if (force) return f.uid == 0 ? 0 : abi::kErrPerm;
+    const bool ctl = (f.caps & abi::kCapHwCtl) != 0;
+    if (force) return ctl ? 0 : abi::kErrPerm;
     if (r.op == static_cast<uint16_t>(abi::I2cReqOp::kSmbus)) {
         const auto op = static_cast<abi::I2cSmbusOp>(r.smbus);
         const bool writes = !r.read || op == abi::I2cSmbusOp::kProcCall || op == abi::I2cSmbusOp::kBlockProcCall;
+        if (writes && !ctl) return abi::kErrPerm;
         return (writes && protected_addr(r.addr)) ? abi::kI2cErrDenied : 0;
     }
     for (uint32_t i = 0; i < r.nmsgs; ++i) {
         const abi::I2cMsg& m = msgs[i];
-        if ((m.flags & abi::kI2cMsgRead) || !protected_addr(m.addr)) continue;
+        if (m.flags & abi::kI2cMsgRead) continue;
         // A one-byte offset write followed by a read of the same device only sets the pointer.
         const bool pointer = m.len == 1 && i + 1 < r.nmsgs && (msgs[i + 1].flags & abi::kI2cMsgRead) &&
                              msgs[i + 1].addr == m.addr;
-        if (!pointer) return abi::kI2cErrDenied;
+        if (!pointer && !ctl) return abi::kErrPerm;
+        if (!pointer && protected_addr(m.addr)) return abi::kI2cErrDenied;
     }
     return 0;
 }
@@ -485,9 +513,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kHwmonPath[] = "/dev/hwmon/i2c";
     const int32_t ep_i2c = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kI2cPath),
                                                               sizeof(kI2cPath) - 1, 1, 20));
-    const int32_t ep_hwmon = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep_hwmon = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kHwmonPath),
-                                                                  sizeof(kHwmonPath) - 1, 0, 21));
+                                                                  sizeof(kHwmonPath) - 1, 0, 21), 0644));
     if (ep_i2c < 0 || ep_hwmon < 0) {
         i2c::host_log("[i2c] cannot register /dev/i2c or /dev/hwmon/i2c");
         usr::exit(ring, 1);
@@ -531,20 +559,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             continue;
         }
 
-        if (op == abi::OpCode::kOpen) {
+        if (op == abi::OpCode::kOpen || (op == abi::OpCode::kStat && msg.fid == 0)) {
             const size_t n = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data) - 1;
             uint32_t idx = 0;
-            if ((n == 1 && msg.data[0] == '.') || (n == 3 && msg.data[0] == 'c' && msg.data[1] == 't' && msg.data[2] == 'l')) {
-                status = fid_alloc(FidKind::kList, 0, msg);
-            } else if (n == 3 && msg.data[0] == 's' && msg.data[1] == 'p' && msg.data[2] == 'd') {
-                status = fid_alloc(FidKind::kSpd, 0, msg);
-            } else if (parse_index(msg.data, n, &idx) && idx < g->buses.size()) {
-                status = fid_alloc(FidKind::kAdapter, idx, msg);
-            } else {
-                status = abi::kErrNoEnt;
-            }
+            FidKind kind = FidKind::kFree;
+            if (n == 0 || (n == 1 && msg.data[0] == '.')) kind = FidKind::kDir;
+            else if (n == 3 && msg.data[0] == 'c' && msg.data[1] == 't' && msg.data[2] == 'l') kind = FidKind::kList;
+            else if (n == 3 && msg.data[0] == 's' && msg.data[1] == 'p' && msg.data[2] == 'd') kind = FidKind::kSpd;
+            else if (parse_index(msg.data, n, &idx) && idx < g->buses.size()) kind = FidKind::kAdapter;
+            if (kind == FidKind::kFree) status = abi::kErrNoEnt;
+            else if (op == abi::OpCode::kStat) status = (kind == FidKind::kDir ? 2 : 4) << 28;
+            else status = fid_alloc(kind, idx, msg);
         } else if (op == abi::OpCode::kStat) {
-            status = 0;
+            const Fid* const f = fid_get(msg.fid);
+            status = !f ? static_cast<int32_t>(abi::kErrBadFd) : (f->kind == FidKind::kDir ? 2 : 4) << 28;
         } else {
             Fid* f = fid_get(msg.fid);
             if (!f) {
@@ -560,6 +588,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (op == abi::OpCode::kRead) {
                 if (!shm_buf) {
                     status = abi::kErrInval;
+                } else if (f->kind == FidKind::kDir) {
+                    usr::Vec<char> names;
+                    bool ok = names.append("ctl\0spd", 7);
+                    for (size_t i = 0; i < g->buses.size(); ++i) ok = names.push('\0') && names.fmt("%u", static_cast<unsigned>(i)) && ok;
+                    status = ok ? static_cast<int32_t>(usr::read_slice(names.data(), names.size(), msg.file_offset, shm_buf, msg.len))
+                                : static_cast<int32_t>(abi::kErrNoMem);
                 } else if (f->kind == FidKind::kList) {
                     if (msg.file_offset == 0) build_list();
                     status = copy_text(g->list_snapshot, msg, shm_buf);
@@ -576,7 +610,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kList) {
                 const char* cmd = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data)) ? nullptr : msg.data;
                 const bool ok = cmd && msg.len >= 4 && cmd[0] == 's' && cmd[1] == 'c' && cmd[2] == 'a' && cmd[3] == 'n' && (msg.len == 4 || cmd[4] == '\n');
-                status = msg.client_uid ? static_cast<int32_t>(abi::kErrPerm) : ok ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrInval);
+                status = (msg.client_caps & abi::kCapHwCtl) == 0 ? static_cast<int32_t>(abi::kErrPerm) : ok ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrInval);
                 if (status > 0) scan(ring);
             } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kAdapter) {
                 const char* src = shm_buf ? shm_buf : (msg.shm_id ? nullptr : msg.data);
@@ -586,6 +620,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     set_resp(*f, abi::kErrInval, nullptr, 0);
                     status = abi::kErrInval;
                 } else {
+                    f->caps = msg.client_caps;
                     f->req.append(reinterpret_cast<const uint8_t*>(src), n);
                     status = static_cast<int32_t>(n);
                     if (f->req.size() >= sizeof(abi::I2cReq)) {

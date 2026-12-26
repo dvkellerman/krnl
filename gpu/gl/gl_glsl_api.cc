@@ -224,13 +224,11 @@ void glUseProgram(GLuint prog) {
         if (!p->linked) return set_err(GL_INVALID_OPERATION);
     }
     if (ctx().in_begin || ctx().xfb.recording()) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
     // Finish collected vertices while their program is still alive. A switch
     // between two pipe programs stays ordered in the same command stream.
-    // Preserve the submit boundary when entering or leaving legacy 3D.
     const bool batch = (ctx().caps & abi::kDrmCapBufferedFlip) ||
                        (ctx().pipe_caps.features2 & abi::kPipeFeat2ProgramBatch);
-    if (prog && st->cur_name && batch && has_glsl(ctx()) && !old_3d(ctx())) glsl_imm_flush();
+    if (prog && st->cur_name && batch && has_glsl(ctx())) glsl_imm_flush();
     else flush_cs();
     state_changed(kSgAll);
     const GLuint old_name = st->cur_name;
@@ -368,7 +366,7 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar* name) {
     ProgObj* p = program(prog);
     if (!p || !name) return;
     if (index >= kMaxAttribs) return set_err(GL_INVALID_VALUE);
-    if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
+    if (usr::starts_with(name, "gl_")) return set_err(GL_INVALID_OPERATION);
     bind_name(*p, p->bind_off, p->bind_loc, name, index);
 }
 
@@ -380,7 +378,7 @@ void glBindFragDataLocationIndexed(GLuint prog, GLuint color, GLuint index, cons
     if (!p || !name) return;
     const sl::Options& o = S()->opt;
     if (index > 1u || color >= (index ? o.max_dual_source_draw_buffers : o.max_draw_buffers)) return set_err(GL_INVALID_VALUE);
-    if (name[0] == 'g' && name[1] == 'l' && name[2] == '_') return set_err(GL_INVALID_OPERATION);
+    if (usr::starts_with(name, "gl_")) return set_err(GL_INVALID_OPERATION);
     bind_name(*p, p->frag_off, p->frag_loc, name, color | (index ? kFragIndex1 : 0u));
 }
 
@@ -424,7 +422,7 @@ GLint frag_output(GLuint prog, const GLchar* name, uint32_t& index) {
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
-    if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
+    if (!name || usr::starts_with(name, "gl_")) return -1;
     return sl::find_frag_output(p->prg, name, cstr_len(name), &index);
 }
 } // namespace
@@ -444,7 +442,7 @@ GLint glGetAttribLocation(GLuint prog, const GLchar* name) {
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
-    if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
+    if (!name || usr::starts_with(name, "gl_")) return -1;
     return sl::find_attrib(p->prg, name, cstr_len(name));
 }
 
@@ -466,7 +464,7 @@ GLint glGetUniformLocation(GLuint prog, const GLchar* name) {
     ProgObj* p = program(prog);
     if (!p) return -1;
     if (!p->linked) { set_err(GL_INVALID_OPERATION); return -1; }
-    if (!name || (name[0] == 'g' && name[1] == 'l' && name[2] == '_')) return -1;
+    if (!name || usr::starts_with(name, "gl_")) return -1;
     uint32_t u, e;
     if (!sl::find_uniform(p->prg, name, cstr_len(name), u, e) || p->prg.uniforms[u].location == sl::kNoSlot) return -1;
     return static_cast<GLint>(p->prg.uniforms[u].location + e);

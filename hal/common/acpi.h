@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "hal/hal.h"
+#include "hw/i8254.h"
 
 namespace hal {
 
@@ -67,6 +68,8 @@ struct AcpiInfo {
     uint8_t  gic_version = 0;         // 2, 3, or 4 from MADT GICD
     uint64_t gicd_base = 0;
     uint64_t gicc_base = 0;
+    uint64_t gicv_base = 0, gich_base = 0; // of a GICv2 with the virtualization extensions
+    uint32_t gic_maintenance = 0;          // its interrupt, 0: none
     static constexpr size_t kMaxGicr = 4;
     uint32_t gicr_count = 0;
     uint64_t gicr_base[kMaxGicr]{};
@@ -457,6 +460,7 @@ inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
                 }
                 const uint64_t gicc = rd64(tbl + off + 32u);
                 if (gicc != 0 && out.gicc_base == 0) out.gicc_base = gicc;
+                if (out.gic_maintenance == 0) out.gicv_base = rd64(tbl + off + 40u), out.gich_base = rd64(tbl + off + 48u), out.gic_maintenance = rd32(tbl + off + 56u);
                 const uint64_t gicr = rd64(tbl + off + 60u);
                 if (gicr != 0 && out.gicr_count == 0) {
                     out.gicr_base[0] = gicr;
@@ -602,8 +606,7 @@ inline void parse_hpet(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
 inline bool scan_rsdp_range(uintptr_t start, uintptr_t end, uint64_t& rsdp_out) {
     for (uintptr_t a = start; a + 20u <= end; a += 16u) {
         const auto* p = reinterpret_cast<const uint8_t*>(a);
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+        if (memcmp(p, "RSD PTR ", 8) == 0) {
             if (!checksum_ok(p, 20u)) continue;
             const uint8_t rev = p[15u];
             if (rev >= 2u && (a + 36u > end || !checksum_ok(p, 36u))) continue;
@@ -748,8 +751,7 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     out = AcpiInfo{};
     if (rsdp_pa == 0 || rsdp_pa + 20ULL > max_phys) return false;
     const auto* rsdp = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(rsdp_pa));
-    if (!(rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D' && rsdp[3] == ' ' &&
-          rsdp[4] == 'P' && rsdp[5] == 'T' && rsdp[6] == 'R' && rsdp[7] == ' ')) {
+    if (memcmp(rsdp, "RSD PTR ", 8) != 0) {
         return false;
     }
     if (!acpi_detail::checksum_ok(rsdp, 20u)) return false;
@@ -901,17 +903,16 @@ inline uint64_t hpet_read_counter(const HpetState& hpet) {
 
 // Converts an HPET tick delta into a clamped 16-bit PIT channel 0 countdown (1..65535 ticks at 1193182 Hz).
 inline uint32_t hpet_delta_to_pit(uint64_t delta_hpet, const HpetState& hpet) {
-    constexpr uint64_t kPitHz = 1'193'182ULL;
     if (delta_hpet == 0ULL || hpet.freq_hz == 0ULL) return 1u;
     // Any delta >= 1 second exceeds the maximum 16-bit PIT period (~54.9 ms).
     if (delta_hpet >= hpet.freq_hz) return 65535u;
     uint64_t pit = 0ULL;
     if (hpet.freq_hz <= 0xFFFFFFFFULL) {
-        pit = (delta_hpet * kPitHz) / hpet.freq_hz;
+        pit = (delta_hpet * hw::kPitBaseHz) / hpet.freq_hz;
     } else {
         // Fallback for hypothetical >4.29 GHz HPET: scale down by 1000.
         const uint64_t khz = hpet.freq_hz / 1000u;
-        pit = ((delta_hpet / 1000u) * kPitHz) / (khz ? khz : 1u);
+        pit = ((delta_hpet / 1000u) * hw::kPitBaseHz) / (khz ? khz : 1u);
     }
     if (pit < 1ULL) pit = 1ULL;
     if (pit > 65535ULL) pit = 65535ULL;

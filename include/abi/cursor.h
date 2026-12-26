@@ -36,7 +36,7 @@ enum class Shape : uint8_t {
 
 inline bool valid_asset(const uint8_t* data, size_t len, uint8_t* out_count = nullptr, uint8_t* out_dim = nullptr) {
     if (!data || len < kAssetHdrBytes) return false;
-    if (data[0] != 'K' || data[1] != 'C' || data[2] != 'U' || data[3] != 'R') return false;
+    if (__builtin_memcmp(data, "KCUR", 4) != 0) return false;
     const uint8_t cnt = data[4];
     const uint8_t dim = data[5];
     if (cnt == 0 || dim == 0 || dim > kCursorSize) return false;
@@ -108,9 +108,9 @@ inline void encode_2bpp_planes_msb(const uint32_t* argb64x64, uint8_t out[1024])
     }
 }
 
-// Encode 64x64 ARGB8888 cursor into 2bpp AND/XOR masks LSB-first (1024 bytes).
-// Used by ATI Radeon RV100/R100 CRTC1 hardware cursor.
-inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]) {
+// Encode 64x64 ARGB8888 cursor into 2bpp AND/XOR masks (1024 bytes): per row 8 bytes AND (1 = transparent), then
+// 8 bytes XOR (1 = colour 1, the fill); the first pixel of a byte in bit 7 (msb) or bit 0
+inline void encode_2bpp_and_xor(const uint32_t* argb64x64, uint8_t out[1024], bool msb) {
     for (uint32_t y = 0; y < kCursorSize; ++y) {
         uint8_t and_m[8];
         uint8_t xor_m[8]{};
@@ -118,7 +118,7 @@ inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]
         for (uint32_t x = 0; x < kCursorSize; ++x) {
             const uint8_t k = argb64x64 ? classify_argb(argb64x64[y * kCursorSize + x]) : 0u;
             if (k != 0u) {
-                const uint8_t bit = static_cast<uint8_t>(1u << (x & 7u));
+                const uint8_t bit = static_cast<uint8_t>(msb ? 0x80u >> (x & 7u) : 1u << (x & 7u));
                 and_m[x >> 3] &= static_cast<uint8_t>(~bit);
                 if (k == 2u) xor_m[x >> 3] |= bit;
             }
@@ -127,6 +127,24 @@ inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]
             out[y * 16u + b]      = and_m[b];
             out[y * 16u + 8u + b] = xor_m[b];
         }
+    }
+}
+
+// ATI Radeon RV100/R100 CRTC1 hardware cursor
+inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]) { encode_2bpp_and_xor(argb64x64, out, false); }
+// ATI Rage 128 hardware cursor (xf86-video-r128: HARDWARE_CURSOR_BIT_ORDER_MSBFIRST)
+inline void encode_2bpp_and_xor_msb(const uint32_t* argb64x64, uint8_t out[1024]) { encode_2bpp_and_xor(argb64x64, out, true); }
+
+// Encode 64x64 ARGB8888 cursor into packed 2bpp codes, first pixel in the low bits of a byte (1024 bytes):
+// 00 colour 0 (outline), 01 colour 1 (fill), 10 transparent. Used by the ATI Mach64 hardware cursor.
+inline void encode_2bpp_packed_lsb(const uint32_t* argb64x64, uint8_t out[1024]) {
+    for (uint32_t i = 0; i < kCursorSize * kCursorSize / 4u; ++i) {
+        uint8_t b = 0;
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint8_t c = argb64x64 ? classify_argb(argb64x64[i * 4u + k]) : 0u;
+            b |= static_cast<uint8_t>((c == 1u ? 0u : c == 2u ? 1u : 2u) << (k * 2u));
+        }
+        out[i] = b;
     }
 }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "trace_writer.h"
 
 namespace kern_int {
 
@@ -26,7 +27,13 @@ void vdso_update_fixed() {
     abi::VdsoClockData d{};
     d.magic = abi::kVdsoClockMagic;
     d.seq = s_odd;
+#if defined(__powerpc__) && !defined(__powerpc64__)
+    uint32_t pvr = 0;
+    asm volatile("mfspr %0, 287" : "=r"(pvr));
+    d.tsc_mode = static_cast<uint32_t>((pvr >> 16) == 1u ? abi::VdsoTscMode::kPpc601Rtc : abi::VdsoTscMode::kArchCounter);
+#else
     d.tsc_mode = static_cast<uint32_t>(abi::VdsoTscMode::kArchCounter);
+#endif
     d.counter_retry_mask = g_boot->counter_retry_mask;
     d.ns_mult = g_vdso_ns_mult;
     d.ns_shift = g_vdso_ns_shift;
@@ -118,7 +125,12 @@ void set_task_id(Task& t, uint32_t id) {
     }
     t.id = t.pid = id;
     t.id_round = g_id_round;
+    t.trace_generation = 0;
     t.exiting = t.ending = false;
+    t.swap_nomem_since = 0;
+    t.ring_result_due = false;
+    t.entered_ring_va = 0;
+    t.call_pin_va = 0, t.call_pin_len = 0;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
     t.id_linked = true;
@@ -142,15 +154,74 @@ bool core_idle(uint32_t c) {
     return true;
 }
 
+// CPU of a task pinned to one online CPU with RT priority; kNone if it is not such a task.
+uint32_t pinned_rt_cpu(const Task& t) {
+    if constexpr (!kRtClass) {
+        (void)t;
+        return kern::CpuSet::kNone;
+    } else {
+        if (t.rt_prio == 0) return kern::CpuSet::kNone;
+        const kern::CpuSet& a = affinity(t);
+        const uint32_t c = a.next(0);
+        if (c == kern::CpuSet::kNone || a.next(c + 1u) != kern::CpuSet::kNone ||
+            c >= g_cpu_limit || !g_online_cpus.test(c)) {
+            return kern::CpuSet::kNone;
+        }
+        return c;
+    }
+}
+
+// A single-CPU RT task reserves that CPU from nice scheduling. This keeps servers and
+// background work off the CPU an RT loop is pinned to while that loop sleeps.
+void update_rt_reservation(Task& t) {
+    if constexpr (!kRtReserve) {
+        (void)t;
+        return;
+    } else {
+        const bool active = t.state == TaskState::kRunnable || t.state == TaskState::kBlocked;
+        const uint32_t want = active ? pinned_rt_cpu(t) : kern::CpuSet::kNone;
+        const uint32_t had = t.rt_cpu1 != 0 ? t.rt_cpu1 - 1u : kern::CpuSet::kNone;
+        if (had == want) return;
+        if (had != kern::CpuSet::kNone && had < g_cpu_limit && g_per_cpu[had].rt_pinned > 0u) {
+            --g_per_cpu[had].rt_pinned;
+        }
+        if (want != kern::CpuSet::kNone && want < g_cpu_limit) {
+            ++g_per_cpu[want].rt_pinned;
+        }
+        t.rt_cpu1 = want == kern::CpuSet::kNone ? 0u : want + 1u;
+    }
+}
+
+bool cpu_rt_reserved(uint32_t cpu) {
+    if constexpr (!kRtReserve) {
+        (void)cpu;
+        return false;
+    } else {
+        return cpu < g_cpu_limit && g_per_cpu[cpu].rt_pinned != 0u;
+    }
+}
+
+// Whether a nice task has an allowed online CPU that no pinned RT task reserves.
+bool has_unreserved_cpu(const Task& t) {
+    const kern::CpuSet& allowed = affinity(t);
+    for (uint32_t c = allowed.next(0); c != kern::CpuSet::kNone; c = allowed.next(c + 1u)) {
+        if (g_online_cpus.test(c) && !cpu_rt_reserved(c)) return true;
+    }
+    return false;
+}
+
 // Idle CPU for a task: an idle core before the idle sibling of a busy thread, and the CPU it last ran on, then
 // its package, before others of the same kind. kNone when all allowed CPUs are busy.
 uint32_t pick_idle_cpu(const Task& t, bool whole_core_only) {
     const kern::CpuSet& allowed = affinity(t);
     const uint32_t last = t.last_cpu;
-    const bool last_ok = g_idle_cpus.test(last) && allowed.test(last);
+    const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
+    const bool last_ok = g_idle_cpus.test(last) && allowed.test(last) &&
+                         (!avoid_reserved || !cpu_rt_reserved(last));
     if (last_ok && core_idle(last)) return last;
     uint32_t core = kern::CpuSet::kNone, near_thread = core, thread = core;
     kern::CpuSet::for_each_common(g_idle_cpus, allowed, [&](uint32_t c) {
+        if (avoid_reserved && cpu_rt_reserved(c)) return false;
         const bool near = same_package(c, last);
         if (core_idle(c)) {
             if (near || core == kern::CpuSet::kNone) core = c;
@@ -198,11 +269,19 @@ void wake_cpu_for(const Task& t) {
         }
         return;
     }
-    // If the task cannot run on our CPU (e.g. pinned to Core 1 via kSpawnCore1),
+    // If the task cannot or should not run on our CPU (affinity or RT reservation),
     // nudge an allowed online CPU even if it is currently busy.
-    if (!affinity(t).test(current_cpu())) {
-        const uint32_t busy = affinity(t).next(0);
-        if (busy != kern::CpuSet::kNone) kick_cpu(busy);
+    const uint32_t here = current_cpu();
+    const bool here_ok = affinity(t).test(here) &&
+                         (t.rt_prio != 0 || !cpu_rt_reserved(here) || !has_unreserved_cpu(t));
+    if (!here_ok) {
+        const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
+        for (uint32_t c = affinity(t).next(0); c != kern::CpuSet::kNone; c = affinity(t).next(c + 1u)) {
+            if (!g_online_cpus.test(c)) continue;
+            if (avoid_reserved && cpu_rt_reserved(c)) continue;
+            kick_cpu(c);
+            break;
+        }
     }
 }
 
@@ -352,6 +431,15 @@ void set_timer(PerCpu& pc, uint64_t at) {
     g_hal->timer_set_next(at);
 }
 
+#if KRNL_RT_LOCAL_TIMER
+void note_local_deadline(PerCpu& pc, uint64_t at) {
+    uint64_t cur = __atomic_load_n(&pc.local_deadline, __ATOMIC_RELAXED);
+    while (cur == 0 || at < cur) {
+        if (__atomic_compare_exchange_n(&pc.local_deadline, &cur, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+}
+#endif
+
 // Takes the alarm for the next deadline unless another CPU wakes early enough for it. g_clock_lock held.
 bool take_alarm(uint32_t cpu) {
     const uint64_t at = g_next_deadline;
@@ -373,7 +461,16 @@ void arm_timer(uint32_t cpu, uint64_t at) {
             else if (g_alarm_at < at) at = g_alarm_at;
         }
     }
+    if constexpr (kRtLocalTimer) {
+        const uint64_t local = __atomic_load_n(&g_per_cpu[cpu].local_deadline, __ATOMIC_ACQUIRE);
+        if (local != 0 && local > now && local < at) at = local;
+    }
     if (const uint64_t look = g_per_cpu[cpu].hold_at; look != 0 && look < at) at = look;
+    // More interrupts in the first 10 s after boot, for a seed within a second or two.
+    if (!random_seeded() && cpu == g_boot->boot_cpu_id && g_timer_ticks < 1000u) {
+        const uint64_t soon = now + g_boot->timer_freq_hz / 1000u;
+        if (soon < at) at = soon;
+    }
     set_timer(g_per_cpu[cpu], at);
 }
 
@@ -381,12 +478,30 @@ void note_timer_deadline(uint64_t at) {
     if (at == 0) return;
     const uint32_t cpu = current_cpu();
     PerCpu& pc = g_per_cpu[cpu];
+    // Each CPU also tracks its own next deadline, so a task pinned there is woken by
+    // its local timer instead of waiting for another CPU's alarm and an IPI.
+#if KRNL_RT_LOCAL_TIMER
+    note_local_deadline(pc, at);
+#endif
     {
         kern::SpinLockGuard guard(g_clock_lock);
-        if (g_next_deadline != 0 && g_next_deadline <= at) return;
-        store_deadline(g_next_deadline, at);
-        if (!take_alarm(cpu)) return;
+        if constexpr (kRtLocalTimer) {
+            if (g_next_deadline == 0 || at < g_next_deadline) {
+                store_deadline(g_next_deadline, at);
+                (void)take_alarm(cpu);
+            }
+        } else {
+            if (g_next_deadline != 0 && g_next_deadline <= at) return;
+            store_deadline(g_next_deadline, at);
+            if (!take_alarm(cpu)) return;
+        }
     }
+    if (at < pc.timer_at) set_timer(pc, at);
+}
+
+// Interrupts this CPU at the given time at the latest, whatever it runs.
+void limit_timer(uint64_t at) {
+    PerCpu& pc = g_per_cpu[current_cpu()];
     if (at < pc.timer_at) set_timer(pc, at);
 }
 
@@ -520,7 +635,7 @@ void wait_for_work(hal::CpuId cpu) {
 }
 
 void shutdown_if_finished() {
-    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
+    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable() && !swap_has_pending_io()) {
         static bool started = false;
         if (started) { // another CPU is already shutting down
             kern_lock_release();
@@ -528,17 +643,13 @@ void shutdown_if_finished() {
         }
         started = true;
         KlogBuf log;
-        log.puts("[kern] all client tasks exited (switches=");
-        log.put_uint(g_context_switches);
-        log.puts(", ipc_replies=");
-        log.put_uint(g_ipc_replies);
-        log.puts(", zero_copy=");
-        log.put_uint(g_zero_copy_writes);
-        log.puts(", timer_ticks=");
-        log.put_uint(g_timer_ticks);
+        log.fmt("[kern] all client tasks exited (switches=%llu, ipc_replies=%llu, zero_copy=%llu, timer_ticks=%llu",
+                static_cast<unsigned long long>(g_context_switches),
+                static_cast<unsigned long long>(g_ipc_replies),
+                static_cast<unsigned long long>(g_zero_copy_writes),
+                static_cast<unsigned long long>(g_timer_ticks));
         if (g_xcore_ipc_replies > 0) {
-            log.puts(", xcore_ipc=");
-            log.put_uint(g_xcore_ipc_replies);
+            log.fmt(", xcore_ipc=%llu", static_cast<unsigned long long>(g_xcore_ipc_replies));
         }
         log.puts("). Shutting down.\n");
         kern_lock_release();
@@ -737,17 +848,27 @@ bool held_too_long(PerCpu& pc) {
 
 // True when an RT task that may run on cpu is ready. Scans the sets because bits in g_ready_levels may be stale.
 bool any_rt_ready_for(hal::CpuId cpu) {
-    if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
-    for (int level = 0; level < kRtPriLevels; ++level) {
-        for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
-            if (task_eligible_for_cpu(i, cpu)) return true;
+    if constexpr (!kRtClass) {
+        (void)cpu;
+        return false;
+    } else {
+        if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
+        for (int level = 0; level < kRtPriLevels; ++level) {
+            for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
+                if (task_eligible_for_cpu(i, cpu)) return true;
+            }
         }
+        return false;
     }
-    return false;
 }
 
 void schedule_next() {
     const hal::CpuId cpu = current_cpu();
+    if (const size_t cur = g_per_cpu[cpu].current_idx; cur < g_task_count && g_tasks[cur].ring_result_due) {
+        static bool told = false; // a ring_enter path that switches away itself: its result would be lost
+        if (!told) klog_fmt_unlocked_kern("[kern] BUG: task #%u switched away inside ring_enter\n", g_tasks[cur].id);
+        told = true;
+    }
     uint64_t brief = 0; // a short idle period that just ended
     bool woke = false;
     reclaim_exited_tasks();
@@ -781,6 +902,7 @@ void schedule_next() {
             g_tasks[next_idx].last_cpu = cpu;
             g_tasks[next_idx].time_slice =
                 slice_left ? slice_left : slice_for(g_tasks[next_idx]);
+            if (tracing()) trace_switch(cpu, &g_tasks[next_idx], old_idx < g_task_count ? &g_tasks[old_idx] : nullptr);
             ++g_context_switches;
             ++g_per_cpu[cpu].switches;
             ++g_tasks[next_idx].switches;
@@ -856,6 +978,7 @@ void schedule_next() {
         if (left && !g_tasks[old_idx].runnable()) note_wait(g_tasks[old_idx]);
         release_held(g_per_cpu[cpu]);
         g_per_cpu[cpu].hold_at = 0;
+        if (left && tracing()) trace_switch(cpu, nullptr, &g_tasks[old_idx]);
         g_per_cpu[cpu].current_idx = kNoTask;
         g_hal->task_set_current(nullptr, hal::kInvalidAspace);
         if (left && (g_tasks[old_idx].ending || g_tasks[old_idx].stopped)) {
@@ -870,9 +993,11 @@ void schedule_next() {
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
         if (g_online_cpus.test(cpu)) g_idle_cpus.set(cpu);
+        trace(TraceEvent::IdleEnter, UINT32_MAX);
         kern_lock_release();
         wait_for_work(cpu);
         kern_lock_acquire();
+        trace(TraceEvent::IdleLeave, UINT32_MAX);
         g_idle_cpus.clear(cpu);
         if (PerCpu& pc = g_per_cpu[cpu]; pc.idle_since != 0) {
             const uint64_t slept = pc.idle_until - pc.idle_since;
@@ -890,28 +1015,39 @@ void schedule_next() {
 int32_t hw_reg_status(int32_t rc) {
     switch (rc) {
     case hal::kHwRegOk:     return abi::kErrOk;
+    case hal::kHwRegBusy:   return abi::kErrBusy;
     case hal::kHwRegDenied: return abi::kErrPerm;
     case hal::kHwRegFault:  return abi::kErrIo;
     default:                return abi::kErrNotImpl;
     }
 }
 
-// Runs the HAL CPU register read on `cpu`: directly, or by IPI into its PerCpu mailbox.
-int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write) {
-    if (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read) return abi::kErrNotImpl;
+// Runs a HAL register operation locally or by IPI into the CPU's mailbox.
+int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal::PmuOp pmu, bool kernel) {
+    const bool monitor = pmu != hal::PmuOp::kNone;
+    if (kernel && (monitor || !g_hal->cpu_reg_kernel)) return abi::kErrNotImpl;
+    if (!kernel && (monitor ? !g_hal->pmu : (write ? !g_hal->cpu_reg_write : !g_hal->cpu_reg_read))) return abi::kErrNotImpl;
     if (!g_online_cpus.test(cpu)) {
         return abi::kErrNoEnt;
     }
     const hal::CpuId me = current_cpu();
+    if (cpu == me && monitor) return hw_reg_status(pmu_local(g_per_cpu[cpu], pmu));
+    if (cpu == me && kernel) return hw_reg_status(g_hal->cpu_reg_kernel(reg, val, write));
     if (cpu == me) return hw_reg_status(write ? g_hal->cpu_reg_write(reg, *val) : g_hal->cpu_reg_read(reg, val));
     if (!g_hal->ipi_send) return abi::kErrNotImpl;
     auto poll = [me]() {
         service_pending_tlb_shootdown(me);
         service_cpu_reg_request(me);
+        service_mailbox(me);
     };
     g_cpu_reg_lock.lock_polling(poll);
     PerCpu& pc = g_per_cpu[cpu];
-    pc.reg_num = reg, pc.reg_write = write, pc.reg_val = *val;
+    if (__atomic_load_n(&pc.reg_ack_seq, __ATOMIC_ACQUIRE) != pc.reg_req_seq) {
+        g_cpu_reg_lock.unlock();
+        return abi::kErrBusy; // the last request timed out and still owns the mailbox
+    }
+    pc.pmu_op = pmu;
+    pc.reg_num = reg, pc.reg_write = write, pc.reg_kernel = kernel, pc.reg_val = *val;
     const uint32_t seq = pc.reg_req_seq + 1u;
     __atomic_store_n(&pc.reg_req_seq, seq, __ATOMIC_RELEASE);
     g_hal->ipi_send(cpu);
@@ -966,6 +1102,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
     }
     if (!any) return abi::kErrInval;
     set.assign(next);
+    update_rt_reservation(target);
     const int32_t on = target.running_on_cpu;
     if (on >= 0 && !set.test(static_cast<uint32_t>(on))) {
         if (static_cast<uint32_t>(on) == current_cpu()) *should_resched = true;
@@ -976,6 +1113,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
 
 // Unmaps and frees the pages of all VMAs; the (empty) list keeps its storage.
 void free_task_vmas(Task& t, hal::AspaceId aspace) {
+    swap_drop_all(t);
     if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
         t.vm.vmas.clear();
         return;
@@ -999,8 +1137,9 @@ void free_task_vmas(Task& t, hal::AspaceId aspace) {
             }
         }
     }
-    t.vm.vmas.clear();
     flush_deferred();
+    for (const Vma& v : t.vm.vmas) file_pages_released(v);
+    t.vm.vmas.clear();
 }
 
 void reap_task(Task& child) {
@@ -1112,6 +1251,18 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
     const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
+#ifdef __hppa__
+    // PA-RISC stacks grow upward: place startup frame at the bottom of the stack reservation
+    // and set initial sp 64-byte aligned right above it, with [sp-8]=argc, [sp-4]=argv.
+    const hal::VirtAddr low = user_stack_low();
+    const hal::VirtAddr arr_va = low;
+    const hal::VirtAddr dyn_va = (arr_va + words * sizeof(hal::Word) + 15u) & ~static_cast<hal::VirtAddr>(15u);
+    const hal::VirtAddr str_va = dyn_va + dyn_bytes;
+    const hal::VirtAddr env_va = str_va + argv.bytes();
+    const hal::VirtAddr sp = (env_va + envp.bytes() + 16u + 63u) & ~static_cast<hal::VirtAddr>(63u);
+    const hal::VirtAddr mapped_end = (sp + 4u * page + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const size_t npages = static_cast<size_t>(mapped_end - low) / page;
+#else
     const hal::VirtAddr str_va =
         (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
@@ -1127,6 +1278,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
 #endif
     const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(top - low) / page;
+#endif
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
     for (size_t i = 0; i < npages; ++i) {
@@ -1169,7 +1321,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     put_strings(envp, env_va);
     hal::Word wbuf[32];
     size_t wn = 0;
+#ifdef __hppa__
+    hal::VirtAddr wva = arr_va;
+#else
     hal::VirtAddr wva = sp;
+#endif
     auto push_word = [&](hal::Word w) {
         wbuf[wn++] = w;
         if (wn == sizeof(wbuf) / sizeof(wbuf[0])) {
@@ -1188,6 +1344,13 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     }
     push_word(0);
     if (wn > 0) put(wva, wbuf, wn * sizeof(hal::Word));
+#ifdef __hppa__
+    {
+        const hal::Word hp_args[2] = {static_cast<hal::Word>(argc),
+                                      static_cast<hal::Word>(arr_va + sizeof(hal::Word))};
+        put(sp - 2u * sizeof(hal::Word), hp_args, sizeof(hp_args));
+    }
+#endif
     if (dyn_info != nullptr) {
         abi::DynStartInfo copy = *dyn_info;
         copy.user_sp = static_cast<uint64_t>(sp);
@@ -1197,7 +1360,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
         *dyn_info_va_out = 0;
     }
     *sp_out = sp;
+#ifdef __hppa__
+    *lazy_end = mapped_end;
+#else
     *lazy_end = low;
+#endif
     return abi::kErrOk;
 }
 
@@ -1208,8 +1375,10 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     *has_dyn_out = false;
     kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
                                              boot.user_vbase, boot.user_vsize);
+    out->no_mem = elf.no_mem;
     if (!elf.ok) return false;
     if (!elf.has_interp) {
+        icache_sync_other_cpus();
         *out = elf;
         return true;
     }
@@ -1228,12 +1397,15 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     if (interp_bias < min_interp) interp_bias = min_interp;
     kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, interp_mod->data, interp_mod->size,
                                                 interp_bias, boot.user_vbase, boot.user_vsize);
+    icache_sync_other_cpus();
     if (!interp.ok || interp.has_interp) {
         interp.pages.free_all_and_clear(g_pmm);
         elf.pages.free_all_and_clear(g_pmm);
+        out->no_mem = interp.no_mem;
         return false;
     }
     if (!elf.pages.reserve(g_pmm, elf.pages.size() + interp.pages.size())) {
+        out->no_mem = true;
         interp.pages.free_all_and_clear(g_pmm);
         elf.pages.free_all_and_clear(g_pmm);
         return false;
@@ -1276,8 +1448,13 @@ bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
     if (!t.vm.vmas.reserve(2)) return false;
     if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
+#ifdef __hppa__
+    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page_sz : 0u);
+    return stack_lazy_end >= top || t.vm.insert(lazy_anon_vma(stack_lazy_end, top), page_sz);
+#else
     const hal::VirtAddr low = user_stack_low();
     return stack_lazy_end <= low || t.vm.insert(lazy_anon_vma(low, stack_lazy_end), page_sz);
+#endif
 }
 
 struct DynamicElfStage {
@@ -1319,12 +1496,26 @@ struct DynamicElfStage {
     ~DynamicElfStage() { release(); }
 };
 
+// A program loaded from memory has no module name: ps, pkill and status show the file name of argv[0].
+void name_from_argv0(char (&name)[32], const StrBlock& args) {
+    static constexpr char kDyn[] = "elf-exec";
+    for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
+    size_t i = 0;
+    while (!args.packed && i < args.len && StrBlock::space(args.s[i])) ++i;
+    size_t base = i;
+    for (; i < args.len && args.at(i) != '\0'; ++i)
+        if (args.s[i] == '/' && i + 1 < args.len && args.at(i + 1) != '\0') base = i + 1;
+    if (i == base) return;
+    size_t n = 0;
+    while (base + n < i && n + 1 < sizeof(name)) name[n] = args.s[base + n], ++n;
+    name[n] = '\0';
+}
+
 [[gnu::noinline]] bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
                      const StrBlock& args) {
-    if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
-        elf_data[2] != 'L' || elf_data[3] != 'F') {
+    if (elf_size < 52 || memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
@@ -1393,10 +1584,7 @@ struct DynamicElfStage {
     t.pinned_ring_ptr = nullptr;
     release_task_strings(t);
     bool str_ok = pack_args(t.args, args);
-    if (str_ok && parent && !process_of(parent).env.empty()) str_ok = t.env.assign(process_of(parent).env);
-    if (str_ok) {
-        str_ok = (parent && !process_of(parent).cwd.empty()) ? t.cwd.assign(process_of(parent).cwd) : t.cwd.assign("/", 1);
-    }
+    str_ok = str_ok && inherit_settings(t, parent);
     if (!str_ok) {
         release_task_strings(t);
         t.owned.free_all_and_clear(g_pmm);
@@ -1408,12 +1596,16 @@ struct DynamicElfStage {
     t.vm.clear();
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.user_ticks = 0;
+    t.kern_ticks = 0;
+    t.guest_ticks = 0;
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
     t.parent_tid = parent ? parent->pid : 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
+    t.rt_cpu1 = 0;
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
@@ -1433,6 +1625,7 @@ struct DynamicElfStage {
     t.blocked_pipe_dir = 0;
     t.pending_path_shm = 0;
     t.is_server = is_server;
+    t.no_swap = is_server;
     t.working_at = 0;
     if (!init_task_vm(t, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end)) {
         release_task_strings(t);
@@ -1459,19 +1652,9 @@ struct DynamicElfStage {
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
-    {
-        KlogBuf log;
-        log.puts("[kern] spawned task #");
-        log.put_uint(task_id);
-        log.puts(" (");
-        log.puts(name);
-        log.puts(") aspace=");
-        log.put_uint(aspace);
-        log.puts(" entry=");
-        log.put_hex(elf.entry);
-        log.putc('\n');
-        klog_emit_unlocked_kern(log);
-    }
+    klog_fmt_unlocked_kern("[kern] spawned task #%u (%s) aspace=%u entry=0x%llx\n",
+                           static_cast<unsigned>(task_id), name, static_cast<unsigned>(aspace),
+                           static_cast<unsigned long long>(elf.entry));
     t.set_state(TaskState::kRunnable);
     return true;
 }
@@ -1481,6 +1664,14 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    ControllingTty tty = process_of(caller).ctty;
+    if (sqe.op_flags & abi::kSpawnTty) {
+        if (sqe.op_flags & abi::kSpawnDetach) return abi::kErrInval;
+        const int32_t rc = controlling_tty(process_of(caller), sqe.offset, tty);
+        if (rc < 0) return rc;
+    } else if (sqe.op_flags & abi::kSpawnDetach) {
+        tty = {};
+    }
     DynamicElfStage elf_stage;
     char name[32];
     if (from_elf_buf) {
@@ -1490,8 +1681,6 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
-        static constexpr char kDynName[] = "elf-exec";
-        for (size_t i = 0; i < sizeof(kDynName); ++i) name[i] = kDynName[i];
     } else {
         if (sqe.len == 0 || sqe.len >= 32) {
             return abi::kErrInval;
@@ -1507,6 +1696,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(caller).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
+    if (from_elf_buf) name_from_argv0(name, args_blk);
     const uint32_t new_id = new_task_id();
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     if (spawn_srv && (caller->caps & (kCapSuper | kCapServer)) == 0) {
@@ -1528,6 +1718,8 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
 
     Task* child = find_task_by_id(new_id);
     if (child) {
+        child->ctty = tty;
+        if ((sqe.op_flags & abi::kSpawnNoSwap) != 0 && (caller->caps & kCapSuper) != 0) child->no_swap = true;
         // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),
         // bit 33 enables fd 2 (bits 48-63). Pipe/socket ends take a reference per inherited fd.
         auto inherit_fd = [&](size_t child_fd, uint32_t parent_fd) {
@@ -1568,6 +1760,7 @@ void end_service(size_t i) {
     for (size_t k = g_lost_opens.size(); k-- > 0;)
         if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
     svc.active = false;
+    swap_on_service_close(static_cast<uint32_t>(i));
     svc.free_queue();
     svc.late_notes.release();
     if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
@@ -1643,6 +1836,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         t.saved_sleep_lazy = t.sleep_lazy;
         t.sleep_until = 0; // the handler may wait, too
         t.in_signal = true;
+        restart_links(t);
         if (t.poll_until != 0) t.poll_interrupted = true;
         t.poll_until = 0;
         Task* cur = current_task();
@@ -1661,6 +1855,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 give_up_open(t);
                 t.blocked_needs_reply = false;
                 t.blocked_deadline = 0;
+                if (t.blocked_req_id) trace(TraceEvent::Cancel, t.id, t.blocked_req_id);
                 t.blocked_req_id = 0;
                 t.blocked_req_owner = 0;
                 t.blocked_xcore = false;
@@ -1670,6 +1865,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 for (uint8_t k = 0; k < t.batch_count; ++k) {
                     if (t.batch_req_ids[k] != 0) {
                         t.batch_results[k] = abi::kErrReset;
+                        trace(TraceEvent::Cancel, t.id, t.batch_req_ids[k]);
                         t.batch_req_ids[k] = 0;
                     }
                 }
@@ -1705,8 +1901,10 @@ void leave_signal(Task& t) {
 
 int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
-    if (target_id == 0 || sig == 0 || sig > 31) return abi::kErrInval;
+    if (target_id == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    // Signal 0 only checks for the process and the permission.
+    if (sig == 0 && found && found->pid == caller->pid) return abi::kErrOk;
     if (found == caller) { // a handler runs when the system call returns
         const hal::VirtAddr handler = sig == abi::kSigKill ? abi::kSigDfl : process_of(caller).sig_handlers[sig];
         if (handler == abi::kSigDfl) deliver_signal(caller->slot, sig), *should_resched = !caller->runnable();
@@ -1732,7 +1930,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
         t.parent_tid != caller->pid && t.uid != caller->uid) {
         return abi::kErrPerm;
     }
-    if (t.state == TaskState::kExited) return abi::kErrOk;
+    if (sig == 0 || t.state == TaskState::kExited) return abi::kErrOk;
     deliver_signal(t.slot, sig);
     return abi::kErrOk;
 }
@@ -1827,12 +2025,10 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 // The child has one thread, a copy of the caller.
 int32_t fork_failed(const char* what, const Task& p) {
-    KlogBuf log;
-    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
-    log.puts(") failed at: "), log.puts(what);
-    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
-    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] fork of task #%u (%s) failed at: %s, pages=%u free=%u\n",
+                           static_cast<unsigned>(p.id), p.name, what,
+                           static_cast<unsigned>(p.owned.size()),
+                           static_cast<unsigned>(g_pmm.free_pages()));
     return abi::kErrNoMem;
 }
 
@@ -1882,10 +2078,14 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_req_owner = 0;
     for (const kern::ShmRef& r : parent->vm.shms) shm_grant(static_cast<uint32_t>(slot), r.id);
     child.cpu_ticks = 0;
+    child.user_ticks = 0;
+    child.kern_ticks = 0;
+    child.guest_ticks = 0;
     child.child_cpu_ticks = 0;
     child.switches = 0;
     child.nice = caller->nice;
     child.rt_prio = 0;
+    child.rt_cpu1 = 0;
     child.time_slice = slice_for(child);
     child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
@@ -1902,6 +2102,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_futex_va = 0;
     child.vm.mmap_base = parent->vm.mmap_base;
     child.is_server = false;
+    child.no_swap = parent->no_swap;
     child.working_at = 0;
     child.is_thread = false;
     child.set_state(TaskState::kUnused);
@@ -2064,6 +2265,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 }
             }
         }
+        if (!swap_clone_vmas(*parent, child)) {
+            reap_task(child);
+            return fork_failed("swapped pages", *parent);
+        }
     }
     // The result is written to the child's ring; that of a thread is in anonymous memory.
     for (hal::VirtAddr va = ring_pg0; va <= ring_pg1; va += page_sz) {
@@ -2083,12 +2288,14 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.ctx = caller->ctx;
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
     release_task_strings(child);
-    if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
+    child.umask = parent->umask;
+    if (!child.args.assign(parent->args) || !child.env.assign(parent->env) || !child.groups.assign(parent->groups) ||
         !child.cwd.assign(parent->cwd) || !child.fds.reserve(parent->fds.size())) {
         reap_task(child);
         return fork_failed("strings or files", *parent);
     }
     child.reserve_stdio = parent->reserve_stdio;
+    child.ctty = parent->ctty;
     child.pending_path_shm = 0;
     share_ns(child, parent);
     for (size_t i = 0; i < parent->fds.size(); ++i) {
@@ -2130,8 +2337,6 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         }
         elf_data = elf_stage.data;
         elf_size = sqe.len;
-        static constexpr char kDyn[] = "elf-exec";
-        for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
     } else {
         if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;
         if (!copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
@@ -2147,6 +2352,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(t).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
+    if (from_elf_buf) name_from_argv0(name, args_blk);
 
     const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
     kern_lock_release();
@@ -2159,12 +2365,12 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn) ||
-        !map_vdso_page(new_aspace)) {
+    const bool loaded = load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn);
+    if (!loaded || !map_vdso_page(new_aspace)) {
         elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(new_aspace);
         kern_lock_acquire();
-        return abi::kErrInval;
+        return (!loaded && !elf.no_mem) ? abi::kErrInval : abi::kErrNoMem;
     }
     kern_lock_acquire();
     hal::VirtAddr init_sp = 0, stack_lazy_end = 0, dyn_info_va = 0;
@@ -2213,6 +2419,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;
+    p.no_swap = p.is_server; // kSpawnNoSwap holds for the program it started, not for what that one runs
     end_hold(p);
     size_t nlen = 0;
     while (nlen + 1 < sizeof(p.name) && name[nlen] != '\0') { p.name[nlen] = name[nlen]; ++nlen; }
@@ -2247,9 +2454,7 @@ void log_driver_without_dma(uint32_t pid, hal::IrqId irq) {
         const bool usual = d.cls == abi::kPciClassStorage || d.cls == abi::kPciClassNetwork || d.cls == abi::kPciClassMultimedia ||
                            d.vendor == abi::kPciVendVirtio || (d.cls == abi::kPciClassSerial && (d.sub == 0x00u || d.sub == 0x03u)); // FireWire, USB
         if (d.irq != irq || d.dma_on || !usual || d.cls == abi::kPciClassDisplay || (d.owner_pid != pid && d.dma_pid != pid)) continue;
-        kern::String out;
-        out.fmt("[kern] pci %02x:%02x.%u: driver #%u waits for interrupts but has not asked for DMA\n", d.bus, d.slot, d.func, pid);
-        kwrite(out.c_str());
+        kwrite("[kern] pci %02x:%02x.%u: driver #%u waits for interrupts but has not asked for DMA\n", d.bus, d.slot, d.func, pid);
     }
 }
 
@@ -2260,11 +2465,7 @@ void log_clock_source() {
     const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
     if (!source || source == logged) return;
     logged = source;
-    KlogBuf log;
-    log.puts("[kern] clock: ");
-    log.puts(source);
-    log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] clock: %s\n", source);
 }
 
 void sample_load() {
@@ -2295,6 +2496,7 @@ void clock_work(bool busy) {
 
 void on_timer_tick() {
     const hal::CpuId cpu = current_cpu();
+    random_event(0x10000u + cpu);
     const bool is_boot_cpu = cpu == g_boot->boot_cpu_id;
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (idle && !(is_boot_cpu && g_boot->idle_ticks)) {
@@ -2306,15 +2508,20 @@ void on_timer_tick() {
     PerCpu& pc = g_per_cpu[cpu];
     const bool looked = pc.hold_at != 0, release = held_too_long(pc);
     const bool tick = g_hal->timer_now() + (g_tick_interval >> 6) >= pc.tick_deadline;
+    // The per-CPU timer path also handles lazy deadlines; without local timers keep
+    // the original global-alarm behaviour.
+    const bool deadline_now = kRtLocalTimer
+        ? (deadline_due() || (!idle && deadline_due(g_next_lazy)))
+        : deadline_due();
     if (tick) {
         __atomic_fetch_add(&pc.ticks, 1u, __ATOMIC_RELAXED);
         (void)arm_next_tick(cpu);
-    } else {
+    } else if (!kRtLocalTimer || !deadline_now) {
         arm_timer(cpu, pc.tick_deadline);
     }
     advance_clock();
     service_pending_tlb_shootdown(cpu);
-    if (looked && !release && !tick && !deadline_due()) return;
+    if (looked && !release && !tick && !deadline_now) return;
 
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);
@@ -2329,16 +2536,36 @@ void on_timer_tick() {
         fast_ok = fast_ok && !idle;
     } else if (!idle && cur_idx < kNoTask) {
         __atomic_fetch_add(&g_tasks[cur_idx].cpu_ticks, 1u, __ATOMIC_RELAXED);
+        hal::Word s_pc = 0, s_aux = 0;
+        uint8_t s_mode = 0;
+        const bool have_irq = g_hal->irq_sample && g_hal->irq_sample(s_pc, s_aux, s_mode);
+        const bool in_guest = __atomic_load_n(&g_per_cpu[cpu].in_guest, __ATOMIC_ACQUIRE) != 0u;
+        if (in_guest && s_mode != 3u) s_mode = 3u;
+        if (s_mode == 3u) {
+            __atomic_fetch_add(&g_tasks[cur_idx].guest_ticks, 1u, __ATOMIC_RELAXED);
+        } else if (s_mode == 2u) {
+            __atomic_fetch_add(&g_tasks[cur_idx].kern_ticks, 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&g_tasks[cur_idx].user_ticks, 1u, __ATOMIC_RELAXED);
+        }
         __atomic_fetch_add(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) {
-            hal::CtxReg r;
-            hal::Word pc = 0, fp = 0;
-            for (uint32_t i = 0; g_hal->ctx_reg(&g_tasks[cur_idx].ctx, i, r); ++i) {
-                if (r.role == hal::RegRole::kPc) pc = r.value;
-                else if (r.role == hal::RegRole::kFp) fp = r.value;
+            hal::Word pc = 0, caller = 0;
+            uint8_t mode = s_mode ? s_mode : 1u;
+            if (have_irq) {
+                pc = s_pc;
+                caller = (s_mode == 1u) ? pc_caller(s_aux) : s_aux;
+            } else {
+                hal::CtxReg r;
+                hal::Word fp = 0;
+                for (uint32_t i = 0; g_hal->ctx_reg(&g_tasks[cur_idx].ctx, i, r); ++i) {
+                    if (r.role == hal::RegRole::kPc) pc = r.value;
+                    else if (r.role == hal::RegRole::kFp) fp = r.value;
+                }
+                caller = pc_caller(fp);
             }
             const uint32_t at = __atomic_fetch_add(&g_pc_pos, 1u, __ATOMIC_RELAXED);
-            g_pc_ring[at % g_pc_ring.size()] = PcSample{g_tasks[cur_idx].id, pc, pc_caller(fp)};
+            g_pc_ring[at % g_pc_ring.size()] = PcSample{g_tasks[cur_idx].id, pc, caller, mode};
         }
         __atomic_fetch_sub(&g_pc_users, 1u, __ATOMIC_ACQ_REL);
         uint8_t slice = __atomic_load_n(&g_tasks[cur_idx].time_slice, __ATOMIC_RELAXED);
@@ -2438,11 +2665,19 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
             (void)debug_report(*caller, abi::kDebugStepped, 0, 0);
         }
         const bool in_signal = caller->in_signal;
-        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0));
+        RingResched resched = RingResched::kNone;
+        caller->ring_result_due = true;
+        const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0), resched);
+        caller->ring_result_due = false;
+        // The one place for the result, before anything switches away; a signal handler entered by the call saved its context.
+        if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(!in_signal && caller->in_signal ? &caller->saved_sig_ctx : &caller->ctx, result);
+        if (resched != RingResched::kNone) {
+            if (resched == RingResched::kSignalThenSwitch) deliver_pending_signal(*caller); // it ends the wait of the call
+            schedule_next();
+        }
         if (g_per_cpu[cpu].switches == switches && g_per_cpu[cpu].current_idx == caller_idx) {
             if (g_place_due && caller->runnable()) hold_ready_task(*caller, g_per_cpu[cpu], cpu);
             if (!caller->runnable()) {
-                if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, result);
                 // A signal that came while the call was entered ends the wait like a later one.
                 deliver_pending_signal(*caller);
                 if (!caller->runnable()) {
@@ -2452,14 +2687,8 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
                 if (caller->in_signal && g_hal->ctx_get_retval) return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
                 return resume_result(result);
             }
-            if (!in_signal && caller->in_signal && g_hal->ctx_set_retval) {
-                g_hal->ctx_set_retval(&caller->saved_sig_ctx, result);
-                return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
-            }
+            if (!in_signal && caller->in_signal && g_hal->ctx_get_retval) return static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
             if (caller->pending_sig_mask != 0 && takes_signals(*caller)) {
-                if (g_hal->ctx_set_retval) {
-                    g_hal->ctx_set_retval(&caller->ctx, static_cast<hal::Word>(result));
-                }
                 deliver_pending_signal(*caller);
                 // SIGTSTP only sets the stopped flag, so test runnable() rather than the state.
                 if (!caller->runnable()) {

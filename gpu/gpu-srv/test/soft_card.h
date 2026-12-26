@@ -21,7 +21,7 @@
 
 namespace soft {
 
-constexpr uint32_t kUnits = 4; // texture units at most
+constexpr uint32_t kUnits = abi::kPipeFixedUnits; // texture units at most
 
 namespace P = gpu::pipe;
 namespace G = gpu::shader::glsl;
@@ -29,11 +29,23 @@ using abi::PipeFmt;
 using abi::PipePrim;
 
 inline bool g_full = false; // every mode of GL 1.3 in place of those of a simple card
+inline uint32_t g_units = 2; // texture units the card reports, at most kUnits
 inline uint8_t* g_mem = nullptr; // where VRAM address 0 is
 inline size_t g_mem_size = ~size_t{0};
 inline bool (*g_batch_hook)(const P::State&, const fb::tnl::Batch&) = nullptr; // false: the batch is not drawn
 
 inline uint32_t card_fmt_caps(fb::FbDev*, PipeFmt f);
+
+// Driver-layout textures that the card placed (bo_place_kinds with kTexLayout): its key to the address of the texels
+struct Keyed {
+    uint64_t key, at, bytes;
+};
+inline std::vector<Keyed> g_keyed;
+inline uint64_t texels_at(uint64_t vram) {
+    for (const Keyed& k : g_keyed)
+        if (k.key == vram) return k.at;
+    return vram;
+}
 
 inline uint64_t card_tex_size(fb::FbDev*, const P::Texture& t) {
     const bool ok = t.fmt == PipeFmt::kB8G8R8A8Unorm || t.fmt == PipeFmt::kB5G6R5Unorm || t.fmt == PipeFmt::kZ24UnormS8Uint;
@@ -45,7 +57,7 @@ inline uint64_t card_tex_size(fb::FbDev*, const P::Texture& t) {
 inline bool card_tex_rows(const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                           uint8_t* data, bool write) {
     const uint32_t b = P::fmt_info(t.fmt).bytes, lw = std::max(t.width >> level, 1u);
-    auto* at = g_mem + t.mem.vram + P::linear_offset(t, level, layer);
+    auto* at = g_mem + texels_at(t.mem.vram) + P::linear_offset(t, level, layer);
     for (uint32_t r = 0; r < h; ++r) {
         uint8_t* p = at + (size_t{y + r} * lw + x) * b;
         write ? memcpy(p, data + size_t{r} * w * b, w * b) : memcpy(data + size_t{r} * w * b, p, w * b);
@@ -65,7 +77,7 @@ inline P::Surface tight(P::Surface s) {
     P::Texture t;
     t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
     s.pitch = s.width * P::fmt_info(s.fmt).bytes;
-    s.mem.vram += P::linear_offset(t, s.level, s.layer), s.mem.size = uint64_t{s.pitch} * s.height;
+    s.mem.vram = texels_at(s.mem.vram) + P::linear_offset(t, s.level, s.layer), s.mem.size = uint64_t{s.pitch} * s.height;
     s.sample_stride = s.mem.size;
     return s;
 }
@@ -81,10 +93,11 @@ inline bool card_blit(fb::FbDev*, const P::Surface& d, const P::Rect& dr, const 
 }
 inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.features = abi::kPipeFeatHw;
-    c.max_tex_size = 2048, c.max_fs_units = 2, c.max_targets = 1, c.max_attribs = 16;
+    c.max_tex_size = 2048, c.max_fs_units = g_units, c.max_targets = 1, c.max_attribs = 16;
     c.env_ops = 0xff;
     if (!g_full) return;
     c.features |= abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube;
+    c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex3d_size = 256, c.max_cube_size = 2048;
     c.max_point_size = c.max_line_width = __builtin_bit_cast(uint32_t, 64.0f);
     c.blend_src = c.blend_dst = (1u << static_cast<uint32_t>(abi::PipeBlendFactor::kSrc1Color)) - 1, c.blend_eqs = 0x1f, c.stencil_ops = 0xff, c.tex_wraps = 0x3f;
@@ -93,7 +106,7 @@ inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
 }
 inline uint32_t card_fmt_caps(fb::FbDev*, PipeFmt f) {
     const bool more = f == PipeFmt::kB5G6R5Unorm || f == PipeFmt::kB5G5R5A1Unorm || f == PipeFmt::kB4G4R4A4Unorm ||
-                      f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ16Unorm;
+                      f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ16Unorm || f == PipeFmt::kB2G3R3Unorm || f == PipeFmt::kB8G8R8Unorm;
     return f == PipeFmt::kB8G8R8A8Unorm || (g_full && more) ? gpu::sw::sw_pipe_fmt_caps(f) : 0;
 }
 inline std::string num(double v) {
@@ -156,8 +169,11 @@ inline std::string fragment_glsl(const P::Fixed& f, uint32_t units, const abi::P
             return "clamp((" + r + ") * " + num(1 << shift) + ", 0.0, 1.0)";
         };
         s += " { vec3 rgb = " + combine(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false) + ";\n";
-        s += "   float a = " + (e.op_rgb == static_cast<uint32_t>(abi::PipeEnvOp::kDot3Rgba) ? std::string("rgb.r")
-                                : combine(e.op_a, e.src_a, e.operand_a, e.shift_a, true)) + ";\n   c = vec4(rgb, a); }\n";
+        // GL 2.1 3.8.13: "The RGB and ALPHA results of the texture function are then multiplied by the values of RGB SCALE
+        // and ALPHA SCALE, respectively." The ALPHA result of DOT3_RGBA is the dot product (table 3.23)
+        s += "   float a = " + (e.op_rgb == static_cast<uint32_t>(abi::PipeEnvOp::kDot3Rgba)
+                                    ? combine(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_a, false) + ".r"
+                                    : combine(e.op_a, e.src_a, e.operand_a, e.shift_a, true)) + ";\n   c = vec4(rgb, a); }\n";
     }
     if (P::color_sum(f)) s += " c.rgb = min(c.rgb + gl_SecondaryColor.rgb, 1.0);\n";
     static const char* const kPass[] = {"false", "<", "==", "<=", ">", "!=", ">=", "true"};
@@ -171,21 +187,32 @@ inline std::string fragment_glsl(const P::Fixed& f, uint32_t units, const abi::P
 struct Prog {
     G::Program p;
     std::vector<uint8_t> wire[2];
-    int unit[kUnits] = {-1, -1, -1, -1}; // IR sampler of t0 to t3
+    int unit[kUnits]; // IR sampler of each t<u>
+    Prog() { std::fill(std::begin(unit), std::end(unit), -1); }
 };
-inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs) {
+// Samplers are named <prefix><unit>
+inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs, const char* prefix = "t") {
     G::Shader a, b;
     G::Options o;
     o.max_version = 130;
     auto r = std::make_unique<Prog>();
-    static const G::AttribBinding kBind[] = {{"a_pos", 0}, {"a_nrm", 2}, {"a_col", 3}, {"a_sec", 4}, {"a_fog", 5}, {"a_tc0", 8}, {"a_tc1", 9}, {"a_tc2", 10}, {"a_tc3", 11}};
+    static const std::vector<std::string> kTc = [] {
+        std::vector<std::string> n;
+        for (uint32_t u = 0; u < kUnits; ++u) n.push_back("a_tc" + std::to_string(u));
+        return n;
+    }();
+    static const std::vector<G::AttribBinding> kBind = [] {
+        std::vector<G::AttribBinding> b = {{"a_pos", 0}, {"a_nrm", 2}, {"a_col", 3}, {"a_sec", 4}, {"a_fog", 5}};
+        for (uint32_t u = 0; u < kUnits; ++u) b.push_back({kTc[u].c_str(), 8 + u});
+        return b;
+    }();
     if (!G::compile(gpu::shader::Stage::kVertex, vs.c_str(), vs.size(), o, a) || !G::compile(gpu::shader::Stage::kFragment, fs.c_str(), fs.size(), o, b) ||
-        !G::link(a, b, kBind, 9, r->p)) {
+        !G::link(a, b, kBind.data(), static_cast<uint32_t>(kBind.size()), r->p)) {
         printf("%s\n%s\n%s\n%s\n%s\n", vs.c_str(), fs.c_str(), a.log.data() ? a.log.data() : "", b.log.data() ? b.log.data() : "", r->p.log.data() ? r->p.log.data() : "");
         abort();
     }
     for (const G::SamplerUnit& s : r->p.samplers)
-        r->unit[r->p.str(r->p.uniforms[s.uniform].name)[1] - '0'] = s.unit[1];
+        r->unit[atoi(r->p.str(r->p.uniforms[s.uniform].name) + strlen(prefix))] = s.unit[1];
     const gpu::shader::Module* m[2] = {&r->p.vs, &r->p.fs};
     for (int i = 0; i < 2; ++i) {
         gpu::Vec<uint8_t> w;
@@ -195,13 +222,61 @@ inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs)
     return r;
 }
 
+// The pass-through vertex shader of card_draw: tnl has transformed, lit and clipped the vertices
+inline std::string vertex_glsl() {
+    std::string vs = "#version 120\nattribute vec4 a_pos, a_col";
+    for (uint32_t u = 0; u < kUnits; ++u) vs += ", a_tc" + std::to_string(u);
+    vs += "; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
+          " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog;";
+    for (uint32_t u = 0; u < kUnits; ++u) vs += " gl_TexCoord[" + std::to_string(u) + "] = a_tc" + std::to_string(u) + ";";
+    return vs + "\n}\n";
+}
+
+constexpr uint32_t kVertexFloats = 12 + 4 * kUnits; // position, colour, secondary colour, fog, texture coordinates
+constexpr float kView = 4096.0f;                    // viewport of the screen positions
+
+// The vertices of a batch as vertex_glsl() takes them, positions undivided in clip space of a kView viewport
+inline void pack_vertices(const fb::tnl::Batch& b, std::vector<float>& data) {
+    data.assign(size_t{b.verts} * kVertexFloats, 0.0f);
+    for (uint32_t i = 0; i < b.verts; ++i) {
+        const fb::tnl::Vertex& v = b.vertex(i);
+        float* o = &data[size_t{i} * kVertexFloats];
+        const float w = 1.0f / v.rhw;
+        o[0] = v.x / kView * w, o[1] = v.y / kView * w, o[2] = v.z * w, o[3] = w;
+        for (int c = 0; c < 4; ++c) o[4 + c] = static_cast<float>(v.argb >> (c == 3 ? 24 : 16 - 8 * c) & 255) / 255.0f;
+        for (int c = 0; c < 3; ++c) o[8 + c] = static_cast<float>(v.spec >> (16 - 8 * c) & 255) / 255.0f;
+        o[11] = static_cast<float>(v.spec >> 24) / 255.0f;
+        for (uint32_t u = 0; u < b.units && u < kUnits; ++u) memcpy(o + 12 + 4 * u, b.tex(i, u), 16);
+    }
+}
+
+// The state of a draw of pack_vertices() data in vertex buffer 0: no fixed function, the raster work done by tnl
+inline void pass_state(P::State& s, const fb::tnl::Batch& b) {
+    const uint32_t front_ccw = s.rs.flags & abi::kPipeRsFrontCcw;
+    s.ff = nullptr, s.edge = {}, s.ib = {};
+    s.vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
+    const uint32_t bits = s.rs.subpixel_bits, floor = s.rs.snap_floor;
+    s.rs = {}, s.rs.flags = abi::kPipeRsClipHalfZ | front_ccw, s.rs.subpixel_bits = bits, s.rs.snap_floor = floor;
+    // points and lines have no facing: the state of the polygon's face
+    if (!b.fill && b.back) s.ds.front = s.ds.back;
+    else if (!b.fill) s.ds.back = s.ds.front;
+    s.vb[0] = {{}, kVertexFloats * 4, 0};
+    s.nattrib = 0;
+    s.attrib[s.nattrib++] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    s.attrib[s.nattrib++] = {3, 0, PipeFmt::kR32G32B32A32Float, 4 * 4u};
+    s.attrib[s.nattrib++] = {4, 0, PipeFmt::kR32G32B32Float, 8 * 4u};
+    s.attrib[s.nattrib++] = {5, 0, PipeFmt::kR32Float, 11 * 4u};
+    for (uint32_t u = 0; u < kUnits; ++u) s.attrib[s.nattrib++] = {static_cast<uint8_t>(8 + u), 0, PipeFmt::kR32G32B32A32Float, (12 + 4 * u) * 4u};
+}
+
 // Rasterizes the triangles with perspective-correct colours as the software pipe does, so that only the work of the
 // shared layer can make a difference
 inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     if (g_batch_hook && !g_batch_hook(st, b)) return true;
     const uint32_t used = fb::tnl::tex_units(st);
     static std::map<std::string, std::pair<std::unique_ptr<Prog>, std::array<void*, 2>>> cache;
-    const abi::PipeTexTarget targets[kUnits] = {st.tex[1][0].tex.target, st.tex[1][1].tex.target, st.tex[1][2].tex.target, st.tex[1][3].tex.target};
+    abi::PipeTexTarget targets[kUnits];
+    for (uint32_t u = 0; u < kUnits; ++u) targets[u] = st.tex[1][u].tex.target;
     const std::string fs = fragment_glsl(*st.ff, used, targets);
     auto& e = cache[fs];
     if (!e.first) {
@@ -211,41 +286,22 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
             cache.clear();
             return card_draw(nullptr, st, b);
         }
-        e.first = build("#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1, a_tc2, a_tc3; attribute vec3 a_sec; attribute float a_fog;\nvoid main() {\n gl_Position = a_pos;\n"
-                        " gl_FrontColor = a_col; gl_FrontSecondaryColor = vec4(a_sec, 0.0); gl_FogFragCoord = a_fog; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1; gl_TexCoord[2] = a_tc2; gl_TexCoord[3] = a_tc3;\n}\n", fs);
+        e.first = build(vertex_glsl(), fs);
         e.second = {gpusrv::g_sw_backend.shader_create(e.first->p.vs), gpusrv::g_sw_backend.shader_create(e.first->p.fs)};
     }
-    constexpr uint32_t kF = 12 + 4 * kUnits;
-    constexpr float kView = 4096.0f;
-    std::vector<float> data(size_t{b.verts} * kF);
-    for (uint32_t i = 0; i < b.verts; ++i) {
-        const fb::tnl::Vertex& v = b.vertex(i);
-        float* o = &data[size_t{i} * kF];
-        const float w = 1.0f / v.rhw;
-        o[0] = v.x / kView * w, o[1] = v.y / kView * w, o[2] = v.z * w, o[3] = w;
-        for (int c = 0; c < 4; ++c) o[4 + c] = static_cast<float>(v.argb >> (c == 3 ? 24 : 16 - 8 * c) & 255) / 255.0f;
-        for (int c = 0; c < 3; ++c) o[8 + c] = static_cast<float>(v.spec >> (16 - 8 * c) & 255) / 255.0f;
-        o[11] = static_cast<float>(v.spec >> 24) / 255.0f;
-        for (uint32_t u = 0; u < b.units && u < kUnits; ++u) memcpy(o + 12 + 4 * u, b.tex(i, u), 16);
-    }
+    std::vector<float> data;
+    pack_vertices(b, data);
     auto s = std::make_unique<P::State>(st);
     const auto base = reinterpret_cast<uintptr_t>(g_mem);
-    s->ff = nullptr, s->edge = {}, s->ib = {};
+    pass_state(*s, b);
     s->color[0] = tight(st.color[0]), s->zs = tight(st.zs);
     s->color[0].mem.vram += base, s->zs.mem.vram += base;
-    s->vp = {-kView, -kView, 2 * kView, 2 * kView, 0.0f, 1.0f};
-    s->rs = {}, s->rs.flags = abi::kPipeRsClipHalfZ | (st.rs.flags & abi::kPipeRsFrontCcw);
-    if (!b.fill) s->ds.back = s->ds.front; // points and lines have no back
     s->vs = static_cast<P::Shader*>(e.second[0]), s->fs = static_cast<P::Shader*>(e.second[1]), s->vs_ir = &e.first->p.vs, s->fs_ir = &e.first->p.fs;
-    s->vb[0] = {{reinterpret_cast<uintptr_t>(data.data()), data.size() * 4}, kF * 4, 0};
-    static const uint8_t kLoc[][2] = {{0, 0}, {3, 4}, {4, 8}, {5, 11}, {8, 12}, {9, 16}, {10, 20}, {11, 24}};
-    s->nattrib = 0;
-    for (const auto& l : kLoc)
-        s->attrib[s->nattrib++] = {l[0], 0, l[0] == 5 ? PipeFmt::kR32Float : l[0] == 4 ? PipeFmt::kR32G32B32Float : PipeFmt::kR32G32B32A32Float, l[1] * 4u};
+    s->vb[0].mem = {reinterpret_cast<uintptr_t>(data.data()), data.size() * 4};
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (e.first->unit[u] < 0) continue;
         P::TexBinding& t = s->tex[1][e.first->unit[u]];
-        t = st.tex[1][u], t.tex.driver_layout = false, t.tex.mem.vram += base;
+        t = st.tex[1][u], t.tex.driver_layout = false, t.tex.mem.vram = texels_at(t.tex.mem.vram) + base;
     }
     P::Draw d;
     d.prim = PipePrim::kTriangles, d.first = 0, d.count = b.verts, d.instances = 1;

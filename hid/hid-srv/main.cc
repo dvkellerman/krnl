@@ -3,14 +3,44 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/input.h"
+#include "abi/platform.h"
+#include "display_idle.h"
+#include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
+#include "common/brightness.h"
 #include "common/ring_client.h"
+#include "common/terminal_input.h"
 #include "drivers/hid_drv.h"
+
+KRNL_MOD_NAME("hid-srv");
+KRNL_MOD_ROLE("hid");
+KRNL_MATCH_ISA("PNP0303");
+KRNL_MATCH_ISA("PNP0F13");
+KRNL_MATCH_ACPI("PNP0C50");
+KRNL_MATCH_ACPI("ACPI0C50");
+KRNL_MATCH_DT("adc-keys");
+KRNL_MATCH_DT("rk-gamepad");
 
 namespace {
 
 usr::ShmVaMap g_shm;
+
+// Do not send Synaptics extension commands to arbitrary PS/2 mice.
+// The driver also verifies the device identity before changing modes.
+void start_pad(abi::IoRing& ring, const hid::EventSink& sink) {
+    usr::Vec<char> devices;
+    if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return;
+    constexpr char pad[] = " hid=SYN3027 ", clickpad[] = " hid=SYN3098 ";
+    for (size_t i = 0; i + sizeof(pad) - 1 <= devices.size(); ++i) {
+        if (!__builtin_memcmp(devices.data() + i, pad, sizeof(pad) - 1))
+            return hid::start_syn3027(ring, sink);
+        if (!__builtin_memcmp(devices.data() + i, clickpad, sizeof(clickpad) - 1)) {
+            if (hid::probe_synaptics(sink) == 0) (void)hid::syn_trial(ring, sink, false, true);
+            return;
+        }
+    }
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
     if (off > 4096u || len > 4096u - off) return nullptr;
@@ -49,20 +79,31 @@ struct EventQueue {
 };
 
 struct HidState {
+    hid::DisplayIdle display;
     EventQueue<64> kbd;
     EventQueue<64> mouse;
+    EventQueue<16> media;
+    bool mute_down = false;
     abi::InputEvent held_key{};
 };
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
+    state.display.input(ev);
+    if (hid::speaker_key(ev.code) || hid::brightness_direction(ev.code)) {
+        if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
+        if (ev.code == hid::kSpeakerMute) state.mute_down = ev.value != 0;
+        return;
+    }
     if (ev.value == 1) state.held_key = ev;
     else if (ev.value == 0 && (ev.code == state.held_key.code || ev.mods != state.held_key.mods)) state.held_key = {};
     state.kbd.push(ev);
 }
 
 void sink_push_mouse(void* ctx, const abi::InputEvent& ev) {
-    static_cast<HidState*>(ctx)->mouse.push(ev);
+    auto& state = *static_cast<HidState*>(ctx);
+    state.display.input(ev);
+    state.mouse.push(ev);
 }
 
 bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
@@ -85,15 +126,6 @@ bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
     return true;
 }
 
-size_t append_hex(char* out, size_t p, uint32_t v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    char tmp[8];
-    unsigned n = 0;
-    do { tmp[n++] = kHex[v & 0xFu]; v >>= 4; } while (v);
-    while (n) out[p++] = tmp[--n];
-    return p;
-}
-
 bool starts_with(const char* s, size_t len, const char* pre) {
     size_t i = 0;
     while (pre[i] != '\0') {
@@ -113,7 +145,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     hid::HidDev* drv = hid::probe_hid(ring);
     hid::GameportDev* gp = hid::probe_gameport_isa(ring);
     HidState state{};
-    const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
+    hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state, false};
+
+    if (drv && drv->ps2_aux) start_pad(ring, sink);
 
     static constexpr char kKbdPath[]   = "/dev/kbd";
     static constexpr char kMousePath[] = "/dev/mouse";
@@ -121,15 +155,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
-    const int32_t ep_kbd = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101));
-    const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102));
+    const int32_t ep_kbd = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101), 0660, abi::kGidInput));
+    const int32_t ep_mouse = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102), 0660, abi::kGidInput));
     int32_t ep_js = -1;
     if (gp) {
         static constexpr char kJsPath[] = "/dev/js0";
-        ep_js = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103));
+        ep_js = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103), 0660, abi::kGidInput));
     }
 
     usr::ReadyFiles polled;
@@ -141,7 +175,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
-    uint32_t kbd_clients = 0;
+    auto panel_rc = [&](uint32_t op) {
+        auto q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapConsolePanel, 107);
+        q.aux[0] = op;
+        return usr::ring_call(ring, q);
+    };
+    auto panel = [&](uint32_t op) { return panel_rc(op) == 0; };
+    const bool have_panel = hw_poll && panel(abi::kPanelProbe);
+    auto& idle = state.display;
+    uint32_t kbd_clients = 0, mouse_clients = 0;
     int32_t consctl_fd = -1;
     const auto forward_to_cons = [&]() {
         if (kbd_clients != 0 || state.kbd.count() == 0) return;
@@ -155,23 +197,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::InputEvent ev{};
         while (n + 4u <= 64u && state.kbd.pop_bytes(reinterpret_cast<char*>(&ev), sizeof(ev)) == sizeof(ev)) {
             if (ev.value != 1) continue;
-            char ch = static_cast<char>(ev.ascii);
-            if ((ev.mods & abi::kModCtrl) && ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 1);
-            else if ((ev.mods & abi::kModCtrl) && ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 1);
-            if (ch != 0) {
-                buf[7u + n++] = ch;
-            } else {
-                switch (ev.code) {
-                    case 0x48u: emit("\x1b[A", 3); break; // Up
-                    case 0x50u: emit("\x1b[B", 3); break; // Down
-                    case 0x4Du: emit("\x1b[C", 3); break; // Right
-                    case 0x4Bu: emit("\x1b[D", 3); break; // Left
-                    case 0x47u: emit("\x1b[H", 3); break; // Home
-                    case 0x4Fu: emit("\x1b[F", 3); break; // End
-                    case 0x53u: emit("\x1b[3~", 4); break; // Delete
-                    default: break;
-                }
-            }
+            if (const char* seq = usr::terminal_key_sequence(ev))
+                emit(seq, usr::cstr_len(seq));
+            else if (ev.ascii)
+                buf[7u + n++] = usr::terminal_ascii(ev);
         }
         if (n > 0 && consctl_fd >= 0) {
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(consctl_fd),
@@ -179,6 +208,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
     for (;;) {
+        // Finish the input request before calling another service.
+        abi::InputEvent key{};
+        while (state.media.pop_bytes(reinterpret_cast<char*>(&key), sizeof(key))) {
+            if (const int direction = hid::brightness_direction(key.code)) {
+                usr::step_brightness(ring, direction);
+                continue;
+            }
+            const char* cmd = key.code == hid::kSpeakerMute ? "toggle" :
+                              key.code == hid::kVolumeDown ? "quieter" : "louder";
+            const int32_t fd = usr::p9_open(ring, "/dev/snd/controlC0", abi::kOpenWrite);
+            if (fd >= 0) {
+                (void)usr::write(ring, fd, cmd, usr::cstr_len(cmd));
+                (void)usr::close(ring, fd);
+            }
+        }
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
             if (drv->event) {
@@ -188,6 +232,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             drv->poll_hw(drv, ring, sink);
             forward_to_cons();
+            if (state.media.count()) continue;
             if (drv->poll_ms) { // the driver sees by itself which interrupts arrive
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = drv->poll_ms;
@@ -196,11 +241,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 recv.aux[0] = abi::kIrqAny;
             }
         }
-        if (gp && gp->poll) {
+        // Joystick reads sample directly. Only keyboard readers need periodic events.
+        if (kbd_clients && gp && gp->poll) {
+            const bool activity = idle.activity;
             gp->poll(gp, sink);
+            idle.activity = activity; // gameport buttons can also emit terminal keys
             if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = 20u;
+            }
+        }
+        // Share the driver's wait. Queues, remote output and status reads do not restart the timer.
+        if (have_panel && (idle.seconds || idle.dark)) {
+            uint64_t sec;
+            uint32_t ns;
+            if (usr::clock_monotonic(ring, &sec, &ns)) {
+                const uint32_t delay = idle.update(sec * 1000 + ns / 1000000, [&](bool dark) {
+                    return panel(dark ? abi::kPanelBlank : abi::kPanelWake);
+                });
+                if (delay && (!(recv.op_flags & abi::kIpcRecvTimeout) || delay < recv.aux[1])) {
+                    recv.op_flags |= abi::kIpcRecvTimeout;
+                    recv.aux[1] = delay;
+                }
             }
         }
         polled.update(ring, events_of);
@@ -223,6 +285,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             polled.closed(msg);
             readers.close(msg.fid);
             if (ep == ep_kbd && kbd_clients > 0) --kbd_clients;
+            if (ep == ep_mouse && mouse_clients) sink.pointer_open = --mouse_clients != 0;
             if (queue.owner == msg.fid) {
                 queue.owner = 0;
                 queue.head = queue.tail; // Do not deliver leftover input to the terminal.
@@ -239,6 +302,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = slot + 1;
                 if (exclusive) queue.owner = static_cast<uint32_t>(reply_code);
                 if (ep == ep_kbd) ++kbd_clients;
+                else { ++mouse_clients; sink.pointer_open = true; }
             } else {
                 reply_code = abi::kErrNoMem;
             }
@@ -277,85 +341,60 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_js && gp && buf) {
+                const bool activity = idle.activity;
                 if (gp->poll) gp->poll(gp, sink);
-                char out[128]{};
-                size_t p = usr::append_str(out, 0, "drv=");
-                p = usr::append_str(out, p, gp->name ? gp->name : "gameport");
-                p = usr::append_str(out, p, " io=0x");
-                p = append_hex(out, p, gp->io_port);
-                p = usr::append_str(out, p, " btn=0x");
-                p = append_hex(out, p, gp->buttons);
-                p = usr::append_str(out, p, " x1=");
-                p = usr::append_uint(out, p, gp->axes[0]);
-                p = usr::append_str(out, p, " y1=");
-                p = usr::append_uint(out, p, gp->axes[1]);
-                p = usr::append_str(out, p, " x2=");
-                p = usr::append_uint(out, p, gp->axes[2]);
-                p = usr::append_str(out, p, " y2=");
-                p = usr::append_uint(out, p, gp->axes[3]);
-                p = usr::append_str(out, p, "\n");
+                idle.activity = activity;
+                char out[128];
+                const size_t p = usr::fmt_buf(
+                    out, "drv=%s io=0x%x btn=0x%x x1=%u y1=%u x2=%u y2=%u\n",
+                    gp->name ? gp->name : "gameport", static_cast<unsigned>(gp->io_port),
+                    static_cast<unsigned>(gp->buttons), static_cast<unsigned>(gp->axes[0]),
+                    static_cast<unsigned>(gp->axes[1]), static_cast<unsigned>(gp->axes[2]),
+                    static_cast<unsigned>(gp->axes[3]));
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_ctl && buf) {
-                char out[640]{};
-                size_t p = usr::append_str(out, 0, "drv=");
-                p = usr::append_str(out, p, (drv && drv->name) ? drv->name : "none");
-                p = usr::append_str(out, p, " hw=");
-                p = usr::append_uint(out, p, (drv && drv->hw_present) ? 1u : 0u);
-                p = usr::append_str(out, p, " kbd_q=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(state.kbd.count()));
-                p = usr::append_str(out, p, " mouse_q=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(state.mouse.count()));
+                char out[896];
+                size_t p = usr::fmt_buf(
+                    out, "drv=%s hw=%u kbd_q=%u mouse_q=%u kbd_irq=%u mouse_irq=%u poll_ms=%u",
+                    (drv && drv->name) ? drv->name : "none",
+                    (drv && drv->hw_present) ? 1u : 0u,
+                    static_cast<unsigned>(state.kbd.count()),
+                    static_cast<unsigned>(state.mouse.count()),
+                    drv ? drv->kbd_irq : 0u, drv ? drv->mouse_irq : 0u, drv ? drv->poll_ms : 0u);
+                if (have_panel) {
+                    if (idle.dark && panel_rc(abi::kPanelProbe) == abi::kErrBusy) idle.dark = false;
+                    p = usr::fmt_append(out, p, " blank_s=%u backlight=%s", idle.seconds, idle.dark ? "off" : "on");
+                }
                 if (drv && drv->ps2_aux) {
-                    p = usr::append_str(out, p, " aux_ack=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->ack);
-                    p = usr::append_str(out, p, " aux_packets=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->packets);
-                    p = usr::append_str(out, p, " aux_stream_ack=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->stream_ack);
-                    p = usr::append_str(out, p, " aux_bytes=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->bytes);
-                    p = usr::append_str(out, p, " aux_errors=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->errors);
-                    p = usr::append_str(out, p, " aux_unsynced=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->unsynced);
-                    p = usr::append_str(out, p, " aux_moves=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->moves);
-                    const auto& syn = drv->ps2_aux->syn;
+                    p = usr::fmt_append(
+                        out, p, " aux_ack=%u aux_packets=%u aux_stream_ack=%u aux_bytes=%u aux_errors=%u aux_unsynced=%u aux_moves=%u",
+                        drv->ps2_aux->ack, drv->ps2_aux->packets, drv->ps2_aux->stream_ack,
+                        drv->ps2_aux->bytes, drv->ps2_aux->errors, drv->ps2_aux->unsynced, drv->ps2_aux->moves);
+                    const auto& aux = *drv->ps2_aux;
+                    if (aux.mux)
+                        p = usr::fmt_append(out, p, "\nmux=1 stick=%u scroll=%u horizontal=%u left=%u right=%u taps=%u,%u,%u",
+                                            aux.stick, aux.scroll, aux.horizontal, aux.left, aux.right,
+                                            aux.taps[0], aux.taps[1], aux.taps[2]);
+                    const auto& syn = aux.syn;
                     if (syn.state) {
-                        auto hex = [&](const char* key, uint32_t value) {
-                            p = usr::append_str(out, p, key);
-                            for (int i = 20; i >= 0; i -= 4) out[p++] = "0123456789abcdef"[(value >> i) & 15u];
-                        };
-                        p = usr::append_str(out, p, "\nsyn=");
-                        p = usr::append_str(out, p, syn.state);
-                        p = usr::append_str(out, p, syn.restored ? " restored=1" : " restored=0");
-                        hex(" id=", syn.id);
+                        p = usr::fmt_append(out, p, "\nsyn=%s restored=%u id=%06x",
+                                            syn.state, syn.restored ? 1u : 0u, syn.id & 0xFFFFFFu);
                         if (syn.valid) {
-                            hex(" caps=", syn.caps);
-                            p = usr::append_str(out, p, syn.multifinger() ? " multifinger=1" : " multifinger=0");
+                            p = usr::fmt_append(out, p, " caps=%06x multifinger=%u",
+                                                syn.caps & 0xFFFFFFu, syn.multifinger() ? 1u : 0u);
                         }
                         if (syn.has_ext) {
-                            hex(" ext0c=", syn.ext);
-                            p = usr::append_str(out, p, syn.advanced() ? " agm=1" : " agm=0");
-                            p = usr::append_str(out, p, syn.image_sensor() ? " image_sensor=1" : " image_sensor=0");
+                            p = usr::fmt_append(out, p, " ext0c=%06x agm=%u image_sensor=%u",
+                                                syn.ext & 0xFFFFFFu, syn.advanced() ? 1u : 0u, syn.image_sensor() ? 1u : 0u);
                         }
                     }
                     const auto& t = drv->ps2_aux->trial;
                     if (t.started || t.pending || t.saved_valid) {
-                        p = usr::append_str(out, p, "\nsyntest=");
-                        p = usr::append_str(out, p, t.active ? "active" : t.pending ? "restore_failed" :
-                                                    t.started ? "done" : "setup_failed");
-                        auto count = [&](const char* name, uint32_t value) {
-                            p = usr::append_str(out, p, name);
-                            p = usr::append_uint(out, p, value);
-                        };
-                        count(" single=", t.single);
-                        count(" two=", t.two);
-                        count(" three_plus=", t.three_plus);
-                        count(" agm_secondary=", t.secondary);
-                        count(" agm_two=", t.contact2);
-                        count(" agm_three=", t.contact3);
-                        count(" bad=", t.bad);
+                        const char* st = t.active ? "active" : t.pending ? "restore_failed" :
+                                         t.started ? "done" : "setup_failed";
+                        p = usr::fmt_append(
+                            out, p, "\n%s=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
+                            t.pointer ? "synpad" : "syntest", st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
                     }
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
@@ -365,18 +404,27 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 // Commands: "sc <hex> ..." (inject PS/2 Set-1 scancodes)
                 //           "ms <b0> <b1> <b2>" (inject 3-byte PS/2 mouse packet)
                 //           "synprobe" (query capabilities once, cache in hidctl)
+                //           "synpad" (Synaptics pointer mode after synprobe)
                 //           "syntest" (15 seconds of counts), "synstop" (restore now)
                 auto cmd = [&](const char* name) {
                     const size_t len = usr::cstr_len(name);
                     return (msg.len == len || (msg.len == len + 1 && buf[len] == '\n')) &&
                            starts_with(buf, msg.len, name);
                 };
-                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synstop"))) {
-                    if (msg.client_uid != 0) {
+                if (starts_with(buf, msg.len, "blank ") || cmd("wake")) {
+                    if (!abi::client_root(msg)) reply_code = abi::kErrPerm;
+                    else if (!have_panel) reply_code = abi::kErrNotImpl;
+                    else if (!cmd("wake") && !idle.configure(buf + 6, msg.len - 6)) reply_code = abi::kErrInval;
+                    else {
+                        idle.activity = true;
+                        reply_code = static_cast<int32_t>(msg.len);
+                    }
+                } else if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
+                    if (!abi::client_root(msg)) {
                         reply_code = abi::kErrPerm;
                     } else {
                         const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
-                                           hid::syn_trial(ring, sink, cmd("synstop"));
+                                           hid::syn_trial(ring, sink, cmd("synstop"), cmd("synpad"));
                         reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
                     }
                 } else if (starts_with(buf, msg.len, "sc ") && drv && drv->feed_scancode) {
@@ -405,13 +453,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        if (gp && gp->poll) {
-            gp->poll(gp, sink);
-            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
-                recv.op_flags |= abi::kIpcRecvTimeout;
-                recv.aux[1] = 20u;
-            }
-        }
         polled.update(ring, events_of);
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));

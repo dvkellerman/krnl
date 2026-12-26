@@ -1,0 +1,317 @@
+// vrtl: the VGA's picture in the graphics modes, from its registers and memory
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vga.h"
+
+#include "vm.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+uint32_t Vga::color(uint8_t i) const {
+    const uint8_t* c = _dac[i & _dac_mask];
+    auto wide = [this](uint8_t v) { return static_cast<uint32_t>(_dac_bits == 8 ? v : v << 2 | v >> 4); };
+    return wide(c[0]) << 16 | wide(c[1]) << 8 | wide(c[2]);
+}
+
+const uint32_t (&Vga::dac_rgb() const)[256] {
+    if (_dac_dirty) {
+        for (uint32_t i = 0; i < 256; ++i) _dac_rgb[i] = color(static_cast<uint8_t>(i));
+        _dac_dirty = false;
+    }
+    return _dac_rgb;
+}
+
+uint32_t Vga::palette(uint32_t attribute) const {
+    const uint32_t p = _attr[attribute & _attr[kVgaAttrPlanes] & 15u] & 0x3Fu, select = _attr[kVgaAttrSelect];
+    return color(static_cast<uint8_t>(_attr[kVgaAttrMode] & kVgaAttrSelect54 ? (p & 15u) | (select & 15u) << 4 : p | (select & 0x0Cu) << 4));
+}
+
+uint32_t Vga::base() const {
+    constexpr uint32_t kBases[] = {0xA0000, 0xA0000, 0xB0000, 0xB8000};
+    return kBases[_gc[kVgaGcMisc] >> 2 & 3u];
+}
+
+uint32_t Vga::shift() const { return _crtc[kVgaCrtcUnderline] & kVgaCrtcDwords ? 2 : _crtc[kVgaCrtcMode] & kVgaCrtcBytes ? 0 : 1; }
+
+// Row y of the picture has step lines of the screen, and a row of memory scans of those after doubling. Below the split
+// the screen starts again at address 0.
+Vga::Row Vga::row(uint32_t y, uint32_t step, uint32_t scans) const {
+    const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3, line = y * step;
+    const bool split = line > compare;
+    const uint32_t n = split ? (line - compare - 1u) / step : y + (_crtc[kVgaCrtcPreset] & 0x1Fu) % scans;
+    const bool pans = !split || !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
+    return {(split ? 0 : start()) + (pans ? _crtc[kVgaCrtcPreset] >> 5 & 3u : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _attr[kVgaAttrPan] & 15u : 0};
+}
+
+// The CGA's memory: even and odd lines apart, two pixels or one in a bit pair
+void Vga::render_cga(Vm& vm, Picture& p) const {
+    const uint32_t bits = _gc[kVgaGcMode] & kVgaGcShift2 ? 2 : 1, each = 8 / bits, s = shift();
+    p.width = (_crtc[kVgaCrtcColumns] + 1u) * 8u, p.sy = doubled(), p.height = lines() / p.sy;
+    p.pixels.resize(size_t{p.width} * p.height);
+    uint32_t colors[4], *to = p.pixels.data();
+    for (uint32_t i = 0; i < 4; ++i) colors[i] = palette(i);
+    const uint8_t* const mem = vm.at(base(), 0x4000u);
+    if (!mem) {
+        p.pixels.assign(p.pixels.size(), colors[0]);
+        return;
+    }
+    const uint32_t sc = scans(), mask = (1u << bits) - 1u;
+    for (uint32_t y = 0; y < p.height; ++y) {
+        const Row r = row(y, p.sy, sc);
+        const uint8_t* const bank = mem + (r.scan & 1u) * 0x2000u;
+        for (uint32_t x = 0; x < p.width; ++x) {
+            const uint8_t b = bank[(((r.address + x / 8u) << s) + x % 8u / each) & 0x1FFFu];
+            *to++ = colors[b >> (8u - bits - x % each * bits) & mask];
+        }
+    }
+}
+
+void Vga::render_16(Picture& p) const {
+    p.width = (_crtc[kVgaCrtcColumns] + 1u) * 8u, p.sy = doubled() * scans(), p.height = lines() / p.sy;
+    p.pixels.resize(size_t{p.width} * p.height);
+    uint32_t colors[16], *to = p.pixels.data();
+    for (uint32_t i = 0; i < 16; ++i) colors[i] = palette(i);
+    const uint32_t s = shift(), cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+    const uint32_t* const cell_data = _cells.data();
+    for (uint32_t y = 0; y < p.height; ++y) {
+        const Row r = row(y, p.sy, 1);
+        const uint32_t pan = r.pan & 7u;
+        uint32_t col = 0, rem = p.width;
+        if (pan) {
+            const uint32_t cell = cell_data[(r.address << s) & cmask];
+            const uint32_t lead = 8u - pan < rem ? 8u - pan : rem;
+            for (uint32_t b = pan; b < pan + lead; ++b)
+                *to++ = colors[(cell >> (7u - b) & 0x01010101u) * 0x10204080u >> 28];
+            rem -= lead, col = 1u;
+        }
+        while (rem >= 8u) {
+            const uint32_t cell = cell_data[((r.address + col) << s) & cmask];
+            to[0] = colors[(cell >> 7 & 0x01010101u) * 0x10204080u >> 28];
+            to[1] = colors[(cell >> 6 & 0x01010101u) * 0x10204080u >> 28];
+            to[2] = colors[(cell >> 5 & 0x01010101u) * 0x10204080u >> 28];
+            to[3] = colors[(cell >> 4 & 0x01010101u) * 0x10204080u >> 28];
+            to[4] = colors[(cell >> 3 & 0x01010101u) * 0x10204080u >> 28];
+            to[5] = colors[(cell >> 2 & 0x01010101u) * 0x10204080u >> 28];
+            to[6] = colors[(cell >> 1 & 0x01010101u) * 0x10204080u >> 28];
+            to[7] = colors[(cell & 0x01010101u) * 0x10204080u >> 28];
+            to += 8u, rem -= 8u, ++col;
+        }
+        if (rem) {
+            const uint32_t cell = cell_data[((r.address + col) << s) & cmask];
+            for (uint32_t b = 0; b < rem; ++b)
+                *to++ = colors[(cell >> (7u - b) & 0x01010101u) * 0x10204080u >> 28];
+        }
+    }
+}
+
+// Four pixels at an address, one in each plane: mode 13h, and mode X without chain 4
+void Vga::render_256(Vm& vm, Picture& p) const {
+    p.width = (_crtc[kVgaCrtcColumns] + 1u) * 4u, p.sy = doubled() * scans(), p.height = lines() / p.sy;
+    p.pixels.resize(size_t{p.width} * p.height);
+    const uint32_t (&colors)[256] = dac_rgb();
+    uint32_t* to = p.pixels.data();
+    const uint8_t* const linear = view() == View::kChained ? vm.at(kWindow, kPlane) : nullptr;
+    const uint32_t s = shift(), cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+    const uint32_t* const cell_data = _cells.data();
+    for (uint32_t y = 0; y < p.height; ++y) {
+        const Row r = row(y, p.sy, 1);
+        const uint32_t x0 = r.pan / 2u;
+        if (!linear && s == 0) {
+            // Mode X fast path (also handles smooth horizontal panning x0 != 0).
+            uint32_t idx = (r.address + (x0 >> 2)) & cmask;
+            uint32_t rem = p.width;
+            const uint32_t lead_off = x0 & 3u;
+            if (lead_off) {
+                const uint32_t c = cell_data[idx];
+                const uint32_t lead = 4u - lead_off < rem ? 4u - lead_off : rem;
+                for (uint32_t k = 0; k < lead; ++k) *to++ = colors[(c >> ((lead_off + k) * 8u)) & 0xFFu];
+                rem -= lead;
+                idx = (idx + 1u) & cmask;
+            }
+            for (uint32_t n4 = rem >> 2; n4; --n4, idx = (idx + 1u) & cmask, to += 4u) {
+                const uint32_t c = cell_data[idx];
+                to[0] = colors[c & 0xFFu];
+                to[1] = colors[(c >> 8) & 0xFFu];
+                to[2] = colors[(c >> 16) & 0xFFu];
+                to[3] = colors[c >> 24];
+            }
+            if (const uint32_t tail = rem & 3u) {
+                const uint32_t c = cell_data[idx];
+                for (uint32_t k = 0; k < tail; ++k) *to++ = colors[(c >> (k * 8u)) & 0xFFu];
+            }
+            continue;
+        }
+        if (linear && s == 2) {
+            const uint32_t start_off = ((r.address << 2) + x0) & 0xFFFFu;
+            if (start_off + p.width <= kPlane) {
+                // Mode 13h fast path: sequential linear framebuffer lookup (including smooth horizontal pan).
+                const uint8_t* const src = linear + start_off;
+                uint32_t x = 0;
+                for (; x + 4u <= p.width; x += 4u, to += 4u) {
+                    to[0] = colors[src[x]];
+                    to[1] = colors[src[x + 1u]];
+                    to[2] = colors[src[x + 2u]];
+                    to[3] = colors[src[x + 3u]];
+                }
+                for (; x < p.width; ++x) *to++ = colors[src[x]];
+                continue;
+            }
+        }
+        for (uint32_t x = x0, end = x + p.width; x < end; ++x) {
+            const uint32_t at = cells((r.address + x / 4u) << s);
+            *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : cell_data[at] >> x % 4u * 8u & 0xFFu];
+        }
+    }
+}
+
+namespace {
+
+uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    if constexpr (sizeof(uintptr_t) < 8) {
+        // Native 32-bit mixing avoids software 64-bit multiplies on 32-bit CPUs (e.g. Atom Z530).
+        uint32_t lo = static_cast<uint32_t>(h), hi = static_cast<uint32_t>(h >> 32);
+        while (len >= 8) {
+            uint32_t w0, w1;
+            __builtin_memcpy(&w0, p, 4);
+            __builtin_memcpy(&w1, p + 4, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            hi = (hi ^ w1) * 0x85EBCA77u;
+            p += 8, len -= 8;
+        }
+        if (len >= 4) {
+            uint32_t w0;
+            __builtin_memcpy(&w0, p, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            p += 4, len -= 4;
+        }
+        if (len) {
+            uint32_t w = 0;
+            __builtin_memcpy(&w, p, len);
+            hi = (hi ^ w) * 0x85EBCA77u;
+        }
+        return static_cast<uint64_t>(hi ^ (hi >> 16)) << 32 | (lo ^ (lo >> 16));
+    }
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    while (len >= 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, p, 8);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+        p += 8, len -= 8;
+    }
+    if (len) {
+        uint64_t w = 0;
+        __builtin_memcpy(&w, p, len);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+} // namespace
+
+uint64_t Vga::reg_fingerprint() const {
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = mix_bytes(h, _seq, sizeof(_seq));
+    h = mix_bytes(h, _crtc, sizeof(_crtc));
+    h = mix_bytes(h, _gc, sizeof(_gc));
+    h = mix_bytes(h, _attr, sizeof(_attr));
+    h = mix_bytes(h, _dac, sizeof(_dac));
+    const uint32_t meta[4] = {_dac_mask, _dac_bits, _start_high, _bank};
+    return mix_bytes(h, meta, sizeof(meta));
+}
+
+uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
+    uint64_t h = reg_h;
+    if (const VbeMode* const m = _vbe.mode()) {
+        const uint32_t vbe_meta[3] = {m->number, _vbe.pitch(), _vbe.start()};
+        h = mix_bytes(h, vbe_meta, sizeof(vbe_meta));
+        if (const uint8_t* const host = _vbe.memory().host) {
+            const uint32_t row_bytes = m->width * m->bytes(), pitch = _vbe.pitch(), start = _vbe.start();
+            for (uint32_t y = 0; y < m->height; ++y) h = mix_bytes(h, host + start + size_t{y} * pitch, row_bytes);
+        }
+        return h;
+    }
+    if (!graphics()) {
+        constexpr uint64_t kBlinkNs = 266'000'000;
+        const bool blinks = _attr[kVgaAttrMode] & kVgaAttrBlink;
+        const bool cursor_on = !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
+        const uint32_t phase = static_cast<uint32_t>((cursor_on ? (now / kBlinkNs & 1u) : 0u) | (blinks ? (now / kBlinkNs & 2u) : 0u));
+        h = mix_bytes(h, &phase, sizeof(phase));
+        if (const uint8_t* const mem = vm.at(base(), 0x8000u)) h = mix_bytes(h, mem, 0x8000u);
+    } else if (_gc[kVgaGcMode] & kVgaGcShift256) {
+        if (view() == View::kChained) {
+            if (const uint8_t* const mem = vm.at(kWindow, kPlane)) h = mix_bytes(h, mem, kPlane);
+        } else {
+            h = mix_bytes(h, _cells.data(), _cells.size() * sizeof(uint32_t));
+        }
+    } else if (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga) {
+        h = mix_bytes(h, _cells.data(), _cells.size() * sizeof(uint32_t));
+    } else {
+        if (const uint8_t* const mem = vm.at(base(), 0x4000u)) h = mix_bytes(h, mem, 0x4000u);
+    }
+    return h;
+}
+
+bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
+    if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
+    const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
+    const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
+    const uint64_t reg_h = _reg_gen != _last_reg_gen ? reg_fingerprint() : _last_reg_hash;
+    const bool reg_changed = _reg_gen != _last_reg_gen && reg_h != _last_reg_hash;
+    _last_reg_gen = _reg_gen;
+    if (planar) {
+        if (!force && !p.pixels.empty() && gen == _last_gen && !reg_changed) return false;
+        // Planar memory only changes via tracked VGA writes: skip hashing all 256 KiB of _cells.
+        _last_gen = gen, _last_reg_hash = reg_h;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
+    if (force || p.pixels.empty() || reg_changed) {
+        _last_gen = gen, _last_reg_hash = reg_h, _last_hash = 0, _anim_streak = 0;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
+    // During sustained animation, probe the full-framebuffer hash every 4th frame instead of scanning VRAM twice per frame.
+    if (_anim_streak >= 2u && (_anim_streak & 3u) != 0u) {
+        ++_anim_streak;
+        _last_gen = gen;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height;
+        return true;
+    }
+    const uint64_t h = fingerprint(vm, now, reg_h);
+    const bool same = _last_hash != 0 && h == _last_hash;
+    _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;
+    if (same) {
+        _anim_streak = 0;
+        return false;
+    }
+    if (_anim_streak < 252u) ++_anim_streak;
+    else _anim_streak = 2u;
+    render(vm, now, p);
+    _last_width = p.width, _last_height = p.height;
+    return true;
+}
+
+void Vga::render(Vm& vm, uint64_t now, Picture& p) const {
+    p.sx = p.sy = 1;
+    if (_vbe.mode()) {
+        _vbe.render(dac_rgb(), p);
+    } else {
+        if (!graphics()) render_text(vm, now, p);
+        else if (_gc[kVgaGcMode] & kVgaGcShift256) render_256(vm, p);
+        else if (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga) render_16(p);
+        else render_cga(vm, p);
+        p.sx = p.width <= 400 ? 2 : 1;
+    }
+    if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) p.pixels.assign(p.pixels.size(), 0);
+}
+
+} // namespace vrtl

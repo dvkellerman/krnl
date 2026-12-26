@@ -6,6 +6,7 @@
 #include "abi/input.h"
 #include "abi/wm.h"
 #include "common/drm2d.h"
+#include "common/psf_font.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "region.h"
@@ -177,42 +178,19 @@ struct Compositor {
     int32_t      resize_start_x = 0, resize_start_y = 0;
     uint32_t     resize_orig_w = 0u, resize_orig_h = 0u;
     uint32_t     input_retry_ticks = 0u;
-    uint32_t     font_h = 0u;
-    uint8_t      font_glyphs[128u * 16u]{};
+    usr::PsfFont font;
     usr::Vec<char> cursor_file;
 
     Window       wins[kMaxWins]{};
     uint32_t     z_order[kMaxWins]{}; // indices into wins[], 0 = topmost
     size_t       z_count = 0;
 
-    void load_font() {
-        if (!ring) return;
-        static constexpr const char* kPaths[2] = {"/ext2/etc/font8x16.psf", "/boot/font8x16.psf"};
-        for (size_t i = 0; i < 2; ++i) {
-            const int32_t fd = usr::p9_open(*ring, kPaths[i], abi::kOpenRead);
-            if (fd < 0) continue;
-            uint8_t fbuf[4u + 128u * 16u]{};
-            const int32_t n = usr::p9_read(*ring, fd, reinterpret_cast<char*>(fbuf), sizeof(fbuf));
-            (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 129));
-            if (n >= 4 && fbuf[0] == 0x36u && fbuf[1] == 0x04u) {
-                const uint32_t ch_h = fbuf[3];
-                if (ch_h >= 8u && ch_h <= 16u && static_cast<size_t>(n) >= 4u + 128u * ch_h) {
-                    font_h = ch_h;
-                    __builtin_memcpy(font_glyphs, fbuf + 4u, 128u * ch_h);
-                    return;
-                }
-            }
-        }
-    }
-
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
-        char cmd[48]{};
-        size_t p = usr::append_str(cmd, 0, "cursor ");
-        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_x < 0 ? 0 : cur_x));
-        cmd[p++] = ' ';
-        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_y < 0 ? 0 : cur_y));
-        p = usr::append_str(cmd, p, " 1");
+        char cmd[48];
+        const size_t p = usr::fmt_buf(cmd, "cursor %u %u 1",
+                                      static_cast<unsigned>(cur_x < 0 ? 0 : cur_x),
+                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y));
         (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fb_ctl_fd),
                                                   reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(p), 0, 130));
     }
@@ -252,8 +230,8 @@ struct Compositor {
         // Double-buffered VRAM scanout BOs for tear-free Tier 2 compositing.
         if (drm->caps & abi::kDrmCapHwScanout) {
             const uint32_t flags = abi::kGemFlagVram | abi::kGemFlagScanout;
-            scan_bo[0] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
-            scan_bo[1] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
+            scan_bo[0] = drm->create(drm->fmt, width, height, 0, flags); // in the screen's format, so they flip
+            scan_bo[1] = drm->create(drm->fmt, width, height, 0, flags);
             if (scan_bo[0] && scan_bo[1]) {
                 double_buf = true;
             } else {
@@ -450,12 +428,12 @@ struct Compositor {
 
     void emit_text_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect clip,
                            int32_t x, int32_t y, const char* text, uint32_t rgb) {
-        if (!font_h || !text) return;
-        for (size_t ci = 0; text[ci] != '\0'; ++ci) {
-            const uint8_t ch = static_cast<uint8_t>(text[ci]);
-            if (ch >= 128u) { x += 8; continue; }
-            const uint8_t* rows = font_glyphs + static_cast<size_t>(ch) * font_h;
-            for (uint32_t row = 0; row < font_h; ++row) {
+        if (!font.count() || !text) return;
+        utf8::decode(text, usr::cstr_len(text), [&](uint32_t c) {
+            const uint32_t cells = utf8::width(c);
+            if (cells == 0) return;
+            const uint8_t* rows = font.rows(font.glyph(c));
+            for (uint32_t row = 0; row < font.height(); ++row) {
                 const uint8_t bits = rows[row];
                 if (!bits) continue;
                 int32_t col = 0;
@@ -469,8 +447,8 @@ struct Compositor {
                     }
                 }
             }
-            x += 8;
-        }
+            x += static_cast<int32_t>(cells * 8u);
+        });
     }
 
     void emit_sw_cursor(uint32_t dst_bo) {
@@ -593,7 +571,7 @@ struct Compositor {
             const uint32_t bh = top.has_buf ? top.bo_h[top.active_slot] : 0u;
             const uint32_t bp = top.has_buf ? top.bo_pitch[top.active_slot] : 0u;
             const bool b_vram = top.has_buf && top.bo_vram[top.active_slot];
-            const bool pitch_ok = (drm->pitch == 0u) ? (bp == width * 4u) : (bp == drm->pitch);
+            const bool pitch_ok = (drm->pitch == 0u) ? (bp == usr::fmt2d_row(drm->fmt, width)) : (bp == drm->pitch);
             if ((top.flags & abi::kWmFlagFullscreen) != 0u &&
                 (top.flags & abi::kWmFlagOpaque) != 0u &&
                 top.x == 0 && top.y == 0 &&
@@ -986,46 +964,17 @@ struct Compositor {
     }
 
     size_t format_status(char* out, size_t cap) const {
-        (void)cap;
-        size_t p = 0;
-        p = usr::append_str(out, p, "wm-srv tier=");
-        p = usr::append_uint(out, p, tier);
-        p = usr::append_str(out, p, " screen=");
-        p = usr::append_uint(out, p, width);
-        out[p++] = 'x';
-        p = usr::append_uint(out, p, height);
-        p = usr::append_str(out, p, " dbuf=");
-        p = usr::append_uint(out, p, double_buf ? 1u : 0u);
-        p = usr::append_str(out, p, " hwcur=");
-        p = usr::append_uint(out, p, hw_cursor ? 1u : 0u);
-        p = usr::append_str(out, p, " wins=");
-        p = usr::append_uint(out, p, static_cast<uint32_t>(z_count));
-        p = usr::append_str(out, p, " frames=");
-        p = usr::append_uint(out, p, frames);
-        p = usr::append_str(out, p, " direct=");
-        p = usr::append_uint(out, p, direct_flips);
-        out[p++] = '\n';
+        size_t p = usr::fmt_buf(out, cap, "wm-srv tier=%u screen=%ux%u dbuf=%u hwcur=%u wins=%u frames=%u direct=%u\n",
+                                tier, width, height, double_buf ? 1u : 0u, hw_cursor ? 1u : 0u,
+                                static_cast<unsigned>(z_count), frames, direct_flips);
         for (size_t zi = 0; zi < z_count; ++zi) {
             const Window& w = wins[z_order[zi]];
-            p = usr::append_str(out, p, "  win=");
-            p = usr::append_uint(out, p, w.id);
-            p = usr::append_str(out, p, " pid=");
-            p = usr::append_uint(out, p, w.owner_pid);
-            p = usr::append_str(out, p, " rect=");
-            p = usr::append_uint(out, p, static_cast<uint32_t>(w.x > 0 ? w.x : 0));
-            out[p++] = ',';
-            p = usr::append_uint(out, p, static_cast<uint32_t>(w.y > 0 ? w.y : 0));
-            out[p++] = ' ';
-            p = usr::append_uint(out, p, w.w);
-            out[p++] = 'x';
-            p = usr::append_uint(out, p, w.h);
-            p = usr::append_str(out, p, " bo=");
-            p = usr::append_uint(out, p, w.has_buf ? w.bo[w.active_slot] : 0u);
-            if (w.title[0]) {
-                p = usr::append_str(out, p, " title=");
-                p = usr::append_str(out, p, w.title);
-            }
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "  win=%u pid=%u rect=%u,%u %ux%u bo=%u%s%s\n",
+                                w.id, w.owner_pid,
+                                static_cast<unsigned>(w.x > 0 ? w.x : 0),
+                                static_cast<unsigned>(w.y > 0 ? w.y : 0),
+                                w.w, w.h, w.has_buf ? w.bo[w.active_slot] : 0u,
+                                w.title[0] ? " title=" : "", w.title[0] ? w.title : "");
         }
         return p;
     }
@@ -1044,7 +993,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     wm.drm = &drm;
     wm.io_page = &page;
     wm.init_gpu();
-    wm.load_font();
+    (void)wm.font.load(ring);
     wm.init_input();
     wm.composite();
 
@@ -1108,7 +1057,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!buf) {
                     reply_code = abi::kErrInval;
                 } else if (msg.fid == kNodeRootDir) {
-                    static constexpr char kList[] = "session\nstatus\n";
+                    static constexpr char kList[] = "session\0status";
                     reply_code = static_cast<int32_t>(usr::read_slice(kList, sizeof(kList) - 1, msg.file_offset, buf + msg.shm_offset, msg.len));
                 } else if (msg.fid == kNodeStatus) {
                     const size_t n = wm.format_status(status_buf, sizeof(status_buf));

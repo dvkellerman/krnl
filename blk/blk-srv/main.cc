@@ -2,22 +2,45 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/stop.h"
 #include "common/pci_client.h"
+
+KRNL_MOD_NAME("blk-srv");
+KRNL_MOD_ROLE("blk");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_PCI_CLASS("01:*");
+KRNL_MATCH_PCI_CLASS("08:05");
+KRNL_MATCH_PCI_CLASS("0c:00");
+KRNL_MATCH_PCI_CLASS("0c:04");
+KRNL_MATCH_DT("virtio,mmio");
+KRNL_MATCH_DT("snps,dw-mshc");
+KRNL_MATCH_DT("starfive,jh7110-mmc");
+KRNL_MATCH_DT("allwinner,sun50i-a64-mmc");
+KRNL_MATCH_DT("brcm,bcm2711-emmc2");
+KRNL_MATCH_DT("brcm,bcm2835-sdhost");
+KRNL_MATCH_DT("brcm,bcm2835-sdhci");
+KRNL_MATCH_DT("sdhci");
+KRNL_MATCH_DT("dw-mmc");
 #include "abi/endian.h"
+#include "blk-srv/crypt.h"
+#include "blk-srv/lvm2.h"
 #include "blk-srv/partitions.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/mem.h"
 #include "common/ring_client.h"
+#include "crypto/wipe.h"
 #include "drivers/blk_drv.h"
+#include "blk-srv/tape_stream.h"
 #include "usr/usr.h"
 
 namespace {
 
 inline void mb() { blk::blk_mb(); }
 
-constexpr size_t kMaxShmPages = 16; // pinned pages per client SHM: one 64 KiB scatter/gather request
+constexpr size_t kMaxShmPages = 256; // pinned pages per client SHM: up to 1 MiB pipelined ring buffer
+constexpr size_t kMaxSgSegs   = 64;  // up to 256 KiB per individual scatter/gather request
 
 struct ShmPins {
     uint64_t pa[kMaxShmPages];
@@ -104,6 +127,8 @@ public:
         return false;
     }
 
+    size_t count() const { return v_.size(); }
+
     void release(uint32_t fid) {
         const size_t i = find(fid);
         if (i < v_.size()) drop(i);
@@ -138,14 +163,15 @@ private:
 // --- Disks ---
 
 constexpr uint32_t kPageBytes = 4096;
-constexpr uint32_t kRequestBytes = 65536;             // largest read or write
+constexpr uint32_t kRequestBytes = 262144;            // largest read or write (256 KiB)
 constexpr uint32_t kKeyShift = 48;                    // a cache key is the number of the disk, then that of the page
 
 struct Disk {
     uint32_t     number = 0;
     blk::BlkDev* dev = nullptr; // null: RAM disk
     uint8_t*     ram = nullptr;
-    int32_t      ep = -1, ep_parts = -1, ep_cdda = -1;
+    int32_t      ep = -1, ep_name = -1, ep_parts = -1, ep_cdda = -1, ep_flash = -1;
+    uint32_t     hold = 0;      // open file with which an encrypted volume holds what it lies on
     const char*  scheme = "none";
     mutable bool written = false; // since the drive has last written its cache
     mutable uint64_t ra_next_page = ~0ULL; // adaptive sequential read-ahead tracker
@@ -154,9 +180,10 @@ struct Disk {
     const char* name() const { return dev ? dev->name : "ramdisk"; }
     uint32_t sector_size() const {
         const uint32_t ss = dev ? dev->sector_size : 512u;
-        return (ss == 512u || ss == 2048u || ss == 4096u) ? ss : 512u;
+        return (ss == 512u || ss == 1024u || ss == 2048u || ss == 4096u) ? ss : 512u;
     }
     uint32_t page_sectors() const { return kPageBytes / sector_size(); }
+    bool is_whole(int32_t e) const { return e == ep || e == ep_name; }
 };
 
 abi::IoRing g_ring;
@@ -166,14 +193,26 @@ struct Slot {
     uint32_t number;
     blk::BlkDev* dev;
     bool detached = false;
+    int32_t ep_empty = -1; // serves the path of the disk while none is in: opens get kErrNoMedium
 };
 usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
+// Opens that found their disk changed, or a drive empty that is only asked now: answered once the slot has
+// taken up the disk that is in, with kErrAgain so that the client asks again and opens that one.
+struct Reopen {
+    uint32_t req_id;
+    uint32_t number; // of the disk, to tell whether one is in then
+};
+usr::Vec<Reopen> g_reopen;
+constexpr int32_t kReplyLater = INT32_MIN;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
 uint32_t g_ra_pages = 0;
+uint32_t g_flush_merges = 0;
+uint32_t g_batch_ios = 0;
 uint8_t* g_ra_buf = nullptr;
-constexpr uint32_t kMaxRaPages = 16u; // up to 64 KiB per sequential read-ahead burst
+constexpr uint32_t kMaxRaPages = 32u;  // up to 128 KiB per sequential read-ahead or coalesced flush burst
+constexpr size_t   kMaxIpcBatch = abi::kRingCapacity - 1u; // 15 replies + 1 recv fit in one 16-slot IoRing
 
 blk::DmaMem g_dma; // buffer for drivers that only do DMA
 uint32_t g_pid = 0;
@@ -198,17 +237,21 @@ void unserve(int32_t ep) {
 struct Path {
     char text[48]{};
     explicit Path(uint32_t number, const char* suffix = "", uint32_t n = 0) {
-        size_t at = usr::append_uint(text, usr::append_str(text, 0, "/dev/blk"), number);
-        at = usr::append_str(text, at, suffix);
-        if (n) at = usr::append_uint(text, at, n);
-        text[at] = '\0';
+        if (n) (void)usr::fmt_buf(text, "/dev/blk%u%s%u", number, suffix, n);
+        else (void)usr::fmt_buf(text, "/dev/blk%u%s", number, suffix);
     }
 };
+
+// The name below /dev/mapper of a volume that is made here, else null
+const char* mapped_name(const blk::BlkDev* dev) {
+    return blk::is_lvm_dev(dev) ? dev->name + sizeof("lvm:") - 1u : blk::is_crypt_dev(dev) ? dev->name + sizeof("crypt:") - 1u : nullptr;
+}
 
 // The buffer grows with the disks; no transfer is going on.
 void setup_dma(const blk::BlkDev* dev) {
     if (!dev || !dev->io_direct_batch) return;
-    const uint32_t want = dev->max_dma_bytes >= kRequestBytes ? kRequestBytes : kPageBytes;
+    constexpr uint32_t kBounceMax = 65536u;
+    const uint32_t want = dev->max_dma_bytes >= kBounceMax ? kBounceMax : kPageBytes;
     for (uint32_t bytes = want; bytes > g_dma.bytes; bytes = bytes > kPageBytes ? kPageBytes : 0u) {
         blk::DmaMem mem;
         if (!mem.alloc(g_ring, bytes, blk::kDma32)) continue;
@@ -268,29 +311,56 @@ bool disk_io(const Disk& d, bool write, uint64_t sec, void* data, uint32_t bytes
     return true;
 }
 
-// Between a disk and the memory of a client; false if the driver cannot do that and nothing was moved.
+// Between a disk and the memory of a client; false if the driver cannot do that, and it all has to be done otherwise.
 bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, uint32_t bytes, bool* ok) {
     blk::BlkDev* dev = d.dev;
     const uint32_t ss = d.sector_size();
-    if (!dev || !dev->io_direct_sg || (write && !dev->write_sector) || ((bytes | msg.shm_offset) & (ss - 1u)) || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
+    if (!dev || (write && !dev->write_sector) || ((bytes | msg.shm_offset) & (ss - 1u))) return false;
+    if (dev->io_direct_shm && msg.shm_id != 0 && bytes <= kRequestBytes) {
+        d.written |= write;
+        mb();
+        *ok = dev->io_direct_shm(dev, g_ring, write, sec, msg.shm_id, msg.shm_offset, bytes);
+        mb();
+        if (*ok && bytes > ss) ++g_dma_multi;
+        return *ok || !blk::is_lvm_dev(dev);
+    }
+    if (!dev->io_direct_sg || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
     const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
     if (!pins) return false;
-    blk::SgSeg segs[kMaxShmPages]{};
+    const uint32_t most = dev->max_dma_bytes & ~(ss - 1u);
+    if (most == 0) return false;
+    // A driver takes as many segments as max_dma_bytes has pages; data that starts within a page has one more.
+    const size_t max_segs = most <= kPageBytes ? 1u : most / kPageBytes < kMaxSgSegs ? most / kPageBytes : kMaxSgSegs;
+    d.written |= write;
+    blk::SgSeg segs[kMaxSgSegs]{};
     size_t n = 0;
+    uint32_t held = 0; // bytes in segs
+    auto submit = [&] {
+        mb();
+        *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
+        mb();
+        sec += held / ss;
+        n = held = 0;
+        return *ok;
+    };
+    *ok = true;
     for (uint32_t off = msg.shm_offset, left = bytes, take; left; off += take, left -= take) {
+        if (held == most && !submit()) break;
         const uint32_t in_page = off % kPageBytes;
         take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
+        if (take > most - held) take = most - held;
         const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
         if (dev->dma32 && pa + take > blk::kDma32) return false;
-        if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) segs[n - 1u].byte_len += take;
+        const bool joins = n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa;
+        if (!joins && n == max_segs && !submit()) break;
+        if (joins) segs[n - 1u].byte_len += take;
         else segs[n++] = blk::SgSeg{pa, take};
+        held += take;
     }
-    d.written |= write;
-    mb();
-    *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
-    mb();
+    if (*ok && held) submit();
     if (!*ok) g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
-    else if (bytes > ss) ++g_dma_multi;
+    if (!*ok && blk::is_lvm_dev(dev)) return false; // another disk may have it
+    if (*ok && bytes > ss) ++g_dma_multi;
     return true;
 }
 
@@ -324,9 +394,77 @@ bool write_page(uint64_t key, uint8_t* data) {
     return d && disk_io(*d, true, (key & ((uint64_t{1} << kKeyShift) - 1u)) * d->page_sectors(), data, kPageBytes);
 }
 
+uint8_t* ensure_ra_buf();
+
 // False when the disk refuses a page, which then stays in the cache.
+// Coalesces contiguous dirty pages into multi-page writes up to 64 KiB.
 bool flush_disk(const Disk& d) {
-    return g_cache.flush_if([&](uint64_t key) { return key >> kKeyShift == d.number; }, write_page);
+    if (!g_cache.ready() || g_cache.stats().dirty_slots == 0) return true;
+    struct DirtyPage {
+        uint64_t page;
+        uint32_t slot;
+    };
+    usr::Vec<DirtyPage> dirty;
+    const uint32_t slots = g_cache.slot_count();
+    for (uint32_t i = 0; i < slots; ++i) {
+        if (!g_cache.is_valid(i) || !g_cache.is_dirty(i)) continue;
+        const uint64_t key = g_cache.slot_key(i);
+        if ((key >> kKeyShift) != d.number) continue;
+        if (!dirty.push(DirtyPage{key & ((uint64_t{1} << kKeyShift) - 1u), i})) {
+            // Fall back to uncoalesced per-page flush on OOM.
+            return g_cache.flush_if([&](uint64_t k) { return (k >> kKeyShift) == d.number; }, write_page);
+        }
+    }
+    if (dirty.empty()) return true;
+
+    // Shell-sort dirty pages by page index ascending so adjacent pages coalesce.
+    for (size_t gap = dirty.size() / 2u; gap > 0; gap /= 2u) {
+        for (size_t i = gap; i < dirty.size(); ++i) {
+            const DirtyPage tmp = dirty[i];
+            size_t j = i;
+            while (j >= gap && dirty[j - gap].page > tmp.page) {
+                dirty[j] = dirty[j - gap];
+                j -= gap;
+            }
+            dirty[j] = tmp;
+        }
+    }
+
+    const uint32_t drv_bytes = d.dev
+        ? ((d.dev->io_direct_batch && g_dma.bytes) ? g_dma.bytes : d.dev->max_copy_bytes)
+        : kRequestBytes;
+    uint32_t max_run = drv_bytes / kPageBytes;
+    if (max_run > kMaxRaPages) max_run = kMaxRaPages;
+    uint8_t* merge_buf = (max_run >= 2u) ? ensure_ra_buf() : nullptr;
+
+    size_t idx = 0;
+    while (idx < dirty.size()) {
+        size_t run = 1u;
+        if (merge_buf) {
+            while (run < max_run && idx + run < dirty.size() &&
+                   dirty[idx + run].page == dirty[idx].page + run) {
+                ++run;
+            }
+        }
+        const uint64_t start_sec = dirty[idx].page * d.page_sectors();
+        if (run >= 2u && merge_buf) {
+            for (size_t k = 0; k < run; ++k) {
+                fast_copy(merge_buf + k * kPageBytes, g_cache.slot_data(dirty[idx + k].slot), kPageBytes);
+            }
+            if (!disk_io(d, true, start_sec, merge_buf, static_cast<uint32_t>(run) * kPageBytes)) {
+                return false;
+            }
+            for (size_t k = 0; k < run; ++k) g_cache.mark_flushed(dirty[idx + k].slot);
+            g_flush_merges += static_cast<uint32_t>(run - 1u);
+        } else {
+            if (!disk_io(d, true, start_sec, g_cache.slot_data(dirty[idx].slot), kPageBytes)) {
+                return false;
+            }
+            g_cache.mark_flushed(dirty[idx].slot);
+        }
+        idx += run;
+    }
+    return true;
 }
 
 // The same, and the drive writes its own cache: the disk may lose its power then. For sync, fsync() and before a disk goes.
@@ -340,6 +478,7 @@ bool sync_disk(const Disk& d) {
 bool sync_disks() {
     bool ok = true;
     for (const Disk* d : g_disks) ok &= sync_disk(*d);
+    for (const Disk* d : g_disks) ok &= blk::lvm_quiesce(d->dev, g_ring);
     return ok;
 }
 
@@ -454,23 +593,62 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     d->number = number;
     d->dev = dev;
     d->ram = ram;
-    d->ep = serve(Path(number).text, abi::kServeOpenNotify);
+    d->ep = serve(Path(number).text, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
+    if (const char* name = mapped_name(dev)) {
+        usr::Vec<char> path;
+        if (path.fmt("/dev/mapper/%s", name) && path.push('\0')) d->ep_name = serve(path.data(), abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
+    }
     if (dev) {
         d->scheme = blk::read_partitions(dev, g_ring, &d->parts);
-        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify);
+        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify | abi::kServeBlock | abi::kServeFileControl);
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
     if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);
+    if (dev && dev->flash) d->ep_flash = serve(Path(number, ".nand").text, 0);
     usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(" (").u(d->sector_size()).s("B), ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
 }
 
-// Blocks in the cache are lost, clients get errors from here on.
+Disk* disk_of(const blk::BlkDev* dev) {
+    for (Disk* d : g_disks) if (dev && d->dev == dev) return d;
+    return nullptr;
+}
+
+// Whether `top` is a volume on `d`
+bool lies_on(const Disk& top, const Disk& d) { return blk::lvm_uses(top.dev, d.dev) || blk::crypt_uses(top.dev, d.dev); }
+
+// All that volumes on the disk still have to write
+bool sync_volumes(const Disk& d) {
+    bool ok = true;
+    for (const Disk* o : g_disks) if (lies_on(*o, d)) ok = sync_volumes(*o) && sync_disk(*o) && blk::lvm_quiesce(o->dev, g_ring) && ok;
+    return ok;
+}
+
+// Whether the disk or a volume on it is open
+bool in_use(const Disk& d) {
+    if (g_opens.in_use(d.number)) return true;
+    for (const Disk* o : g_disks) if (lies_on(*o, d) && in_use(*o)) return true;
+    return false;
+}
+
+// Blocks in the cache are lost, clients get errors from here on. The volumes that cannot do without the disk go first.
 void remove_disk(Disk* d) {
+    for (size_t i = 0; i < g_disks.size();) {
+        blk::BlkDev* const top = g_disks[i]->dev;
+        if (blk::is_lvm_dev(top) ? blk::lvm_detach(top, g_ring, d->dev) : !lies_on(*g_disks[i], *d)) { ++i; continue; }
+        remove_disk(g_disks[i]);
+        i = 0;
+    }
     if (d->ep_cdda >= 0) unserve(d->ep_cdda);
+    unserve(d->ep_flash);
     unserve(d->ep_parts);
     for (const blk::Partition& p : d->parts) unserve(p.ep);
+    unserve(d->ep_name);
     unserve(d->ep);
     g_opens.forget_disk(d->number);
+    if (d->hold) g_opens.release(d->hold);
+    for (uint32_t i = 0; blk::is_crypt_dev(d->dev) && i < g_cache.slot_count(); ++i)
+        if (g_cache.is_valid(i) && g_cache.slot_key(i) >> kKeyShift == d->number) crypto::wipe(g_cache.slot_data(i), kPageBytes);
+    if (blk::is_crypt_dev(d->dev) && g_ra_buf) crypto::wipe(g_ra_buf, kMaxRaPages * kPageBytes);
     const uint32_t lost = g_cache.invalidate_if([&](uint64_t key) { return key >> kKeyShift == d->number; });
     {
         usr::KlogLine log(g_ring);
@@ -482,6 +660,63 @@ void remove_disk(Disk* d) {
     g_disks.pop();
     if (d->dev && !d->dev->media_ready && d->dev->release) d->dev->release(d->dev, g_ring);
     usr::destroy(d);
+}
+
+// A tape drive is /dev/tape<n>, which rewinds when it is closed, and /dev/tape<n>.nr, which stays where it is.
+struct Tape {
+    uint32_t number = 0;
+    blk::BlkDev* dev = nullptr;
+    int32_t ep = -1, ep_nr = -1;
+    usr::Vec<char> mem; // one record
+    blk::TapeStream stream;
+    uint32_t record = 0; // asked for with "record", 0: the default
+    uint32_t fid = 0;    // of the one open, 0: free
+    bool rewind = false;
+};
+usr::Vec<Tape*> g_tapes;
+uint32_t g_tape_fid = 0;
+char g_tape_reply[160]{};
+
+struct TapeIo {
+    blk::BlkDev* dev;
+    int32_t read(char* buf, uint32_t len) { return dev->tape->read(dev, g_ring, buf, len); }
+    int32_t write(const char* buf, uint32_t len) { return dev->tape->write(dev, g_ring, buf, len); }
+};
+
+Tape* find_tape(uint32_t number) {
+    for (Tape* t : g_tapes) if (t->number == number) return t;
+    return nullptr;
+}
+
+void add_tape(blk::BlkDev* dev) {
+    auto* t = usr::make<Tape>();
+    if (!t || !t->mem.resize(dev->tape->max_record) || !g_tapes.push(t)) {
+        usr::destroy(t);
+        if (dev->release) dev->release(dev, g_ring);
+        return;
+    }
+    while (find_tape(t->number) != t) ++t->number;
+    t->dev = dev;
+    t->stream.data = t->mem.data();
+    t->stream.room = static_cast<uint32_t>(t->mem.size());
+    char path[32];
+    // a movement of the tape takes as long as it takes
+    (void)usr::fmt_buf(path, "/dev/tape%u", t->number);
+    t->ep = serve(path, abi::kServeOpenNotify | abi::kServeStreaming);
+    (void)usr::fmt_buf(path, "/dev/tape%u.nr", t->number);
+    t->ep_nr = serve(path, abi::kServeOpenNotify | abi::kServeStreaming);
+    usr::KlogLine(g_ring).s("tape").u(t->number).s(": ").s(dev->name ? dev->name : "tape").s(", records up to ").u(dev->tape->max_record).s(" bytes");
+}
+
+void remove_tape(Tape* t) {
+    unserve(t->ep);
+    unserve(t->ep_nr);
+    usr::KlogLine(g_ring).s("tape").u(t->number).s(": removed");
+    size_t k = 0;
+    for (Tape* o : g_tapes) if (o != t) g_tapes[k++] = o;
+    g_tapes.pop();
+    if (t->dev->release) t->dev->release(t->dev, g_ring);
+    usr::destroy(t);
 }
 
 // Keep the slot number reserved when empty, even if another disk arrives.
@@ -497,7 +732,18 @@ uint32_t next_number() {
     return number;
 }
 
+// An empty drive keeps its name, as its number stays reserved.
+void serve_empty(Slot& slot, bool on) {
+    if (on && slot.ep_empty < 0 && slot.number != kUnnumbered && !slot.detached)
+        slot.ep_empty = serve(Path(slot.number).text, abi::kServeOpenNotify | abi::kServeBlock);
+    if (!on && slot.ep_empty >= 0) {
+        unserve(slot.ep_empty);
+        slot.ep_empty = -1;
+    }
+}
+
 void register_device(blk::BlkDev* dev) {
+    if (dev->tape) return add_tape(dev);
     const uint32_t number = next_number();
     if (dev->media_ready) {
         if (!g_slots.push(Slot{number, dev})) {
@@ -505,25 +751,58 @@ void register_device(blk::BlkDev* dev) {
             return;
         }
         if (!dev->media_ready(dev, g_ring, false)) {
-            // Do not leave gaps for unused SATA sockets at boot.
-            if (dev->pci_bdf != blk::kNoPci) g_slots[g_slots.size() - 1].number = kUnnumbered;
+            // Do not leave gaps for unused SATA sockets at boot. An optical drive is there, only its disc is not.
+            if (dev->pci_bdf != blk::kNoPci && !dev->optical_cmd) g_slots[g_slots.size() - 1].number = kUnnumbered;
+            serve_empty(g_slots[g_slots.size() - 1], true);
             return;
         }
     }
     add_disk(dev, nullptr, number);
 }
 
+// Scan disks and partitions for new LVM2 volumes, and for the disks that known ones are missing (safe to call on hot-plug).
+void probe_lvm2() {
+    if (g_disks.empty()) return;
+    usr::Vec<blk::PvSource> pvs;
+    usr::Vec<blk::BlkDev*> existing;
+    for (const Disk* d : g_disks) {
+        if (!d->dev || !d->dev->sectors) continue;
+        if (blk::is_lvm_dev(d->dev)) {
+            if (!existing.push(d->dev)) return; // it would come twice
+            continue;
+        }
+        const uint32_t ss = d->sector_size();
+        (void)pvs.push(blk::PvSource{d->dev, 0, d->dev->sectors, ss});
+        for (const blk::Partition& p : d->parts) {
+            (void)pvs.push(blk::PvSource{d->dev, p.start, p.count, ss});
+        }
+    }
+    if (pvs.empty()) return;
+    usr::Vec<blk::BlkDev*> lvs;
+    if (blk::discover_lvm2(g_ring, pvs.data(), pvs.size(), lvs, existing.data(), existing.size()) > 0) {
+        for (blk::BlkDev* lv : lvs) register_device(lv);
+    }
+}
+
 void poll_slots() {
+    bool added = false;
     for (Slot& slot : g_slots) {
-        if (slot.detached) continue;
+        if (slot.detached) {
+            serve_empty(slot, false);
+            continue;
+        }
         Disk* disk = find_disk(slot.number);
         const bool ready = slot.dev->media_ready(slot.dev, g_ring, disk != nullptr);
         if (disk && !ready) remove_disk(disk);
         if (!disk && ready) {
             if (slot.number == kUnnumbered) slot.number = next_number();
+            serve_empty(slot, false);
             add_disk(slot.dev, nullptr, slot.number);
+            added = true;
         }
+        serve_empty(slot, !ready);
     }
+    if (added) probe_lvm2();
 }
 
 // Takes up the USB disks that were plugged in or out since the last look; a scan finds every disk that is not in use.
@@ -531,6 +810,7 @@ bool update_disks(bool scan) {
     usr::Vec<blk::BlkDev*> devs;
     if (scan) {
         for (const Disk* d : g_disks) if (d->dev && !devs.push(d->dev)) return false;
+        for (const Tape* t : g_tapes) if (!devs.push(t->dev)) return false;
         for (const Slot& slot : g_slots) if (!find_disk(slot.number) && !devs.push(slot.dev)) return false;
     }
     const size_t known = devs.size();
@@ -538,14 +818,29 @@ bool update_disks(bool scan) {
     else blk::usb_disks_find(&devs);
     for (size_t i = 0; i < g_disks.size();) {
         Disk* d = g_disks[i];
-        if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d);
+        if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d), i = 0;
         else ++i;
     }
+    for (size_t i = 0; i < g_tapes.size();) {
+        if (g_tapes[i]->dev->usb_id && !blk::usb_disk_present(g_tapes[i]->dev)) remove_tape(g_tapes[i]), i = 0;
+        else ++i;
+    }
+    // An unplugged drive takes its slot along; its disk went above.
+    for (size_t i = 0; i < g_slots.size();) {
+        blk::BlkDev* dev = g_slots[i].dev;
+        if (!dev->usb_id || blk::usb_disk_present(dev)) { ++i; continue; }
+        serve_empty(g_slots[i], false);
+        g_slots[i] = g_slots[g_slots.size() - 1];
+        g_slots.pop();
+        if (dev->release) dev->release(dev, g_ring);
+    }
+    const bool added = devs.size() > known;
     for (size_t i = known; i < devs.size(); ++i) register_device(devs[i]);
     if (scan) {
         for (Slot& slot : g_slots) slot.detached = false;
         poll_slots();
     }
+    if (added || scan) probe_lvm2();
     return true;
 }
 
@@ -554,8 +849,8 @@ int32_t detach_disk(uint32_t number) {
     Disk* d = find_disk(number);
     if (!d || !d->dev) return abi::kErrNoEnt;
     if (!d->dev->release || (d->dev->pci_bdf == blk::kNoPci && !d->dev->usb_id)) return abi::kErrNotImpl;
-    if (g_opens.in_use(number)) return abi::kErrBusy;
-    if (!sync_disk(*d)) return abi::kErrIo;
+    if (in_use(*d)) return abi::kErrBusy;
+    if (!sync_volumes(*d) || !sync_disk(*d)) return abi::kErrIo;
     // A non-removable port can be released directly. Keep its controller
     // bound until the last disk goes away.
     if (d->dev->ahci_port && !d->dev->media_ready) {
@@ -566,16 +861,26 @@ int32_t detach_disk(uint32_t number) {
         }
     }
     const uint32_t bdf = d->dev->pci_bdf;
+    // A tape drive on the same adapter keeps that bound.
+    for (const Tape* t : g_tapes) {
+        if (bdf == blk::kNoPci || t->dev->pci_bdf != bdf) continue;
+        if (!d->dev->own_release) return abi::kErrBusy;
+        remove_disk(d);
+        return abi::kErrOk;
+    }
     if (bdf != blk::kNoPci) {
         for (const Disk* other : g_disks) {
             if (other == d || !other->dev || other->dev->pci_bdf != bdf) continue;
             for (Slot& slot : g_slots) {
                 if (slot.dev != d->dev) continue;
                 slot.detached = true;
+                serve_empty(slot, false);
                 remove_disk(d);
                 return abi::kErrOk;
             }
-            return abi::kErrBusy;
+            if (!d->dev->own_release) return abi::kErrBusy;
+            remove_disk(d);
+            return abi::kErrOk;
         }
     }
     remove_disk(d);
@@ -584,6 +889,7 @@ int32_t detach_disk(uint32_t number) {
     for (size_t i = 0; i < g_slots.size();) {
         auto* dev = g_slots[i].dev;
         if (dev->pci_bdf != bdf) { ++i; continue; }
+        serve_empty(g_slots[i], false);
         g_slots[i] = g_slots[g_slots.size() - 1];
         g_slots.pop();
         if (dev->release) dev->release(dev, g_ring);
@@ -622,16 +928,72 @@ private:
     usr::Vec<char> v_;
 };
 
+// --- Encrypted volumes ---
+
+// What lies in the cache of a disk is not what a volume on it reads and writes.
+bool drop_cached(const Disk& d) {
+    if (!flush_disk(d)) return false;
+    (void)g_cache.invalidate_if([&](uint64_t key) { return key >> kKeyShift == d.number; });
+    return true;
+}
+
+Disk* find_mapped(const char* name, size_t len) {
+    for (Disk* d : g_disks) {
+        const char* const have = mapped_name(d->dev);
+        if (have && usr::cstr_len(have) == len && __builtin_memcmp(have, name, len) == 0) return d;
+    }
+    return nullptr;
+}
+
+int32_t open_crypt(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
+    if (!abi::client_root(msg)) return abi::kErrPerm;
+    char* request = msg.shm_id ? client_data(msg) : nullptr;
+    if (!request || !d.dev) return abi::kErrInval;
+    const int32_t hold = g_opens.claim(d.number, first, first + count, true);
+    if (hold < 0) return hold;
+    int32_t error = abi::kErrIo;
+    blk::BlkDev* dev = drop_cached(d) ? blk::open_crypt(g_ring, blk::PvSource{d.dev, first, count, d.sector_size()}, request, msg.len, &error) : nullptr;
+    crypto::wipe(request, msg.len);
+    if (dev && find_mapped(mapped_name(dev), usr::cstr_len(mapped_name(dev)))) {
+        dev->release(dev, g_ring);
+        dev = nullptr, error = abi::kErrExists;
+    }
+    if (dev) {
+        register_device(dev);
+        error = abi::kErrNoMem;
+        if (Disk* made = disk_of(dev)) {
+            made->hold = static_cast<uint32_t>(hold);
+            probe_lvm2();
+            return static_cast<int32_t>(msg.len);
+        }
+    }
+    g_opens.release(static_cast<uint32_t>(hold));
+    return error;
+}
+
+int32_t close_crypt(const char* name, size_t len) {
+    Disk* const d = find_mapped(name, len);
+    if (!d || !blk::is_crypt_dev(d->dev)) return abi::kErrNoEnt;
+    if (in_use(*d)) return abi::kErrBusy;
+    if (!sync_disks()) return abi::kErrIo;
+    for (const Disk* o : g_disks) if (lies_on(*d, *o) && !drop_cached(*o)) return abi::kErrIo;
+    remove_disk(d);
+    return abi::kErrOk;
+}
+
 char g_optical_reply[512]{};
 uint64_t g_trims = 0;
 uint64_t g_trim_sectors = 0;
 
-int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const abi::BlkDiscardRange* ranges, size_t n) {
+// The ranges may lie at any 4-byte offset of a message: copied out, as strict-alignment CPUs trap on 8-byte loads there.
+int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const void* ranges, size_t n) {
     if (!d.dev || !d.dev->discard) return abi::kErrNotImpl;
     const uint32_t ss = d.sector_size();
     for (size_t i = 0; i < n; ++i) {
-        const uint64_t off = ranges[i].offset;
-        const uint64_t len = ranges[i].length;
+        abi::BlkDiscardRange r;
+        __builtin_memcpy(&r, static_cast<const char*>(ranges) + i * sizeof(r), sizeof(r));
+        const uint64_t off = r.offset;
+        const uint64_t len = r.length;
         if (len < ss || off > ~uint64_t{0} - len) continue;
         const uint64_t start_sec = (off + ss - 1u) / ss;
         const uint64_t end_sec   = (off + len) / ss;
@@ -668,7 +1030,8 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     const Disk* first = find_disk(0);
     Text t;
     t.s("drv=").s(first ? first->name() : "none").s(" hits=").u(c.hits).s(" misses=").u(c.misses).s(" dirty=").u(c.dirty_slots);
-    t.s(" dirty_flushes=").u(c.dirty_writes).s(" evictions=").u(c.evictions).s(" dma_multi=").u(g_dma_multi).s(" ra_pages=").u(g_ra_pages);
+    t.s(" dirty_flushes=").u(c.dirty_writes).s(" flush_merges=").u(g_flush_merges).s(" evictions=").u(c.evictions);
+    t.s(" dma_multi=").u(g_dma_multi).s(" batch_ios=").u(g_batch_ios).s(" ra_pages=").u(g_ra_pages);
     t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes).s(" bs=").u(first ? first->sector_size() : 512u);
     if (first && first->dev && first->dev->sectors) t.s(" sectors=").u(first->dev->sectors);
     if (first && first->dev && !first->dev->write_sector) t.s(" ro=1");
@@ -676,21 +1039,106 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     if (g_trims) t.s(" trims=").u(g_trims).s(" trim_sectors=").u(g_trim_sectors);
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     if (g_optical_reply[0]) t.s(" optical=[").s(g_optical_reply).s("]");
+    for (const Tape* tape : g_tapes) t.s(" tape").u(tape->number).s("=").s(tape->dev->name ? tape->dev->name : "tape");
+    if (g_tape_reply[0]) t.s(" tape=[").s(g_tape_reply).s("]");
     return t.s("\n").read(msg);
 }
 
-// "detach blk<n>", "scan", "optical <n> <cmd>", or sync all disks.
+// "tape <n> record <bytes>" sets the length of the records that are written; every other command is the drive's.
+int32_t tape_ctl(const char* text, size_t len) {
+    size_t i = 0;
+    uint32_t number = 0;
+    for (; i < len && text[i] >= '0' && text[i] <= '9' && number < 100000u; ++i) number = number * 10u + static_cast<uint32_t>(text[i] - '0');
+    if (i == 0 || i >= len || text[i] != ' ') return abi::kErrInval;
+    ++i;
+    while (len > i && (text[len - 1u] == '\n' || text[len - 1u] == '\r' || text[len - 1u] == '\0')) --len;
+    Tape* t = find_tape(number);
+    if (!t) return abi::kErrNoEnt;
+    if (t->fid) return abi::kErrBusy;
+    g_tape_reply[0] = '\0';
+    static constexpr char kRecord[] = "record ";
+    if (len - i > sizeof(kRecord) - 1u && __builtin_memcmp(text + i, kRecord, sizeof(kRecord) - 1u) == 0) {
+        uint32_t bytes = 0;
+        size_t k = i + sizeof(kRecord) - 1u;
+        for (; k < len && text[k] >= '0' && text[k] <= '9' && bytes <= t->stream.room; ++k) bytes = bytes * 10u + static_cast<uint32_t>(text[k] - '0');
+        if (k != len || !bytes || bytes > t->stream.room) return abi::kErrInval;
+        t->record = bytes;
+        return abi::kErrOk;
+    }
+    return t->dev->tape->command(t->dev, g_ring, text + i, len - i, g_tape_reply, sizeof(g_tape_reply));
+}
+
+int32_t handle_tape(Tape& t, int32_t ep, const abi::IpcMsg& msg) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    const blk::TapeOps* ops = t.dev->tape;
+    TapeIo io{t.dev};
+    if (op == abi::OpCode::kOpen) {
+        if (t.fid) return abi::kErrBusy;
+        const int32_t r = ops->open(t.dev, g_ring);
+        if (r != abi::kErrOk) return r;
+        t.stream.begin(t.record, ops->block(t.dev));
+        if (!t.stream.usable()) return abi::kErrIo;
+        do g_tape_fid = (g_tape_fid + 1u) & 0x7fffffffu; while (!g_tape_fid);
+        t.fid = g_tape_fid;
+        t.rewind = ep == t.ep;
+        return static_cast<int32_t>(t.fid);
+    }
+    if (op == abi::OpCode::kClose) {
+        if (!t.fid || msg.fid != t.fid) return abi::kErrOk;
+        const int32_t r = t.stream.end(io);
+        if (r != abi::kErrOk) usr::KlogLine(g_ring).s("tape").u(t.number).s(": the last record was not written");
+        (void)ops->close(t.dev, g_ring, t.rewind);
+        t.fid = 0;
+        return abi::kErrOk;
+    }
+    if (!t.fid || msg.fid != t.fid) return abi::kErrBadFd;
+    if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) {
+        char* dst = client_data(msg);
+        return dst ? t.stream.read(io, dst, msg.len) : static_cast<int32_t>(abi::kErrInval);
+    }
+    if (op == abi::OpCode::kWrite) {
+        const char* src = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
+        return src ? t.stream.write(io, src, msg.len) : static_cast<int32_t>(abi::kErrInval);
+    }
+    return abi::kErrInval;
+}
+
+// "detach blk<n>", "scan", "lvm resync", "lvm scan", "crypt close <name>", "optical <n> <cmd>", "tape <n> <cmd>", or sync all disks.
 int32_t write_ctl(const abi::IpcMsg& msg) {
-    static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ";
+    static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ",
+                          kLvmResync[] = "lvm resync", kLvmScan[] = "lvm scan", kCryptClose[] = "crypt close ";
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
+    if (text && msg.len > 5u && __builtin_memcmp(text, "tape ", 5u) == 0) {
+        const int32_t r = tape_ctl(text + 5u, msg.len - 5u);
+        return r == abi::kErrOk ? len : r;
+    }
+    if (text && msg.len >= sizeof(kLvmResync) - 1u && __builtin_memcmp(text, kLvmResync, sizeof(kLvmResync) - 1u) == 0) {
+        bool ok = true;
+        for (Disk* d : g_disks) {
+            if (d->dev && blk::is_lvm_dev(d->dev)) ok = blk::lvm_resync(d->dev, g_ring) && ok;
+        }
+        return ok ? len : static_cast<int32_t>(abi::kErrIo);
+    }
+    if (text && msg.len >= sizeof(kLvmScan) - 1u && __builtin_memcmp(text, kLvmScan, sizeof(kLvmScan) - 1u) == 0) {
+        probe_lvm2();
+        return len;
+    }
     if (text && msg.len > kPrefix && __builtin_memcmp(text, kDetach, kPrefix) == 0) {
         uint32_t number = 0;
         size_t i = kPrefix;
         for (; i < msg.len && text[i] >= '0' && text[i] <= '9' && number < 100000u; ++i) number = number * 10u + static_cast<uint32_t>(text[i] - '0');
         if (i == kPrefix || (i < msg.len && text[i] != '\n' && text[i] != '\0')) return abi::kErrInval;
         const int32_t r = detach_disk(number);
+        return r == abi::kErrOk ? len : r;
+    }
+    if (text && msg.len >= sizeof(kCryptClose) && __builtin_memcmp(text, kCryptClose, sizeof(kCryptClose) - 1u) == 0) {
+        if (!abi::client_root(msg)) return abi::kErrPerm;
+        size_t n = msg.len;
+        while (text[n - 1u] == '\n' || text[n - 1u] == '\0') --n;
+        const int32_t r = n >= sizeof(kCryptClose) ? close_crypt(text + sizeof(kCryptClose) - 1u, n - (sizeof(kCryptClose) - 1u)) : static_cast<int32_t>(abi::kErrInval);
         return r == abi::kErrOk ? len : r;
     }
     if (text && msg.len > sizeof(kOptical) - 1u && __builtin_memcmp(text, kOptical, sizeof(kOptical) - 1u) == 0) {
@@ -703,11 +1151,14 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         size_t clen = msg.len - i;
         while (clen > 0 && (text[i + clen - 1u] == '\n' || text[i + clen - 1u] == '\r' || text[i + clen - 1u] == '\0')) --clen;
         const Disk* d = find_disk(number);
-        if (!d || !d->dev || !d->dev->optical_cmd) return abi::kErrNoEnt;
-        (void)flush_disk(*d);
+        blk::BlkDev* dev = d ? d->dev : nullptr;
+        // A drive without a disc takes commands, too: to load its tray
+        for (const Slot& slot : g_slots) if (!d && slot.number == number) dev = slot.dev;
+        if (!dev || !dev->optical_cmd) return abi::kErrNoEnt;
+        if (d) (void)flush_disk(*d);
         g_optical_reply[0] = '\0';
         size_t rlen = 0;
-        const bool ok = d->dev->optical_cmd(d->dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
+        const bool ok = dev->optical_cmd(dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
         return ok ? len : static_cast<int32_t>(abi::kErrIo);
     }
     if (text && msg.len > 5u && __builtin_memcmp(text, "trim ", 5u) == 0) {
@@ -737,7 +1188,15 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
 
 int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
     Text t;
-    t.s("scheme=").s(d.scheme).s("\n");
+    t.s("scheme=").s(d.scheme);
+    if (d.dev && d.dev->sectors) t.s(" sectors=").u(d.dev->sectors);
+    t.s(" bs=").u(d.sector_size()).s("\n");
+    usr::Vec<char> raid;
+    const auto number = [](const blk::BlkDev* dev) {
+        const Disk* const disk = disk_of(dev);
+        return disk ? disk->number : ~0u;
+    };
+    if (blk::lvm_describe(d.dev, number, raid) && raid.push('\0')) t.s(raid.data()).s("\n");
     for (const blk::Partition& p : d.parts) {
         t.s(Path(d.number, "p", p.number).text).s(" lba=").u(p.start).s(" sectors=").u(p.count).s(" type=").s(p.label[0] ? p.label : "part");
         if (p.uuid[0]) t.s(" partuuid=").s(p.uuid);
@@ -746,14 +1205,36 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
     return t.read(msg);
 }
 
+// Raw flash. The request is copied, as its client could change it after the check.
+int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    if (op == abi::OpCode::kClose) return abi::kErrOk;
+    if (!abi::client_root(msg)) return abi::kErrPerm;
+    char* const data = msg.len && msg.len <= kRequestBytes ? client_data(msg) : nullptr;
+    if (!data) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) return d.dev->flash->read(d.dev, g_ring, msg.file_offset, data, msg.len);
+    abi::NandRequest req;
+    if (op != abi::OpCode::kWrite || msg.file_offset != abi::kNandRequest || msg.len < sizeof(req)) return abi::kErrInval;
+    __builtin_memcpy(&req, data, sizeof(req));
+    uint64_t first = 0, count = 0;
+    int32_t r = d.dev->flash->check(d.dev, req, msg.len - static_cast<uint32_t>(sizeof(req)), &first, &count);
+    if (r != abi::kErrOk) return r;
+    const int32_t hold = g_opens.claim(d.number, first, first + count, true);
+    if (hold < 0) return hold;
+    r = drop_cached(d) ? d.dev->flash->change(d.dev, g_ring, req, data + sizeof(req)) : static_cast<int32_t>(abi::kErrIo);
+    g_opens.release(static_cast<uint32_t>(hold));
+    return r == abi::kErrOk ? static_cast<int32_t>(msg.len) : r;
+}
+
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
+    const bool through = write && (msg.reserved & abi::kIpcFlagWriteThrough) != 0; // swap: no write-back
+    if (write && msg.file_offset == abi::kBlkCrypt) return open_crypt(d, first, count, msg);
     if (write && d.dev && !d.dev->write_sector) return abi::kErrPerm;
     if (write && msg.file_offset == abi::kBlkDiscard) {
         const char* payload = msg.shm_id ? client_data(msg) : (msg.len <= sizeof(msg.data) ? msg.data : nullptr);
         if (!payload || !msg.len || (msg.len % sizeof(abi::BlkDiscardRange)) != 0u) return abi::kErrInval;
-        return discard_ranges(d, first, count, reinterpret_cast<const abi::BlkDiscardRange*>(payload),
-                              msg.len / sizeof(abi::BlkDiscardRange));
+        return discard_ranges(d, first, count, payload, msg.len / sizeof(abi::BlkDiscardRange));
     }
     if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
@@ -772,7 +1253,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     if (!mem) return abi::kErrInval;
     auto* data = reinterpret_cast<uint8_t*>(mem);
 
-    if (len <= kPageBytes && g_cache.ready())
+    if (len <= kPageBytes && g_cache.ready() && !through)
         return cached_io(d, write, byte_off, data, len) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
     if ((byte_off | len) & ss_mask) {
         if (g_cache.ready())
@@ -790,12 +1271,21 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
 }
 
 int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
-    const auto ep = static_cast<int32_t>(msg.reserved);
+    const auto ep = static_cast<int32_t>(msg.reserved & 0xFFFFu); // flags above
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead, write = op == abi::OpCode::kWrite, close = op == abi::OpCode::kClose;
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
+    for (Tape* t : g_tapes) if (ep == t->ep || ep == t->ep_nr) return handle_tape(*t, ep, msg);
+    for (const Slot& slot : g_slots) {
+        if (ep != slot.ep_empty) continue;
+        if (close) return abi::kErrOk;
+        if (op != abi::OpCode::kOpen || !slot.dev->media_look) return abi::kErrNoMedium;
+        slot.dev->media_look(slot.dev, g_ring);
+        return g_reopen.push(Reopen{msg.req_id, slot.number}) ? kReplyLater : static_cast<int32_t>(abi::kErrNoMedium);
+    }
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
+        if (ep == d->ep_flash && d->dev && d->dev->flash) return handle_flash(*d, msg);
         if (ep == d->ep_cdda && d->dev && d->dev->read_cdda) {
             if (close) return abi::kErrOk;
             if (!read || !msg.len || msg.len > kRequestBytes) return abi::kErrInval;
@@ -810,7 +1300,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
         }
         const uint64_t capacity = d->dev && d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
         uint64_t first = 0, count = capacity;
-        bool found = ep == d->ep;
+        bool found = d->is_whole(ep);
         for (size_t i = 0; i < d->parts.size() && !found; ++i) {
             if (ep != d->parts[i].ep) continue;
             found = true;
@@ -818,13 +1308,21 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             count = d->parts[i].count;
         }
         if (!found) continue;
-        if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) return abi::kErrIo;
+        if (op == abi::OpCode::kOpen && d->dev && d->dev->media_look) d->dev->media_look(d->dev, g_ring);
+        if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) {
+            if (op != abi::OpCode::kOpen || !d->dev->media_ready || !g_reopen.push(Reopen{msg.req_id, d->number})) return abi::kErrIo;
+            return kReplyLater;
+        }
         if (first >= capacity || count > capacity - first) return abi::kErrInval;
         if (op == abi::OpCode::kOpen && d->dev && !d->dev->write_sector && (msg.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
+        if (op == abi::OpCode::kFileControl) { // fsync: also what an earlier write-back could not store
+            if (static_cast<uint32_t>(msg.file_offset) != static_cast<uint32_t>(abi::FileControl::kSync)) return abi::kErrNotImpl;
+            return sync_disk(*d) ? abi::kErrOk : static_cast<int32_t>(abi::kErrIo);
+        }
         if (close) {
             g_opens.release(msg.fid);
-            if (!g_opens.in_use(d->number)) (void)sync_disk(*d); // it may be unplugged now
+            if (!g_opens.in_use(d->number) && sync_disk(*d)) (void)blk::lvm_quiesce(d->dev, g_ring); // it may be unplugged now
             return abi::kErrOk;
         }
         return read || write ? read_write(*d, first, count, msg) : static_cast<int32_t>(abi::kErrInval);
@@ -832,61 +1330,299 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     return abi::kErrInval;
 }
 
+bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
+                              const Disk*& out_disk, blk::SgSeg* seg_buf, size_t max_segs,
+                              blk::SgBatchReq& out_sg, uint32_t& out_len) {
+    const auto ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
+    if (ep == ep_ctl) return false;
+    if ((msg.reserved & abi::kIpcFlagWriteThrough) != 0) return false; // read_write() writes it past the cache
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    const bool write = (op == abi::OpCode::kWrite);
+    if (op != abi::OpCode::kRead && !write) return false;
+    if (write && msg.file_offset == abi::kBlkDiscard) return false;
+    if (!msg.len || msg.len > kRequestBytes || !msg.shm_id) return false;
+    if (msg.len <= kPageBytes && g_cache.ready()) return false;
+
+    for (const Disk* d : g_disks) {
+        if (ep == d->ep_parts || ep == d->ep_cdda || ep == d->ep_flash) return false;
+        const uint64_t capacity = d->dev && d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
+        uint64_t first = 0, count = capacity;
+        bool found = d->is_whole(ep);
+        for (size_t i = 0; i < d->parts.size() && !found; ++i) {
+            if (ep != d->parts[i].ep) continue;
+            found = true;
+            first = d->parts[i].start;
+            count = d->parts[i].count;
+        }
+        if (!found) continue;
+
+        blk::BlkDev* dev = d->dev;
+        if (!dev || (!dev->io_direct_sg_batch && !dev->io_direct_batch)) return false;
+        if (write && !dev->write_sector) return false;
+        if (dev->media_changed && dev->media_changed(dev)) return false;
+        if (first >= capacity || count > capacity - first) return false;
+
+        const uint32_t ss = d->sector_size();
+        const uint32_t ss_mask = ss - 1u;
+        const uint64_t at = msg.file_offset / ss;
+        const auto skip = static_cast<uint32_t>(msg.file_offset & ss_mask);
+        if (at >= count) return false;
+        const uint64_t left = count - at > kRequestBytes / ss ? kRequestBytes : (count - at) * ss - skip;
+        const uint32_t len = msg.len < left ? msg.len : static_cast<uint32_t>(left);
+        if (len != msg.len || len > dev->max_dma_bytes) return false;
+        const uint64_t base_byte = first * ss;
+        if (base_byte / ss != first || msg.file_offset > ~uint64_t{0} - base_byte) return false;
+        const uint64_t byte_off = base_byte + msg.file_offset;
+        if (byte_off / kPageBytes >= (uint64_t{1} << kKeyShift)) return false;
+        if (((byte_off | len | msg.shm_offset) & ss_mask) != 0) return false;
+        if (msg.shm_offset + len > kMaxShmPages * kPageBytes) return false;
+        if (!client_data(msg)) return false;
+
+        const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + len + kPageBytes - 1u) / kPageBytes);
+        if (!pins) return false;
+
+        size_t n = 0;
+        for (uint32_t off = msg.shm_offset, rem = len, take; rem; off += take, rem -= take) {
+            const uint32_t in_page = off % kPageBytes;
+            take = (kPageBytes - in_page < rem) ? (kPageBytes - in_page) : rem;
+            const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
+            if (dev->dma32 && pa + take > blk::kDma32) return false;
+            if (n && seg_buf[n - 1u].phys_addr + seg_buf[n - 1u].byte_len == pa) {
+                seg_buf[n - 1u].byte_len += take;
+            } else {
+                if (n >= max_segs) return false;
+                seg_buf[n++] = blk::SgSeg{pa, take};
+            }
+        }
+        if (n == 0 || (!dev->io_direct_sg_batch && n != 1u)) return false;
+        if (!flush_range(*d, byte_off, len, write)) return false;
+        out_disk = d;
+        out_sg = blk::SgBatchReq{write, byte_off / ss, seg_buf, n, msg.req_id};
+        out_len = len;
+        return true;
+    }
+    return false;
+}
+
+uint64_t next_volume_work(uint64_t now) {
+    uint64_t next = ~uint64_t{0};
+    for (const Disk* d : g_disks) {
+        const uint64_t wait = blk::lvm_next_work(d->dev, now);
+        if (wait < next) next = wait;
+    }
+    return next;
+}
+
 [[noreturn]] void run(int32_t ep_ctl) {
     (void)usr::take_stop_requests(g_ring);
     // Where the disks at boot did not need the USB service it may still come.
-    constexpr uint32_t kAttachMs = 500, kAttachTries = 40, kPollMs = 100;
-    uint32_t tries = blk::usb_disks_event() ? 0u : kAttachTries * (g_slots.empty() ? 1u : kAttachMs / kPollMs);
-    uint64_t next_poll = 0;
-    abi::IpcMsg msg;
-    bool has_reply = false;
-    uint32_t reply_id = 0, status = 0;
+    constexpr uint32_t kAttachMs = 500, kAttachForMs = 20000, kPollMs = 100;
+    const uint64_t attach_end = usr::clock_us(g_ring) + kAttachForMs * 1000u;
+    bool attach = !blk::usb_disks_event();
+    // Volumes resynchronize while there are no requests, and a bit of it is done under continuous traffic, too.
+    constexpr uint64_t kSyncEveryUs = 100000, kSyncForUs = 8000;
+    uint64_t next_poll = 0, next_sync = 0;
+    bool idle = false;
+    abi::IpcMsg msgs[kMaxIpcBatch]{};
+    uint32_t reply_ids[kMaxIpcBatch]{};
+    uint32_t reply_stats[kMaxIpcBatch]{};
+    size_t nreplies = 0;
+
+    auto flush_pending_replies = [&]() {
+        if (!nreplies) return;
+        for (size_t i = 0; i < nreplies; ++i) {
+            usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_ids[i], 0, 0, reply_stats[i], 240));
+        }
+        abi::sys_ring_enter(&g_ring, 0);
+        abi::Cqe cqe;
+        while (usr::ring_pop_cqe(g_ring, cqe)) {}
+        nreplies = 0;
+    };
+
     for (;;) {
         if (usr::stop_requested()) {
+            flush_pending_replies();
             const bool ok = sync_disks();
             for (Disk* d : g_disks)
                 if (d->dev && !d->dev->media_ready && d->dev->release) d->dev->release(d->dev, g_ring);
             for (const Slot& slot : g_slots)
                 if (slot.dev->release) slot.dev->release(slot.dev, g_ring);
+            for (Tape* t : g_tapes) {
+                TapeIo io{t->dev};
+                if (t->fid) (void)t->stream.end(io), (void)t->dev->tape->close(t->dev, g_ring, false);
+                if (t->dev->release) t->dev->release(t->dev, g_ring);
+            }
             usr::exit(g_ring, ok ? 0 : 1);
         }
-        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 241);
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msgs[0]), sizeof(abi::IpcMsg), 0, 241);
         if (!g_slots.empty()) {
             // Check the deadline under continuous traffic as well as on an
             // idle timeout. Complete the previous IPC before ending its service.
             const uint64_t now = usr::clock_us(g_ring);
-            if (now >= next_poll) {
-                if (has_reply) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, status, 240));
-                has_reply = false;
+            if (now >= next_poll || !g_reopen.empty()) {
+                flush_pending_replies();
                 poll_slots();
+                if (!g_reopen.empty()) poll_slots(); // the first look retires the old disk, the second finds the new one
+                while (!g_reopen.empty()) {
+                    if (nreplies == kMaxIpcBatch) flush_pending_replies();
+                    reply_ids[nreplies] = g_reopen.back().req_id;
+                    reply_stats[nreplies++] = static_cast<uint32_t>(find_disk(g_reopen.back().number) ? abi::kErrAgain : abi::kErrNoMedium);
+                    g_reopen.pop();
+                }
+                flush_pending_replies();
                 next_poll = now + kPollMs * 1000u;
             }
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = (next_poll - now + 999u) / 1000u;
         }
-        if (tries && blk::usb_disks_attach(g_ring, 0)) tries = 0;
+        if (attach && (blk::usb_disks_attach(g_ring, 0) || usr::clock_us(g_ring) >= attach_end)) attach = false;
         if (const uint32_t* event = blk::usb_disks_event()) {
             recv.op_flags |= abi::kIpcRecvWakeFutex;
             recv.offset = blk::usb_disks_arm();
             recv.aux[2] = reinterpret_cast<uintptr_t>(event);
             if (blk::usb_disks_changed()) {
-                if (has_reply) usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_id, 0, 0, status, 240));
-                has_reply = false;
+                flush_pending_replies();
                 (void)update_disks(false);
                 continue;
             }
-        } else if (tries && g_slots.empty()) {
+        } else if (attach && g_slots.empty()) {
             recv.op_flags |= abi::kIpcRecvTimeout;
             recv.aux[1] = kAttachMs;
         }
+        bool volumes = false;
+        for (const Disk* d : g_disks) volumes |= blk::is_lvm_dev(d->dev);
+        if (volumes) {
+            uint64_t now = usr::clock_us(g_ring), wait = next_volume_work(now);
+            if (wait == 0 && (idle || now >= next_sync)) {
+                flush_pending_replies();
+                const uint64_t end = now + (idle ? kSyncForUs : 0);
+                do {
+                    for (const Disk* d : g_disks) blk::lvm_work(d->dev, g_ring, now);
+                    now = usr::clock_us(g_ring);
+                    wait = next_volume_work(now);
+                } while (wait == 0 && now < end);
+                next_sync = now + kSyncEveryUs;
+            }
+            const uint64_t ms = wait / 1000u + 1u;
+            if (wait != ~uint64_t{0} && (!(recv.op_flags & abi::kIpcRecvTimeout) || ms < recv.aux[1])) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = ms;
+            }
+        }
         if (!(recv.op_flags & abi::kIpcRecvWakeFutex)) usr::stop_ends_wait(recv);
-        const int32_t r = usr::ipc_reply_and_recv(g_ring, recv, has_reply, reply_id, status);
-        has_reply = r > 0;
-        if (has_reply) {
-            status = static_cast<uint32_t>(handle(msg, ep_ctl));
-            reply_id = msg.req_id;
-        } else if (tries && r == abi::kErrAgain) {
-            --tries;
+
+        // Single sys_ring_enter: submit all pending replies + blocking recv (last SQE so sleep never strands SQEs).
+        for (size_t i = 0; i < nreplies; ++i) {
+            usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_ids[i], 0, 0, reply_stats[i], 240));
+        }
+        nreplies = 0;
+        usr::ring_push(g_ring, recv);
+        abi::sys_ring_enter(&g_ring, 0);
+
+        int32_t r0 = abi::kErrAgain;
+        uint32_t r0_flags = 0;
+        abi::Cqe cqe;
+        while (usr::ring_pop_cqe(g_ring, cqe)) {
+            if (cqe.user_data == 241u) {
+                r0 = cqe.result;
+                r0_flags = cqe.flags;
+            }
+        }
+        idle = r0 <= 0;
+        if (r0 <= 0) continue;
+
+        // Drain queued IPC requests only when the kernel signaled kCqeFlagMore (zero extra traps on QD=1).
+        size_t nmsgs = 1u;
+        bool more = (r0_flags & abi::kCqeFlagMore) != 0;
+        while (more && nmsgs < kMaxIpcBatch) {
+            usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                                 reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
+                                                 sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242));
+            abi::sys_ring_enter(&g_ring, 0);
+            int32_t pr = abi::kErrAgain;
+            uint32_t pflags = 0;
+            while (usr::ring_pop_cqe(g_ring, cqe)) {
+                if (cqe.user_data == 242u) {
+                    pr = cqe.result;
+                    pflags = cqe.flags;
+                }
+            }
+            if (pr <= 0) break;
+            ++nmsgs;
+            more = (pflags & abi::kCqeFlagMore) != 0;
+        }
+
+        size_t idx = 0;
+        while (idx < nmsgs) {
+            if (nmsgs - idx >= 2u) {
+                static blk::SgSeg bsegs[kMaxIpcBatch][kMaxSgSegs];
+                const Disk* bdisk = nullptr;
+                blk::SgBatchReq sg_reqs[kMaxIpcBatch]{};
+                uint32_t blens[kMaxIpcBatch]{};
+                size_t bcount = 0;
+                for (size_t j = idx; j < nmsgs; ++j) {
+                    const Disk* d = nullptr;
+                    blk::SgBatchReq rq{};
+                    uint32_t rlen = 0;
+                    if (!prepare_direct_batch_req(msgs[j], ep_ctl, d, bsegs[bcount], kMaxSgSegs, rq, rlen)) break;
+                    if (bdisk && d != bdisk) break;
+                    const uint32_t ss = d->sector_size();
+                    const uint64_t nsec = rlen / ss;
+                    bool conflict = false;
+                    for (size_t k = 0; k < bcount; ++k) {
+                        if (!rq.is_write && !sg_reqs[k].is_write) continue;
+                        const uint64_t knsec = blens[k] / ss;
+                        if (rq.sector < sg_reqs[k].sector + knsec && sg_reqs[k].sector < rq.sector + nsec) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (conflict) break;
+                    bdisk = d;
+                    sg_reqs[bcount] = rq;
+                    blens[bcount] = rlen;
+                    ++bcount;
+                }
+                if (bcount >= 2u && bdisk && bdisk->dev) {
+                    for (size_t k = 0; k < bcount; ++k) bdisk->written |= sg_reqs[k].is_write;
+                    mb();
+                    bool ok = false;
+                    if (bdisk->dev->io_direct_sg_batch) {
+                        ok = bdisk->dev->io_direct_sg_batch(bdisk->dev, g_ring, sg_reqs, bcount);
+                    } else if (bdisk->dev->io_direct_batch) {
+                        blk::DirectReq flat[kMaxIpcBatch]{};
+                        for (size_t k = 0; k < bcount; ++k) {
+                            flat[k] = blk::DirectReq{sg_reqs[k].is_write, sg_reqs[k].sector,
+                                                     sg_reqs[k].segs[0].phys_addr, sg_reqs[k].segs[0].byte_len,
+                                                     sg_reqs[k].req_id};
+                        }
+                        ok = bdisk->dev->io_direct_batch(bdisk->dev, g_ring, flat, bcount);
+                    }
+                    mb();
+                    if (ok) {
+                        g_batch_ios += static_cast<uint32_t>(bcount);
+                        g_dma_multi += static_cast<uint32_t>(bcount);
+                    }
+                    for (size_t k = 0; k < bcount; ++k) {
+                        const abi::IpcMsg& m = msgs[idx + k];
+                        const int32_t rc = ok ? static_cast<int32_t>(blens[k]) : static_cast<int32_t>(abi::kErrIo);
+                        if (!ok) g_shm.entry(m.shm_id)->owner = m.client_id;
+                        reply_ids[nreplies] = m.req_id;
+                        reply_stats[nreplies] = static_cast<uint32_t>(rc);
+                        ++nreplies;
+                    }
+                    idx += bcount;
+                    continue;
+                }
+            }
+
+            const abi::IpcMsg& m = msgs[idx];
+            const int32_t rc = handle(m, ep_ctl);
+            ++idx;
+            if (rc == kReplyLater) continue;
+            reply_ids[nreplies] = m.req_id;
+            reply_stats[nreplies] = static_cast<uint32_t>(rc);
+            ++nreplies;
         }
     }
 }
@@ -913,7 +1649,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     // About 2 % of the memory
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
     constexpr size_t kCacheMin = 256u * 1024u, kCacheMax = 16u * 1024u * 1024u;
-#elif defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+#elif defined(__mips64) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
     constexpr size_t kCacheMin = 128u * 1024u, kCacheMax = 1024u * 1024u; // 4 MiB user window: leaves room for the memory of clients
 #else
     constexpr size_t kCacheMin = 128u * 1024u, kCacheMax = 4u * 1024u * 1024u;
@@ -922,6 +1658,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     if (fallback) add_disk(nullptr, ram, 0);
     for (blk::BlkDev* dev : devs) register_device(dev);
+    probe_lvm2();
 
     static constexpr char kAlias[] = "/disk0", kFirst[] = "/dev/blk0";
     abi::Sqe bind = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1u, 0, 103);

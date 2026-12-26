@@ -271,7 +271,7 @@ the export hazard above.
 LLVM_MC=llvm-mc-19 gpu/drivers/amd-rdna/test/run.sh
 # Optional additional arguments are firmware directories (dimgrey_cavefish or gc_11_0_2 sets).
 make -j8 ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/gpu-srv.elf build/x86_64/user/glgears.elf \
-    build/x86_64/user/glsuite.elf build/x86_64/user/vksuite.elf build/x86_64/user/2dsuite.elf
+    build/x86_64/tests/glsuite.elf build/x86_64/tests/vksuite.elf build/x86_64/tests/2dsuite.elf
 ```
 
 ## RX 6600 XT results
@@ -540,7 +540,7 @@ in-use address before reuse. Check `buffered`, `two_frames`, `copies` and
 immediate and vsynced scanout with `glsuite --present` and verify the
 submitted and displayed buffers independently.
 
-### Power management and the unresolved memory-clock hang
+### Navi 23 power management
 
 Power initialization runs at driver startup, before the optional
 `pipe3d` switch. See `smu_init_navi23` and `smu_board_table` in
@@ -558,26 +558,50 @@ completed. Earlier steps identify the last operation attempted (1 ROM
 validation, 2 table upload, 3 DC calibration, 4 allowed masks, 5 enable
 and verify). Check `smu_resp` and both `smu_feat_*` words as well. A
 restart with features already active skips setup. The tested card reported
-500 MHz graphics and 97 MHz memory as ROM boot defaults. Only `gfx_mhz`
-and `mem_mhz` are live fields. With UCLK management off, a zero memory
-reading gives no usable measurement.
+500 MHz graphics and 97 MHz memory as ROM boot defaults. The SMU current
+clock fields are `gfx_mhz`, `mem_mhz` and `soc_mhz`. The firmware can
+report zero for current UCLK. In that case read `avg_mem_mhz` and
+`avg_fabric_mhz`, the post-deep-sleep averages.
 
-**Keep memory clock switching disabled pending investigation.** A separate
-experiment enabled UCLK with VDDCI and MVDD scaling plus fabric DPM.
-It also attempted to choose a sustainable display memory floor from the
-firmware's UCLK and SOCCLK limits, checked against the ROM levels. After
-starting gpu-srv the screen went black and the network console stopped
-responding. The machine required a manual reset. No completion log
-establishes whether the hard-minimum request was reached. The trigger
-could be an earlier transition. This series excludes the experiment.
+#### Dynamic fabric and memory clocks
 
-For follow-up, arrange independent serial logging and a known-good boot
-image first. Trace the response and running mask around each SMU operation.
-Separate fabric changes from memory policy, retain the required voltage
-dependencies and check DCN watermarks and display timing before allowing
-a live memory transition. Compare idle and rendering telemetry, verify
-scanout and test recovery across a service restart. Do not infer a safe
-memory floor from the ROM boot clock.
+On x86-64, the RX 6600 XT (PCI 1002:73ff revision c1) defaults to
+firmware-managed fabric and memory clocks with a 541 MHz soft memory
+ceiling. Other Navi 23 revisions still require `rdna.memory=1`.
+Use `rdna.memory=0` to disable the combined policy. To enable fabric
+alone, use `rdna.memory=0 rdna.fabric=1`. The `rdna.fabric=0` switch
+disables both because memory transitions require fabric DPM.
+
+With this policy active, three graphics submissions with state setup
+within 40 ms trigger a temporary boost. The driver requests the stock
+SoC maximum and a fabric soft minimum of up to 1678 MHz, bounded by the
+firmware range. Each qualifying submission extends a one-shot 100 ms
+deadline in gpu-srv. Unrelated client traffic does not extend the
+deadline. At expiry the driver restores the firmware minima. Read
+`fabric_floor` and `soc_floor` for the last accepted minima. The SMU
+still chooses the actual frequencies.
+
+The combined policy applies on fresh firmware startup only. It requires
+the Navi 23 ROM and SMU checks above, four increasing stock memory
+levels with VDDCI and MVDD entries, and a single validated 1920×1080
+boot plane with matching timing totals and firmware watermarks. If these
+checks fail, the driver skips the memory request. An explicit
+`rdna.fabric=1` can still enable fabric DPM.
+
+The driver leaves the display watermarks intact, enables the two voltage
+scaling features with UCLK and sets only a soft maximum. The SMU chooses
+the memory clock based on load. On the tested RX 6600 XT, `mem_mhz`
+reached `0000021d` (541 MHz) under sustained load and returned to
+`00000060` (96 MHz) at idle. Sample it again after two idle seconds.
+`mem_target=0000021d` is the accepted ceiling. `avg_mem_mhz` reports the
+firmware average and can lag a transition. Check `dpm_step=6` and
+`smu_resp=1` as well. If a request fails after feature enablement,
+reboot with `rdna.memory=0 rdna.fabric=0` to skip both requests.
+
+Earlier experiments with a replacement watermark table stalled the SMU.
+Requesting the top stock memory level also caused a machine hang. Neither
+operation is part of this path. Keep a known-good boot entry available
+when testing on a different board.
 
 ### Reproducing the Quake II measurements
 
@@ -612,7 +636,7 @@ ran the rasterizer but used CPU vertex processing and staged targets.
 A passing suite alone cannot show which stage moved to the GPU.
 
 1. **Trace one sampled draw.** Start with `test_texture` in
-   [vksuite](../user/vksuite/main.cc). Check the combined and separate
+   [vksuite](../tests/vksuite/main.cc). Check the combined and separate
    sampler cases against the four expected quadrant colours. In
    [rdna_raster.cc](../gpu/drivers/amd-rdna/rdna_raster.cc), follow
    `raster`, `direct_draw` and `native_vertices` in that order. Check
@@ -712,3 +736,113 @@ SDMA has not been implemented. Findings for a later queue, from AMD's
   a staging range with such a barrier, or copy row bands away from the overlap.
 * Before choosing SDMA or compute for each operation, measure the submission
   latency of both. The compute queue currently waits for every dispatch.
+
+### H.264, HEVC, AV1 and JPEG decode and display on Navi 23 (x86-64)
+
+Cold boot with `rdna.vcn=1` and `dimgrey_cavefish_vcn.bin` alongside the
+other AMD firmware. This reserves 1 MiB of private VRAM for firmware
+state and command rings. The PSP loads the firmware and dynamic power
+gating register list. The video and JPEG rings must each pass a fence
+test before the driver enables the corresponding decoder. Check
+`/dev/fb0/ctl` for `jpeg_stage=00000005`,
+`vcn_stage=00000006` and `vcn_lost=00000000`. Decode requires a fresh
+boot after a GPU server restart. If a previous instance left active
+video DMA, the driver also withholds acceleration until reboot.
+
+With fabric DPM enabled, the JPEG power request raises fabric and SoC
+clocks for video work. The driver releases it after probing and restores
+it before the first encode or decode job. It releases it again after the
+last session retires, including pending decoder fences. VCN keeps its own
+dynamic power gating. Without fabric DPM, the driver requests the stock
+SoC maximum as a soft minimum during video work and restores the stock
+minimum on release. Inherited SMU policies are left alone.
+
+The shared `gpu/video` layer inside gpu-srv parses streams, validates
+frame dimensions and reference slots, and manages display order and file
+ownership. Backends provide their coded row pitch to `FrameInfo::copy_planes`
+to copy visible pixels to packed output. `Conversion` supplies the shader
+IR, constants, buffer sizes and workgroup counts for both colour conversion
+directions. The RDNA driver checks GPU address ranges, compiles and caches
+the shaders, dispatches work and manages the VCN and JPEG firmware rings.
+The kernel provides its existing IPC, PCI and memory services.
+
+#### H.264 encode
+
+On Navi 23 the same cold boot option and firmware enable the VCN3 general
+purpose encode ring. Check `vcn_enc_stage=00000004` in `/dev/fb0/ctl` for a
+successful fence probe. Stages 1 and 2 cover power gating transitions and
+stage 3 waits for ring writeback. The probe verifies command transport only.
+
+Each call accepts one tightly packed NV12 picture and a constant QP. It
+creates a session, encodes an independent IDR picture and destroys the
+session. The output is an Annex B stream with parameter sets. The firmware
+uses private addresses for all three tasks. The driver copies input into
+pitched VRAM, pads incomplete macroblock rows and reads back only the bytes
+reported by firmware after checking the output bounds. The encode rings
+share the existing 1 MiB reservation. Temporary allocation size is visible
+as `vcn_enc_kib` and returns to zero on completion. A timeout during session
+creation, encoding or teardown (stages 5, 6 and 7) quarantines that VRAM and
+disables further VCN submissions until reboot.
+
+#### Stream memory
+
+Each stream has its own session. JPEG uses a separate FIFO from the other codecs. Each has its own
+reference surfaces, sequence numbers, fences and output queue. Each
+session queues the initial reorder depth plus two frames, capped at
+eight H.264 or HEVC pictures or two AV1 or JPEG pictures. JPEG allocates
+only the two job slots with their input and output buffers. Its final job
+fence protects the buffers until the engine stops using them.
+
+The first valid submission allocates a codec context, reference pictures
+and output slots sized for the coded dimensions. Enabling `pipe3d` before
+opening the stream lets VCN store reference pictures outside the CPU-visible
+aperture. Otherwise all allocations use visible VRAM. A stream that cannot
+fit returns `kErrNoMem` without claiming a session. This can happen with
+two large streams or a fragmented aperture.
+
+Close the file to release memory. The server polls the destroy fence
+without blocking other clients. An engine timeout quarantines the ranges
+until reset. The hexadecimal `vcn_session_kib` and `vcn_high_kib` fields
+in `/dev/fb0/ctl` report the visible and high VRAM in use by sessions.
+Both return to zero after the last destroy completes.
+
+#### Supported streams and tests
+
+H.264, HEVC and AV1 accept progressive 8-bit 4:2:0. HEVC and AV1 also
+accept 10-bit 4:2:0. AV1 adds 8-bit monochrome. Only JPEG accepts
+4:2:2, 4:4:0 and 4:4:4. Coded dimensions range
+from 64x64 through 3840x2160 with at most 1 MiB per access unit. Reopen
+the file to change codec, resolution or native layout. Use trusted clips for this experimental
+path. Header checks do not validate the entropy-coded payload.
+
+**H.264** supports Baseline, Main or High through level 5.2, I/P/B
+pictures, hierarchical B frames, multiple slices in increasing macroblock
+order, weighted prediction, up to six short-term references, POC types 0
+and 2, sliding window marking and MMCO 1. Long-term references, interlaced
+streams, custom scaling lists, slice groups and left/top crops are unsupported.
+
+**HEVC Main and Main 10** support closed GOPs with I/P/B pictures, one independent
+slice per frame, one temporal layer and up to six explicit short-term
+references. Tiles, SPS reference sets, long-term references and custom
+scaling lists are unsupported.
+
+**AV1 Main** supports single-tile key and inter frames in display order,
+including the realtime libaom configuration in the tests. Hidden frames,
+show-existing-frame, segmentation, loop restoration, film grain, super
+resolution and non-identity global motion are unsupported.
+
+**JPEG and MJPEG** require self-contained baseline 8-bit frames with
+quantization and Huffman tables and one scan. Grayscale maps to Y8.
+YCbCr maps to NV12, YUYV, YUV440 or YUV444 with full-range BT.601
+presentation. Use 1×1 chroma sampling factors with 2×2, 2×1, 1×2 or
+1×1 luma respectively. The engine also handles FFmpeg's 2×2/1×2/1×2
+4:2:2 layout. Equal 1×2 factors for 4:4:4 produce a completion fence
+without valid pixels on Navi 23 and are rejected. Subsampled axes must
+be even. Progressive JPEG and streams that omit tables are unsupported.
+
+Run `scripts/test-h264.sh /tmp/clips` with FFmpeg, libx264, libx265, libaom,
+libjpeg development headers and a C++20
+compiler for sanitizer tests, shader checks and reference output. Add
+`--large` after the directory to generate 2560x1440, 3440x1440 and
+3840x2160 clips for each codec. Compare packed output with the corresponding
+reference file. JPEG samples can differ from libjpeg by one value.

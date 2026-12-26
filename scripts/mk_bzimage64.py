@@ -47,6 +47,13 @@ def main() -> None:
             max_virt_end = vend
 
     flat = bytearray(max_raw_end)
+    # The HAL sets page rights by the section table: the PE headers from "PE\0\0" on at 0x100 of the unused first
+    # page, its offset at 0x3C as in a DOS header. 0..4, 0x40..0x4B and 0x80..0x9B are taken below.
+    pe_copy = pe[pe_off : sec_off + num_secs * 40]
+    if 0x100 + len(pe_copy) > min(vaddr for _, vaddr, _, _ in secs):
+        sys.exit("PE section table does not fit the first page")
+    flat[0x100 : 0x100 + len(pe_copy)] = pe_copy
+    struct.pack_into("<I", flat, 0x3C, 0x100)
     for vsize, vaddr, rsize, rptr in secs:
         if rsize > 0:
             n = min(rsize, vsize if vsize > 0 else rsize)
@@ -61,9 +68,28 @@ def main() -> None:
     image_end = (image_base + max_virt_end + 4095) & ~4095
     struct.pack_into("<QQQ", flat, idx + 8, bss_start, image_end, image_end)
 
+    # bzimage_entry.S applies only fixups that fit the low word.
+    pos = reloc
+    while pos < reloc + reloc_size:
+        block = struct.unpack_from("<I", flat, pos + 4)[0]
+        if block < 8 or any(item >> 12 not in (0, 3, 10) for item in
+                            struct.unpack_from(f"<{(block - 8) // 2}H", flat, pos + 8)):
+            sys.exit("unexpected PE base relocation")
+        pos += block
+
     # Patch Linux bzImage setup header: syssize (0x1F4) and code32_start (0x214)
     struct.pack_into("<I", setup, 0x1F4, (len(flat) + 15) // 16)
     struct.pack_into("<I", setup, 0x214, image_base + entry_rva)
+    # Protocol 2.10: relocatable, with the preferred address and the size including .bss
+    struct.pack_into("<H", setup, 0x206, 0x020A)
+    struct.pack_into("<BB", setup, 0x234, 1, 12)
+    struct.pack_into("<QI", setup, 0x258, image_base, image_end - image_base)
+    # kexec-tools takes leading zeros for an empty LZMA file
+    setup[0:2] = b"\xeb\xfe"
+    # and enters the payload at its start instead of code32_start.
+    if any(flat[0:5]):
+        sys.exit("unexpected bzImage payload start")
+    struct.pack_into("<Bi", flat, 0, 0xE9, entry_rva - 5)
 
     # The unused first page carries the warm-boot manifest. Cover both the setup
     # header and payload with Adler-32, treating the checksum field as zero.

@@ -156,6 +156,9 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 ## Tests
 
 - `tasktest` in the boot test: the quietest CPU may wake up 50 times a second at most. A tick would wake it 100 times.
+  A service that polls with a short timeout breaks it now and then, depending on which CPU takes the alarm: until
+  2026-12-24 cons-srv read `/dev/kbd` every 10 ms on any machine with a screen and rivr's `poll()` slept in 10 ms
+  steps, which woke sshd 100 times a second. With both fixed the quietest CPU wakes once a second in QEMU.
 - `tasktest`: a lazy timeout ends while a CPU has work.
 - `scripts/test-acpi.cc`: which idle states are taken on different CPUs.
 - `scripts/test-cpu-speed.cc`, a part of it: registers and PCC against a modelled platform, the K8 steps against a CPU model that checks
@@ -165,6 +168,35 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 - aarch64 in QEMU with `idle-states` added to its device tree (`-dtb`). QEMU does not power CPUs down, so the resume
   path was tested by turning CPUs off and on again at its entry.
 - HWP and the CPPC registers have not run on real hardware yet.
+
+## Intel Gen9 firmware display watermarks
+
+On Intel 5916 and 3ea0, the Gen9 driver checks the inherited display when it takes over.
+If firmware enabled only watermark level 0, higher levels can let the package stay idle
+longer between display fetches. The driver reads the memory latency table through PCODE,
+checks the line time against frame timestamps, and calculates levels that fit the existing
+display buffer. It keeps level 0, re-arms the same surface and checks the result after two
+frame boundaries. A failed check triggers restoration if the mode is still unchanged.
+
+This path supports a single progressive eDP panel on pipe A with one linear XRGB8888
+plane, including pipe upscaling. It skips legacy VGA, downscaling, active cursor or
+overlay planes and existing low power watermarks. It leaves the backlight, timings,
+buffer allocation and memory frequency policy alone.
+
+For the firmware framebuffer console, run the x86 tool from a privileged shell before
+starting a graphics server. Use a separate session for each command because `exec`
+replaces the shell.
+
+```sh
+exec /boot/intelwm         # inspect the proposed table without programming the plane
+exec /boot/intelwm test    # enable for 12 seconds, then restore
+exec /boot/intelwm apply   # leave enabled for this mode
+```
+
+Keep the console and mode unchanged during the test. Let the command finish so it can
+restore the table. To measure the effect, start `powerstat 10` in another session one
+second into the test, then compare with idle samples before and after it. A firmware
+reboot normally resets the table. A kexec handoff can retain it.
 
 ## Power and idle states: `powerstat`
 
@@ -178,9 +210,14 @@ It shows the power of the package, the cores and graphics in watts, the share of
 deepest package state the firmware allows. "other" is the time in C0 and C1. The counters are read before and after and nothing runs in
 between, so the measurement wakes no CPU. With a remote shell open, its own traffic counts.
 
-`intel-power` (`hwmon/drivers/intel-power`) reads the registers. Supported are the client CPUs of Sandy Bridge, Ivy Bridge and Haswell; which
-counters and which codes of the limit they have follows Linux's `turbostat` and `rapl`. Package C8 to C10 exist on Haswell ULT only. The
-energy counters have 32 bits: at 15 W they start over after about 70 minutes, and a longer measurement would be wrong. Only the superuser
+`intel-power` (`hwmon/drivers/intel-power`) reads the registers. It supports Sandy Bridge, Ivy Bridge and Haswell client CPUs
+and Kaby Lake mobile (family 6, model 0x8e). The counter lists and idle limits follow Linux's `turbostat` and `rapl`.
+Haswell ULT and Kaby Lake mobile expose package C8 to C10 counters. On the HP EliteBook 1040 G4 (i7-7600U),
+the DRAM energy counter stayed at zero during a memory workload, so the model 0x8e profile omits DRAM.
+Package watts measure the processor package. They exclude the screen and other system loads.
+
+The 32-bit energy counters wrap at an interval that depends on the energy unit and power draw. At 15 W this takes
+about 73 minutes with `shift=16` or 4 hours 51 minutes with `shift=14`. Keep sample intervals shorter than one wrap. Only the superuser
 may read them, because precise energy values tell what other programs compute.
 
 `power limits` are those of the package (register 0x610): limit 1 for the average over seconds, limit 2 for a short time. They are what the
@@ -235,3 +272,85 @@ over about 0.2 s, in MHz:
 | powersave | 3864 to 3865 | 3854 |
 
 Idle for 20 s it had 73 wakeups per second over all CPUs, which were busy for 0.21 % of the time of one CPU.
+
+## Firmware console backlight
+
+On Intel 5916 and 3ea0 laptops with an active eDP firmware framebuffer, the
+backlight turns off after 10 minutes without keyboard, mouse or touch events.
+The first input wakes the display and still reaches the application. Output,
+status reads and traffic from a remote shell leave the timer alone. Input
+explicitly injected through the HID interface counts as local input.
+
+Read the current timeout in seconds and backlight state with `cat /dev/hidctl`.
+On a supported console, root can change the timeout or wake the panel.
+
+```sh
+echo blank 600 > /dev/hidctl
+echo wake > /dev/hidctl
+echo blank 0 > /dev/hidctl
+```
+
+The first command sets 10 minutes, the second restarts the timer, and the
+last disables blanking. All three wake a blanked display. The range is
+0 to 86400 seconds. The setting lasts until the input service restarts.
+
+Only the backlight enable bit changes. The panel stays powered, the display
+link keeps scanning, and the previous brightness and watermarks are preserved.
+The kernel restores the light if the input service exits while blanked or
+a graphics driver takes over. This timer does not control a GPU server's
+display or a legacy VGA console.
+
+## I²C pointer polling
+
+With no application holding `/dev/mouse` open, the HID service reads each
+pointer-only I²C device at most once per 100 ms. Opening the device restores
+normal polling. A device with keyboard, consumer key or system key input
+keeps its normal polling rate even when no pointer reader is present.
+
+On an HP EliteBook 1040 with an i7-7600U, compare three five-second
+`powerstat` samples per interval with the mouse closed, open, open and
+closed on one boot. The median package power was 2.48 W with a reader
+and 1.88 W without one. Median package C2 residency rose from 54.6% to
+86.2%. Package C3 through C10 stayed at zero. These readings cover the
+processor package only.
+
+## Intel PCH idle diagnostics with pmcstat
+
+Build with `make ARCH=x86_64 build/x86_64/user/ext2_pmcstat.elf`.
+Use a separate privileged login shell. An ordinary child loses the supervisor
+capability needed for PCI configuration reads and device mapping. The following
+command replaces the shell and ends that session after the snapshot.
+
+```sh
+exec /ext2/bin/pmcstat -q
+```
+
+Omit `-q` for an immediate snapshot. With `-q` the tool waits two seconds
+before sampling so that traffic from typing the command can subside. It
+reads the PMC without writing registers, changing the LTR ignore mask or
+arming the SLP_S0 debug latch.
+
+The supported LPC IDs are 8086:9d4e (Sunrise Point family, also check the
+8086:9d21 PMC PWRMBASE) and 8086:9d84 (Cannon Point, check the ACPI LPIT
+system memory counter). Both must confirm a PWRM base of 0xfe000000.
+
+- Each device's snoop and non-snoop latency tolerance reports are in
+  nanoseconds. A smaller value is more restrictive. `none` means no request,
+  zero is a valid request and `invalid` means a reserved scale.
+- The platform and aggregate words are raw. Do not infer a device latency
+  from them. A nonzero `ltr_ignore` mask means some requests may be ignored.
+- `ppfear` shows power gate acknowledgements for selected PCH domains.
+  An enabled domain alone does not identify a package C-state blocker.
+- `slp_s0_ticks` counts low-power S0 residency. The additional Cannon Point
+  debug bits may be stale or unlatched. Use `powerstat` for CPU package
+  residency and compare repeated samples before attributing a limit.
+
+On Intel family 6 model 0x8E, pmcstat also reads the package interrupt
+response time limits (IRTL) through CPU 0. Each line gives the package
+state, MSR number, raw value and limit in nanoseconds. Bit 15 enables
+the limit. Bits 9:0 give the count and bits 12:10 select a unit of
+1, 32, 1024, 32768, 1048576 or 33554432 ns. A disabled limit differs
+from a valid zero. Reserved units print as invalid. An unavailable read
+reports the kernel error, including -4 on older kernels that deny access.
+These limits inform package idle decisions. They do not measure wake
+latency or identify which device prevented a transition.

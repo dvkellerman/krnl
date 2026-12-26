@@ -1,0 +1,195 @@
+// vrtl: lowers a region of the guest's code to RIR
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "jit.h"
+#include "rir_builder.h"
+
+#include <vector>
+
+namespace vrtl {
+
+class Lowering {
+public:
+    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kCount };
+    struct Calls { // lazy external helper resolver + indirect tail-call signature
+        uint32_t (*resolve)(void*, Helper) = nullptr;
+        void* ctx = nullptr;
+        uint32_t chain_sig = 0;
+    };
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true)
+        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
+        for (uint32_t& id : _helper_id) id = ~0u;
+    }
+    void run();
+
+private:
+    static constexpr uint32_t kGprs = 16;
+    static constexpr uint8_t kCf = 1, kOther = 2, kAllFlags = 3;
+    uint32_t gpr_count() const { return _mode64 ? 16u : 8u; }
+    uint32_t gpr_bytes() const { return _mode64 ? 8u : 4u; }
+    uint32_t rip_bytes() const { return _mode64 ? 8u : 4u; }
+    uint32_t flag_bytes() const { return _b.wide ? 8u : 4u; }
+    uint32_t flag_slot_bytes(uint32_t i) const { return i == 0 ? 4u : flag_bytes(); }
+    uint16_t all_gprs() const { return _mode64 ? 0xFFFFu : 0x00FFu; }
+    Value rip_const(uint64_t r) { return _mode64 ? _b.c64(r) : _b.c(static_cast<uint32_t>(r)); }
+
+    struct Flags {
+        FlagOp op = FlagOp::kNone; // none: they are as the state has them
+        uint8_t size = 0;
+        Value a = nullptr, b = nullptr, c = nullptr; // as in JitState
+        Value r = nullptr;                           // the result
+    };
+    struct HoistedBase {
+        uint8_t base_reg = 0;
+        int32_t disp = 0;
+        uint32_t span = 0; // max byte offset from base+disp
+        Value host = nullptr; // verified host pointer to base+disp, or 0 if miss/cross-page
+    };
+    static constexpr uint32_t kMaxHoisted = 4;
+    struct AddrCache {
+        Value base = nullptr, index = nullptr, addr = nullptr;
+        int64_t disp = 0;
+        uint8_t seg = 0, scale = 0, bytes = 0, write = 0;
+    };
+    static constexpr uint32_t kAddrCache = 4;
+    // Values of the registers that differ from the state or that code has read
+    struct Env {
+        Value gpr[kGprs]{};
+        uint16_t dirty = 0;
+        Flags flags{};
+        bool flags_dirty = false;
+        Value x87[8]{};
+        uint8_t x87_dirty = 0;
+        uint8_t x87_delta = 0;
+        AddrCache addrs[kAddrCache]{};
+        uint8_t addr_next = 0;
+    };
+    struct Place { // of an operand
+        bool memory;
+        uint8_t reg;
+        Seg seg;
+        Value offset;
+        Value addr = nullptr;
+    };
+    struct Todo {
+        uint32_t block;
+        Env env;
+    };
+
+    // State
+    void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
+    Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
+    uint32_t helper(Helper h) {
+        uint32_t& id = _helper_id[static_cast<size_t>(h)];
+        if (id == ~0u) id = _calls.resolve(_calls.ctx, h);
+        return id;
+    }
+    Value load_gpr_slot(uint32_t i);
+    void store_gpr_slot(uint32_t i, Value v);
+    Value load_flag_slot(uint32_t i);
+    void store_flag_slot(uint32_t i, Value v);
+    Value load_budget() { return _fast_tier ? kept(4, offsetof(JitState, budget)) : _b.load(4, _budget_slot); }
+    void store_budget(Value v) { _fast_tier ? keep(4, offsetof(JitState, budget), v) : _b.store(4, _budget_slot, v); }
+    void flush(bool keep_flags = true);
+    void flush_flags();
+    void flush_x87();
+    void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
+    void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
+    void sync_slots_to_state(); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)
+    Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
+    Block* retry();
+    Block* shared_retry();
+    Block* shared_chain();
+    Value gpr(uint32_t n);
+    Value reg(uint32_t n, uint32_t bytes, bool rex = false);
+    void set_reg(uint32_t n, uint32_t bytes, Value v, bool rex = false);
+
+    // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
+    Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
+    Value seg_base(Seg seg);
+    void set_real_seg(uint32_t seg, Value sel);
+    Value load(Seg seg, Value offset, uint32_t bytes);
+    void store(Seg seg, Value offset, uint32_t bytes, Value v);
+    Value load_f64(Seg seg, Value offset);
+    void store_f64(Seg seg, Value offset, Value v);
+    Value offset(const Insn& in);
+    Place place(const Insn& in, uint32_t rmw_bytes = 0);
+    Value cached_addr(const Insn& in, uint32_t bytes, bool write);
+    Value get(const Place& p, uint32_t bytes, bool rex = false) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes, rex); }
+    void put(const Place& p, uint32_t bytes, Value v, bool rex = false) { p.memory ? (p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v)) : set_reg(p.reg, bytes, v, rex); }
+    Value stack(int32_t offset);
+    void push(uint32_t bytes, Value v);
+
+    // Flags (jit_flags.cc)
+    void set_flags(const Flags& flags) { _env.flags = flags, _env.flags_dirty = true; }
+    Value top(Value v, uint32_t bytes) { return _b.op(::Op::And, _b.op(::Op::ShrL, v, _b.c(bytes * 8u - 1u)), _b.c(1)); }
+    Value is(::Op o, Value a, Value b) { return _b.op(o, a, b); }
+    Value carry();
+    Value overflow();
+    Value condition(uint32_t cc);
+
+    // Instructions
+    Value immediate(const JitInsn& n, uint32_t bytes);
+    Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags);
+    Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
+    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex = false);
+    void shift_double(const Insn& in, uint8_t live_flags);
+    Value mulhs(Value a, Value b);
+    void multiply(Value a, Value b, bool sign, Value& low, Value& high);
+    void multiply_low(const Insn& in, Value a, Value b, uint8_t live_flags);
+    void analyze();
+    bool plain(const JitInsn& n, uint8_t live_flags); // false if the interpreter has to do it
+    bool plain_0f(const JitInsn& n, uint8_t live_flags);
+    bool plain_x87(const JitInsn& n);
+    bool plain_sse(const JitInsn& n);
+    bool supports_x87(const Insn& in) const;
+    bool supports_sse(const Insn& in) const;
+    void sync_x87_top();
+    Value x87_slot(Value idx);
+    Value x87_get(uint32_t i);
+    void x87_set(uint32_t i, Value v);
+    void x87_push(Value v);
+    void x87_pop();
+    void x87_cmp(Value a, Value b);
+    void step(const JitInsn& n);
+
+    // Control flow
+    void block(uint32_t i);
+    void end(const JitBlock& b, const JitInsn& n);
+    bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
+    void leave(Value rip, uint32_t chain_cost, bool is_ret = false);
+    void leave_to(Value rip); // that is checked against the limit
+    Value checked(Value rip, uint32_t bytes);
+    Block* target(int32_t block, uint64_t rip, uint32_t chain_cost);
+
+    RirBuilder _b;
+    const Region& _region;
+    const JitShape _shape;
+    const bool _mode64, _has_mulhs;
+    const Calls _calls;
+    uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
+    Jit* _jit = nullptr;
+    const JitInsn* _insn = nullptr;
+    Value _state = nullptr;
+    Value _gpr_slot[kGprs]{};
+    Value _xmm_slot[kGprs]{};
+    Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
+    Value _flag_slot[4]{};
+    Value _direct_ram = nullptr, _arena_size = nullptr, _direct_end = nullptr, _high_end = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
+    Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
+    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
+    uint8_t _seg_written = 0;
+    bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
+    HoistedBase _hoisted[kMaxHoisted]{};
+    uint32_t _num_hoisted = 0;
+    Block *_retry_bb = nullptr, *_chain_bb = nullptr;
+    std::vector<uint8_t> _live_flags{}, _block_in_live{};
+    Env _env{};
+    std::vector<Block*> _blocks{};
+    std::vector<Todo> _todo{};
+};
+
+} // namespace vrtl

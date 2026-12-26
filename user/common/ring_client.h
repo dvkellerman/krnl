@@ -4,11 +4,15 @@
 
 #pragma once
 
+#include "abi/fmt.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"
 #include "abi/vdso.h"
 
 namespace usr {
+
+using abi::fmt_append;
+using abi::fmt_buf;
 
 inline void ring_init(abi::IoRing& ring) {
     ring.sq_head = 0;
@@ -17,6 +21,13 @@ inline void ring_init(abi::IoRing& ring) {
     ring.cq_tail = 0;
     ring.capacity = abi::kRingCapacity;
     ring.mask = abi::kRingMask;
+}
+
+// Enters the kernel. On an error the calls it did not take are dropped, so none runs later unasked.
+inline intptr_t ring_enter(abi::IoRing& ring) {
+    const intptr_t r = abi::sys_ring_enter(&ring, 0);
+    if (r < 0) ring.sq_tail = ring.sq_head;
+    return r;
 }
 
 inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
@@ -56,12 +67,17 @@ inline size_t cstr_len(const char* s) {
     return n;
 }
 
+inline void set_serve_fstype(abi::Sqe& sq, const char* name) {
+    sq.aux[0] = reinterpret_cast<uintptr_t>(name);
+    sq.aux[1] = name ? cstr_len(name) : 0u;
+}
+
 inline abi::Sqe make_sqe(abi::OpCode op,
                          uint32_t handle,
                          uint64_t addr,
-                         uint32_t len,
+                         uint64_t len,
                          uint32_t op_flags,
-                         uint64_t user_data) {
+                         uint32_t user_data) {
     abi::Sqe sqe;
     sqe.opcode = static_cast<uint8_t>(op);
     sqe.flags = 0;
@@ -78,10 +94,16 @@ inline abi::Sqe make_sqe(abi::OpCode op,
     return sqe;
 }
 
+// kServe of a path that others than root may open, by its permissions
+inline abi::Sqe with_mode(abi::Sqe serve, uint32_t mode, uint32_t gid = 0) {
+    serve.offset = abi::kServeMode | mode | static_cast<uint64_t>(gid) << 16;
+    return serve;
+}
+
 inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* out_flags) {
     ring_push(ring, sqe);
     do {
-        abi::sys_ring_enter(&ring, 0);
+        if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
         abi::Cqe cqe;
         if (ring_pop_cqe(ring, cqe)) {
             if (out_flags) *out_flags = cqe.flags;
@@ -121,9 +143,14 @@ inline void still_working(abi::IoRing& ring) {
     ring_call(ring, s);
 }
 
+// A new SHM object of any size the address space holds; returns its id, or an error (<= 0)
+inline int32_t shm_create(abi::IoRing& ring, size_t bytes, uint32_t flags = 0) {
+    return ring_call(ring, make_sqe(abi::OpCode::kShmCreate, 0, 0, bytes, flags, 199));
+}
+
 // Maps SHM object id at a kernel-chosen VA (len 0 = whole object); returns the VA or 0.
 // bytes_out receives the mapped length: len capped to the object size.
-inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, uint32_t len = 0, uint32_t flags = 0,
+inline uintptr_t shm_map(abi::IoRing& ring, uint32_t id, size_t len = 0, uint32_t flags = 0,
                          uint64_t* bytes_out = nullptr) {
     uint64_t va = 0;
     abi::Sqe sqe = make_sqe(abi::OpCode::kShmMap, id, 0, len, flags, 200);
@@ -234,13 +261,10 @@ private:
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
 // submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
 // and enabling immediate direct IPC handoff when the receive queue is empty.
-inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
-                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
-    if (has_reply) {
-        ring_push(ring, make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240));
-    }
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const abi::Sqe* reply) {
+    if (reply) ring_push(ring, *reply);
     ring_push(ring, recv);
-    abi::sys_ring_enter(&ring, 0);
+    if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
     int32_t recv_res = abi::kErrAgain;
     abi::Cqe cqe;
     while (ring_pop_cqe(ring, cqe)) {
@@ -251,11 +275,35 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool 
     return recv_res;
 }
 
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
+                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
+    const abi::Sqe reply = make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240);
+    return ipc_reply_and_recv(ring, recv, has_reply ? &reply : nullptr);
+}
+
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out, const abi::Sqe* reply) {
+    return ipc_reply_and_recv(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep, reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241), reply);
+}
+
 inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out,
                                   bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
                                   uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
     return ipc_reply_and_recv(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep, reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241),
                               has_reply, reply_req_id, reply_status, reply_addr, reply_len);
+}
+
+// Contiguous zeroed DMA memory, mapped write-combining, of at most abi::kDmaAllocMaxPages pages that end at or below
+// `below` (0: anywhere)
+inline bool dma_alloc_wc(abi::IoRing& ring, uint64_t bytes, uint64_t below, uint8_t*& cpu, uint64_t& bus) {
+    bytes = (bytes + 4095) & ~uint64_t{4095};
+    if (!bytes || bytes > uint64_t{abi::kDmaAllocMaxPages} * 4096) return false;
+    uint64_t pa = 0, va = 0;
+    abi::Sqe q = make_sqe(abi::OpCode::kDmaAlloc, 0, 0, static_cast<uint32_t>(bytes), abi::kDmaWc, 0);
+    q.aux[0] = reinterpret_cast<uintptr_t>(&pa), q.aux[1] = reinterpret_cast<uintptr_t>(&va), q.aux[2] = below;
+    if (ring_call(ring, q) != 0 || !pa || !va || (below && pa + bytes > below)) return false;
+    cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va)), bus = pa;
+    __builtin_memset(cpu, 0, bytes);
+    return true;
 }
 
 // The call that sleeps returns kErrAgain; unless it is repeated, the next sleep finds its deadline passed and ends at once
@@ -272,6 +320,74 @@ inline int32_t call_service(abi::IoRing& ring, const abi::Sqe& sqe) {
         r = ring_call(ring, sqe);
     }
     return r;
+}
+
+struct BlkBatchReq {
+    bool     is_write;
+    uint32_t shm_offset;
+    uint64_t file_offset;
+    uint32_t len;
+};
+
+// Submits 1..count SHM kRead/kWrite SQEs on an open block/service fd in chunks of up to
+// (abi::kRingCapacity - 1) SQEs per sys_ring_enter using kernel try_open_fd_io_batch().
+// Returns true iff every request completed with result == len; err gets the result of a failed one.
+inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
+                         const BlkBatchReq* reqs, size_t count, int32_t* err = nullptr) {
+    if (!reqs || count == 0) return true;
+    constexpr size_t kMaxChunk = abi::kRingCapacity - 1u;
+    constexpr uint64_t kTagBase = 0x52420000ULL;
+    size_t pos = 0;
+    while (pos < count) {
+        const size_t n = (count - pos < kMaxChunk) ? (count - pos) : kMaxChunk;
+        if (n == 1u) {
+            const BlkBatchReq& r = reqs[pos];
+            abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
+                                   static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
+            sq.offset = r.shm_offset;
+            sq.aux[0] = shm_id;
+            sq.aux[1] = r.file_offset;
+            if (const int32_t res = call_service(ring, sq); res != static_cast<int32_t>(r.len)) {
+                if (err) *err = res;
+                return false;
+            }
+            ++pos;
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const BlkBatchReq& r = reqs[pos + i];
+            abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
+                                   static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase + i);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
+            sq.offset = r.shm_offset;
+            sq.aux[0] = shm_id;
+            sq.aux[1] = r.file_offset;
+            ring_push(ring, sq);
+        }
+        size_t got = 0;
+        bool ok = true;
+        while (got < n) {
+            if (const intptr_t r = ring_enter(ring); r < 0) {
+                if (err) *err = static_cast<int32_t>(r);
+                return false;
+            }
+            abi::Cqe cqe;
+            while (ring_pop_cqe(ring, cqe)) {
+                if (cqe.user_data >= kTagBase && cqe.user_data < kTagBase + n) {
+                    const size_t idx = static_cast<size_t>(cqe.user_data - kTagBase);
+                    if (cqe.result != static_cast<int32_t>(reqs[pos + idx].len)) {
+                        if (err && ok) *err = cqe.result;
+                        ok = false;
+                    }
+                    ++got;
+                }
+            }
+        }
+        if (!ok) return false;
+        pos += n;
+    }
+    return true;
 }
 
 inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {

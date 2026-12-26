@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include "user/common/cpu_topology.h"
 #include "acpi/client/client.h"
 
 namespace power {
+
+using usr::read_topology;
 
 struct Processor {
     static constexpr uint32_t kUnknown = ~0u;

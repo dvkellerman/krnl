@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/shader/fmath.h"
+#include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
 
@@ -66,15 +67,7 @@ constexpr uint32_t kVtxBase = 0x80000049u; // x, y, z, w0, packed colour and spe
 constexpr uint32_t vtx_st(uint32_t unit) { return unit == 2 ? 0x400u : 0x80u << unit; }
 constexpr uint32_t vtx_q(uint32_t unit) { return unit == 2 ? 0x800u : unit ? 0x200u : 0x4000u; }
 
-inline void note(const FbDev* dev, const char* mode) {
-    if (dev->mode_missing) dev->mode_missing(dev, mode);
-}
-inline uint32_t unorm8(float v) { return static_cast<uint32_t>(static_cast<int32_t>(fm::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f)); }
-inline uint32_t pack_constant(const float* c) {
-    return unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
-}
-inline uint32_t log2_floor(uint32_t v) { return 31u - static_cast<uint32_t>(__builtin_clz(v | 1u)); }
-inline bool pow2(uint32_t v) { return !(v & (v - 1u)); }
+using namespace fb::fixed;
 
 inline uint32_t compare(abi::PipeCompare f) {
     constexpr uint8_t kFunc[8] = {0, 1, 3, 2, 5, 6, 4, kCmpAlways};
@@ -91,6 +84,7 @@ inline uint32_t tx_format(PipeFmt f) {
     case PipeFmt::kB5G6R5Unorm: return 4u; // alpha reads one
     case PipeFmt::kB4G4R4A4Unorm: return 5u | kAlphaInMap;
     case PipeFmt::kB5G5R5A1Unorm: return 3u | kAlphaInMap;
+    case PipeFmt::kB2G3R3Unorm: return 2u; // UNVERIFIED: Mesa radeon/server/radeon_reg.h:1263 RGB332, no Mesa driver samples it
     case PipeFmt::kBc1Unorm: return 12u | kAlphaInMap;
     case PipeFmt::kBc2Unorm: return 14u | kAlphaInMap;
     case PipeFmt::kBc3Unorm: return 15u | kAlphaInMap;
@@ -121,15 +115,15 @@ inline uint32_t depth_size(uint32_t pitch, uint32_t h) {
 struct Layout {
     PipeFmt fmt;
     uint32_t width, height;
-    bool tiled, wide; // wide: rows as PP_TEX_PITCH and the render targets have them
-    Layout(const pipe::Texture& t, bool tiled_depth)
+    bool tiled, wide, tile_rows; // wide: rows as PP_TEX_PITCH and the render targets have them; tile_rows: in R200 tiles
+    Layout(const pipe::Texture& t, bool tiled_depth, bool r200 = false)
         : fmt(t.fmt), width(t.width), height(t.height), tiled(tiled_depth && pipe::fmt_info(t.fmt).kind == pipe::kDepth),
-          wide(t.target == PipeTexTarget::kRect || !pow2(t.width) || pipe::fmt_info(t.fmt).kind == pipe::kDepth) {}
+          wide(t.target == PipeTexTarget::kRect || !pow2(t.width) || pipe::fmt_info(t.fmt).kind == pipe::kDepth), tile_rows(tiled && r200) {}
 
     static uint32_t dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
     uint32_t block() const { return pipe::fmt_info(fmt).compressed ? 4u : 1u; }
     uint32_t pitch(uint32_t l) const {
-        const uint32_t row = (dim(width, l) + block() - 1u) / block() * pipe::fmt_info(fmt).bytes, a = wide ? 63u : 31u;
+        const uint32_t row = (dim(width, l) + block() - 1u) / block() * pipe::fmt_info(fmt).bytes, a = tile_rows ? 127u : wide ? 63u : 31u;
         return (row + a) & ~a;
     }
     uint32_t rows(uint32_t l) const { return (dim(height, l) + block() - 1u) / block(); }
@@ -203,7 +197,9 @@ inline void texture_regs(const FbDev* dev, const pipe::TexBinding& b, uint32_t u
     for (uint32_t i = 0; i < 5; ++i) r.unit(unit, kTxFaceOffset0 + i) = cube ? at + i * face : 0u;
     r.unit(unit, kTxSize) = (w - 1u) | (h - 1u) << 16;
     r.unit(unit, kTxPitch) = texel_coords(b) ? layout.pitch(first) - 32u : 0u;
-    r.unit(unit, kTxBorder) = pack_constant(s.border);
+    float border[4];
+    pipe::fmt_border(t.fmt, s.border, border);
+    r.unit(unit, kTxBorder) = pack_constant(border);
 }
 
 // TXCBLEND and TXABLEND: A * B + C in the first three modes, with C taken away in the second and 0.5 in the third
@@ -243,19 +239,27 @@ struct Env {
 
 // The combiners up to the last used unit; those without a texture pass the colour on
 inline void combiner_regs(const FbDev* dev, const pipe::State& st, uint32_t units, Regs& r) {
-    const uint32_t n = units ? log2_floor(units) + 1u : 1u;
+    uint32_t n = units ? log2_floor(units) + 1u : 1u;
+    uint32_t scale_rgb = 0, scale_a = 0; // of a dot product, applied by the next stage
     for (uint32_t u = 0; u < n; ++u) {
         r[kPpCntl] |= kPpBlend0 << u;
         if (!(units >> u & 1u)) {
-            r.unit(u, kTxColorBlend) = kTxClamp | (u ? kTxColorPrevious : kTxColorPrimary);
-            r.unit(u, kTxAlphaBlend) = kTxClamp | (u ? kTxAlphaPrevious : kTxAlphaPrimary);
+            r.unit(u, kTxColorBlend) = kTxClamp | (u ? kTxColorPrevious : kTxColorPrimary) | scale_rgb << 21;
+            r.unit(u, kTxAlphaBlend) = kTxClamp | (u ? kTxAlphaPrevious : kTxAlphaPrimary) | scale_a << 21;
+            scale_rgb = scale_a = 0;
             continue;
         }
         const abi::PipeTexEnv& e = st.ff->unit[u].env;
         const Env env{e, u};
         const auto op = static_cast<PipeEnvOp>(e.op_rgb);
         const bool dot = op == PipeEnvOp::kDot3Rgb || op == PipeEnvOp::kDot3Rgba;
-        if (dot && e.shift_rgb) note(dev, "scale of a dot product");
+        if (dot && (e.shift_rgb || (op == PipeEnvOp::kDot3Rgba && e.shift_a))) {
+            // SCALE_4X makes GL's 4 dot: a following stage without a texture scales the clamped result, sat(2^s sat(x)) = sat(2^s x)
+            if (u + 1u < kUnits && !(units >> (u + 1u) & 1u))
+                scale_rgb = e.shift_rgb, scale_a = op == PipeEnvOp::kDot3Rgba ? e.shift_a : 0u, n = n > u + 2u ? n : u + 2u;
+            else
+                note(dev, "scale of a dot product");
+        }
         r[kPpCntl] |= kPpTex0 << u;
         r.unit(u, kTxFactor) = pack_constant(e.constant);
         r.unit(u, kTxColorBlend) = kTxClamp | env.combine(false);
@@ -268,16 +272,6 @@ inline void combiner_regs(const FbDev* dev, const pipe::State& st, uint32_t unit
 // COLOR_FORMAT, 0: none
 inline uint32_t color_format(PipeFmt f) {
     return f == PipeFmt::kB8G8R8A8Unorm ? 6u << 10 : f == PipeFmt::kB5G6R5Unorm ? 4u << 10 : 0u;
-}
-
-// Bits of a pixel the colour mask (bit 0 red) lets through
-inline uint32_t plane_mask(PipeFmt f, uint32_t m) {
-    const bool r = m & 1u, g = m & 2u, b = m & 4u, a = m & 8u;
-    if (f == PipeFmt::kB5G6R5Unorm) {
-        const uint32_t p = (r ? 0xf800u : 0u) | (g ? 0x7e0u : 0u) | (b ? 0x1fu : 0u);
-        return p | p << 16;
-    }
-    return (r ? 0xff0000u : 0u) | (g ? 0xff00u : 0u) | (b ? 0xffu : 0u) | (a ? 0xff000000u : 0u);
 }
 
 // RB3D_BLENDCNTL
@@ -324,8 +318,7 @@ inline void fragment_regs(const FbDev* dev, const pipe::State& st, bool r100, Re
     r[kRbBlendCntl] = 33u << 16 | 32u << 24;
     r[kRbRopCntl] = 12u << 8;
     if (color && b.logic) {
-        constexpr uint8_t kRop[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
-        r[kRbCntl] |= kRbRop, r[kRbRopCntl] = uint32_t{kRop[static_cast<uint32_t>(b.logic_op) & 15u]} << 8;
+        r[kRbCntl] |= kRbRop, r[kRbRopCntl] = logic_rop(b.logic_op) << 8;
     } else if (color && b.enable) {
         r[kRbCntl] |= kRbBlend, r[kRbBlendCntl] = blend_cntl(dev, b);
     }

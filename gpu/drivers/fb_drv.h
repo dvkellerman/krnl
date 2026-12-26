@@ -9,10 +9,12 @@
 #include "abi/pci.h"
 #include "abi/platform.h"
 #include "common/ring_client.h"
+#include "core/fmt2d.h"
 #include "core/pipe.h"
 #include "core/vec.h"
+#include "drivers/probe_scope.h"
 
-extern "C" char __user_image_end[]; // provided by the user linker scripts
+namespace gpu::video { struct Decoder; struct Encoder; struct Conversion; }
 
 namespace fb {
 
@@ -21,18 +23,23 @@ struct Batch;
 struct DirectSink;
 }
 
-// Driver DMA windows sit at fixed offsets just above the user image (+0x1A0000 ...). Slide them
-// up together once the image grows into that range; fixed maps over the image are refused.
-inline uintptr_t driver_fixed_va(uintptr_t va) {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    constexpr uintptr_t kUserBase = 0x0000001000000000ULL;
-#else
-    constexpr uintptr_t kUserBase = 0x10000000U;
-#endif
-    constexpr uintptr_t kWindowLo = kUserBase + 0x1A0000u;
-    const uintptr_t end = (reinterpret_cast<uintptr_t>(__user_image_end) + 0xFFFFu) & ~static_cast<uintptr_t>(0xFFFFu);
-    if (va < kWindowLo || va >= kUserBase + 0x400000u || end <= kWindowLo) return va;
-    return va + (end - kWindowLo);
+// Screen depths a driver can set (FbDev::depths), by the depth argument of hw_set_mode: 8 (kRgb332 TrueColor through
+// the fixed palette rgb332_palette), 15 (kXrgb1555), 16 (kRgb565), 24 (kRgb888, 3 bytes) and 32 (kXrgb8888)
+constexpr uint32_t kDepth8 = 1u << 0, kDepth15 = 1u << 1, kDepth16 = 1u << 2, kDepth24 = 1u << 3, kDepth32 = 1u << 4;
+constexpr uint32_t depth_bit(uint32_t depth) {
+    return depth == 8 ? kDepth8 : depth == 15 ? kDepth15 : depth == 16 ? kDepth16 : depth == 24 ? kDepth24 : depth == 32 ? kDepth32 : 0;
+}
+constexpr uint32_t depth_bpp(uint32_t depth) { return depth == 15 ? 16 : depth; }
+// DAC entry i of an 8 bpp screen as 0x00RRGGBB: the ramps of X11 TrueColor with masks 0xe0, 0x1c, 0x03
+constexpr uint32_t rgb332_palette(uint32_t i) { return gpu::fmt2d_expand_rgb(abi::Fmt2d::kRgb332, i); }
+// DAC entry i of a screen at depth as 0x00RRGGBB: rgb332_palette at 8, at 15 and 16 the ramps of DACs that take each
+// field at the top bits of its index (the 5 or 6 bits replicated below), at 24 and 32 identity
+constexpr uint32_t dac_ramp(uint32_t depth, uint32_t i) {
+    auto rep = [](uint32_t v, uint32_t bits) { return (v >> (8u - bits)) << (8u - bits) | (v >> (8u - bits)) >> (2u * bits - 8u); };
+    if (depth == 8) return rgb332_palette(i);
+    if (depth == 15) return rep(i, 5) * 0x010101u;
+    if (depth == 16) return rep(i, 5) << 16 | rep(i, 6) << 8 | rep(i, 5);
+    return i * 0x010101u;
 }
 
 // Rectangle origin in a linear surface at byte offset off from FbDev::pixels; pitch in bytes.
@@ -70,6 +77,22 @@ struct ColorSurf {
     bool shows = false;    // the display can show it: color_show
 };
 
+// A BO that gpu-srv would put into VRAM, for FbDev::hw_bo_place
+// kLinear: buffers and 2D surfaces; kTexLayout: a texture in the driver's layout (pipe_tex_size), described by tex
+enum class BoKind : uint8_t { kColor, kDepth, kTexture, kLinear, kTexLayout };
+constexpr uint32_t kBoPlaceAll = 0xfu; // FbDev::bo_place_kinds of a driver that places everything; kTexLayout is opt-in
+struct BoPlace {
+    BoKind kind = BoKind::kLinear;
+    const gpu::pipe::Texture* tex = nullptr; // kTexLayout
+    uint32_t width = 0, height = 0;
+    uint32_t pitch = 0;   // bytes of a row, 0 if it has none
+    uint64_t bytes = 0;   // multiple of 4 KiB
+    uint32_t use = 0;     // abi::kTexUse* hints, 0: unknown
+    uint32_t align = 4096;
+    bool scanout = false; // may be shown
+    const ColorSurf* color = nullptr; // kColor: the layout color_layout chose, if any
+};
+
 enum class ColorOpKind : uint8_t { kFill, kCopy, kMono };
 
 // A 2D operation on raw pixels inside dst and src, of which one may be linear
@@ -92,6 +115,17 @@ struct CpuRows {
 
 enum class QueryState : uint8_t { kPending, kReady, kLost };
 
+// State of one CRTC/output for multi-CRTC drivers (FbDev::hw_crtc_*).
+struct CrtcState {
+    uint32_t id = 0;
+    uint32_t flags = 0; // abi::kCrtcFlag*
+    uint32_t width = 0, height = 0, pitch = 0, bpp = 32, refresh_hz = 0;
+    uint32_t preferred_w = 0, preferred_h = 0;
+    uint32_t scanout_off = 0;
+    abi::ConnectorKind connector = abi::ConnectorKind::kUnknown;
+    char name[12]{};
+};
+
 struct FbDev {
     const char* name = nullptr;
     bool hw_present = false;
@@ -100,17 +134,16 @@ struct FbDev {
     bool hw_lost = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
-    bool hw_dual_tex = false;
-    bool hw_warp1 = false;
-    bool hw_tex16 = false;
     bool hw_stencil = false;
     bool hw_depth24 = false; // hardware depth buffers are Z24S8 only (kDrmCapDepth24)
-    bool hw_tex_any = false; // textured draws take any size and mirrored repeat (kDrmCapTexAny)
     uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
     uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
     bool hw_cursor = false;
-    uint32_t hw_warp_info = 0;
+    bool hw_venus = false;
+    bool (*venus_info)(FbDev* self, abi::VenusInfo& out) = nullptr;
+    bool (*venus_exec)(FbDev* self, const uint8_t* cmd, uint32_t cmd_bytes,
+                       uint8_t* reply, uint32_t reply_cap, uint32_t* out_reply_bytes) = nullptr;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
     // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.
     void (*hw_status)(FbDev* self, gpu::Vec<char>& out) = nullptr;
@@ -118,13 +151,35 @@ struct FbDev {
     bool (*hw_set)(FbDev* self, const char* key, size_t len, uint32_t value) = nullptr;
     // Optional: no request came for a while, the driver may save power. False while the GPU still works: called again later.
     bool (*hw_rest)(FbDev* self) = nullptr;
+    // One-shot power deadline, independent of unrelated client traffic.
+    // Set to zero to cancel. The server clears it before calling the driver.
+    uint64_t power_deadline_us = 0;
+    void (*hw_power_timeout)(FbDev* self) = nullptr;
+    // Optional: a line the driver claimed whose interrupt also ends gpu-srv's wait for requests; hw_irq then services
+    // the device (hw_rest stays as the fallback poll)
+    uint32_t wake_irq = 0;
+    void (*hw_irq)(FbDev* self) = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
-    uint32_t bpp = 32;
+    uint32_t bpp = 32;  // bits per pixel of the screen, with fmt set by set_depth
+    abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888;
+    uint32_t depths = kDepth32; // depths hw_set_mode takes (kDepth*)
+    bool set_depth(uint32_t depth) { // keeps a format of set_format at its depth
+        if (!depth_bit(depth)) return false;
+        fmt = gpu::fmt_depth(fmt) == depth ? fmt : gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        return true;
+    }
+    bool set_format(abi::Fmt2d f) { // a screen format of another channel order: kXbgr8888
+        if (!gpu::fmt_depth(f)) return false;
+        fmt = f, bpp = gpu::fmt2d(f).bpp;
+        return true;
+    }
+    uint32_t depth() const { return gpu::fmt_depth(fmt); }
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
+    uint64_t vram_bus = 0; // bus address of pixels[0] for peer bus masters (0 = unknown)
     uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
     uint32_t scanout_count = 0;
     uint64_t scanout_extra[2]{}; // independently backed slots after the fixed frames
@@ -140,7 +195,9 @@ struct FbDev {
     size_t vram_low_end = 0; // optional first-fit BO range [fb_bytes, low_end) below a reserved gap
     size_t vram_heap_start = 0; // first usable BO offset beyond any driver reservation
 
-    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
+    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv). The first three take
+    // surfaces of the screen's pixel size (mono: of its format), pitch_px in such pixels, and colours as pixel values of
+    // the screen's format (0x00RRGGBB at 32 bpp).
     bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) = nullptr;
     bool (*hw_blit_2d)(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
@@ -153,19 +210,44 @@ struct FbDev {
     // Copies handle overlap like memmove or refuse it.
     bool (*hw_fill_area)(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) = nullptr;
     bool (*hw_copy_area)(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) = nullptr;
-    bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
+    // Mode at one of the depths (8, 15, 16, 24, 32) it lists in depths; sets width, height, pitch and set_depth(depth).
+    bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) = nullptr;
     // Optional hotplug poll between requests. Refresh connector metadata only;
     // mode changes still go through the normal scanout allocation checks.
     void (*hw_poll_display)(FbDev* self, uint64_t now_us) = nullptr;
+    uint32_t display_poll_us = 50000; // between those polls
     // Optional driver-owned EDID bytes (128 * N), valid until the next poll.
     const uint8_t* edid_data = nullptr;
     size_t         edid_len  = 0;
+    // Optional, both: sound through the HDMI transmitter, sent to it by a driver of snd-srv (abi/hdmi_audio.h)
+    uint32_t (*hw_audio_rates)(FbDev* self) = nullptr;            // HdmiAudioSink::rates
+    bool (*hw_audio_stream)(FbDev* self, uint32_t rate) = nullptr; // 0: off
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
+    // Optional multi-CRTC hooks (nullptr = single-CRTC device using width/height/hw_set_mode/hw_set_scanout).
+    uint32_t (*hw_crtc_count)(FbDev* self) = nullptr;
+    bool (*hw_crtc_info)(FbDev* self, uint32_t crtc, CrtcState& out) = nullptr;
+    void (*hw_crtc_get_modes)(FbDev* self, uint32_t crtc, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
+    bool (*hw_crtc_get_edid)(FbDev* self, uint32_t crtc, const uint8_t*& data, size_t& len) = nullptr;
+    // width == 0 && height == 0 disables the CRTC; pitch == 0 picks the driver's default stride for width.
+    bool (*hw_crtc_set_mode)(FbDev* self, uint32_t crtc, uint32_t width, uint32_t height,
+                             uint32_t depth, uint32_t pitch, uint32_t vram_off) = nullptr;
+    bool (*hw_crtc_set_scanout)(FbDev* self, uint32_t crtc, uint32_t vram_off, uint32_t pitch, bool vsync) = nullptr;
+    bool (*hw_crtc_detect)(FbDev* self, uint32_t crtc) = nullptr;
+    // The last client left: its last DRM file closed (also at the client's exit) after its objects were released, or the
+    // last process that wrote /dev/fbN/data closed it, with no other client left. An add-on display gives the monitor
+    // back; waits for the GPU no longer than hw_set_scanout.
+    void (*hw_last_client)(FbDev* self) = nullptr;
+    // A client's first CPU access to card memory, which no other hook sees: a write of /dev/fbN/data (once per process)
+    // or a present of a buffer in system memory, such as a dumb BO (once per DRM file). An add-on display takes the
+    // monitor as at a GPU op; hw_last_client gives it back.
+    void (*hw_cpu_client)(FbDev* self) = nullptr;
     // A display-side fence. Queue a completed frame, poll the latch, then
     // retire it with hw_set_scanout on the same offset before reusing either BO.
     bool (*hw_queue_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
+    uint32_t scanout_y_align = 0; // optional direct Y-tiled scanout of display-sized colour shadows
+    bool scanout_mailbox = false; // dynamically allocated scanout buffers can also retain a replacement
     bool (*hw_scanout_pending)(FbDev* self) = nullptr;
     // Immediately latch a buffer after its nonzero hw_fence token passes.
     // Subsequent rendering may be in flight, but must leave this buffer alone.
@@ -193,11 +275,25 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
-    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range.
+    // Optional pair: the driver places BOs in VRAM itself, for hardware that renders only to fixed places. Asked before
+    // gpu-srv allocates a BO from its VRAM heap. True: the BO is at off, gpu-srv never gives the range to its heap and
+    // calls hw_bo_unplace once the GPU is done with it. False: not in VRAM, the BO gets system memory as when VRAM is full.
+    // kTexLayout: off is a key, unique among the placed textures, a multiple of BoPlace::align up to 0xfffff000; gpu-srv
+    // never addresses [off, off + bytes) and refuses such BOs everywhere but the hooks that take the texture (draws,
+    // targets, pipe_tex_write/read/copy, pipe_blit). The texture comes back cleared: reads give zeros until written.
+    bool (*hw_bo_place)(FbDev* self, const BoPlace& bo, uint64_t& off) = nullptr;
+    void (*hw_bo_unplace)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
+    uint32_t bo_place_kinds = kBoPlaceAll; // 1 << BoKind that hw_bo_place is asked for; the others come from gpu-srv's heap
+    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
+    // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
+    uint64_t (*high_take)(FbDev*, uint64_t bytes) = nullptr;
+    void (*high_give)(FbDev*, uint64_t off, uint64_t bytes) = nullptr;
     uint64_t high_start = 0, high_end = 0;
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
     bool (*high_read)(FbDev*, uint64_t off, void* dst, uint32_t bytes) = nullptr;
+    // Depth/stencil surfaces from that heap too, after hw_bo_place: the depth buffer of the MX is local buffer memory.
+    bool zs_high = false;
     // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
@@ -214,6 +310,9 @@ struct FbDev {
     uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
     uint64_t sys_reach = 0;    // set by the driver: most bytes for sys_limit, what the GPU can address of them, 0 = any
     bool pipe_tex_vram = false; // textures and targets in memory of the server cannot be drawn with: creating one fails instead
+    // Host-addressed raster driver: textures need hw_sys_take GPU mappings (may become attachments later). draw_tris driver:
+    // sampled-only textures get hw_sys_take memory before video memory (render-only cards build theirs from the CPU copy)
+    bool pipe_tex_sys = false;
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
@@ -223,77 +322,6 @@ struct FbDev {
                          uint32_t w, uint32_t h, uint32_t* dst) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
-    // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.
-    bool (*hw_clear_z16)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint16_t z16) = nullptr;
-    bool (*hw_clear_z24s8)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                           uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) = nullptr;
-    // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR0..DR15 + DWG_TRAP, optional 16-bit Z).
-    bool (*hw_draw_gouraud_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                                int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                                int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) = nullptr;
-    // Hardware 3D perspective-correct textured + Gouraud-modulated triangle rasterizer (Matrox G400 TMU + Z).
-    bool (*hw_draw_tex_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t z_vram_off, bool z_write,
-                            uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                            int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                            int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
-    // Optional hardware batched 3D WARP triangle rasterizers (Matrox G400/G450/G550 WARP + Dual-TMU).
-    bool (*hw_draw_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_dual_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                               uint32_t z_vram_off, bool z_write,
-                               uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                               const abi::GpuWarpVtx1F* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_dual_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                    uint32_t z_vram_off, bool z_write,
-                                    uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                    uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                    uint32_t tex1_flags,
-                                    const abi::GpuWarpVtx2F* verts, uint32_t tri_count) = nullptr;
-    // Optional hardware texture upload hook (used by VirtIO-GPU VirGL host textures).
-    bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                          const uint32_t* pixels) = nullptr;
-    // 16-bit texels (RGB565/ARGB4444/ARGB1555) copied unconverted, ordered with the queued draws.
-    bool (*hw_upload_tex16)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                            const uint16_t* pixels) = nullptr;
-    // Copies a 32-bit colour rect into a texture level of format tex_fmt (0 ARGB8888, 1 RGB565, 2 ARGB4444,
-    // 3 ARGB1555), ordered with the queued draws; flip_y reverses the rows. False leaves it to software.
-    bool (*hw_tex_copy)(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t dst_h, uint8_t tex_fmt,
-                        uint32_t dx, uint32_t dy, uint32_t src_off, uint32_t src_pitch_px, uint32_t src_h,
-                        uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, bool flip_y) = nullptr;
-    // Writes the 2x2 box-filtered half-size level (dw x dh) of a w x h texture level of format tex_fmt.
-    bool (*hw_tex_downsample)(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h,
-                              uint8_t tex_fmt) = nullptr;
-    // Optional 3D pipeline state (blend/scissor/alpha/fog/tex-meta) and programmable shader hooks.
-    void (*hw_set_3d_state)(FbDev* self, uint32_t state_flags,
-                            uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;
-    void (*hw_set_alpha_func)(FbDev* self, uint32_t func, uint8_t ref8) = nullptr;
-    void (*hw_set_fog)(FbDev* self, bool enabled, uint32_t rgb) = nullptr;
-    void (*hw_set_stencil)(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                           uint32_t sfail, uint32_t zfail, uint32_t zpass) = nullptr;
-    void (*hw_set_z_format)(FbDev* self, bool z24s8) = nullptr;
-    // mip_off: VRAM offsets of levels 1 .. mip_levels - 1 (at most abi::kMaxTexLevels levels)
-    void (*hw_set_tex_meta)(FbDev* self, uint32_t unit, uint8_t fmt,
-                            uint8_t mip_levels, const uint32_t* mip_off) = nullptr;
-    bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
-                             const char* tgsi, size_t len) = nullptr;
-    bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;
-    // Reserved for future full WARP / VirGL 3D command stream submission.
-    bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
     // Programmable pipeline (gpu::pipe; nullptr = gpu-srv software fallback). Memory offsets are
     // relative to `pixels` like all other hooks; gpu-srv has validated every range in the state.
     // Hardware capabilities; size/level are filled by gpu-srv. pipe_shader_create returns nullptr for a
@@ -384,6 +412,8 @@ struct FbDev {
     uint64_t (*pipe_timestamp)(FbDev* self) = nullptr;
     // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
+    // Optional: alignment of such a texture in GPU memory, a power of two; 0 (or nullptr): 4 KiB
+    uint64_t (*pipe_tex_align)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) = nullptr;
     // Optional zero-copy SHM DMA upload: returns false to fall back to pipe_tex_write().
@@ -400,16 +430,26 @@ struct FbDev {
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    // Optional: alignment of such a depth BO in GPU memory, a power of two; 0 (or nullptr): 4 KiB
+    uint64_t (*pipe_zs_align)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
     bool linear_tex = false;   // the driver takes single-sampled textures in linear rows, too (`set tile_tex 0`)
     bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
     // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
     bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;
+    // Arm a tiled flip. Poll hw_scanout_pending, then retire with color_show on the same surface.
+    bool (*color_queue)(FbDev* self, const ColorSurf& s) = nullptr;
     bool (*color_show)(FbDev* self, const ColorSurf& s, bool vsync) = nullptr;
     // The CPU's view of r, once queued work on s is done. Without keep the CPU writes all of r, its old pixels are not
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
     bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
     void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: tiles of view_tile_w bytes by view_tile_h rows, at multiples of their size, in which color_cpu_begin gives
+    // an in-place view of any rectangle (e.g. no detiling aperture); 0 for any rectangle. gpu-srv cuts the CPU's accesses
+    // to tiled colour at those edges (SwLayouts in pipe_srv.cc) when a tile holds a whole, even number of pixels of the
+    // format; other targets it cannot reach in place are staged once for all pieces. A piece refused after the first
+    // leaves the pieces before it written and the access fails, as a hardware draw lost midway.
+    uint32_t view_tile_w = 0, view_tile_h = 0;
     // Optional: pixels of r to rows of the CPU that are `pitch` apart, for large reads. False: through a view.
     bool (*color_read)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) = nullptr;
     // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove
@@ -419,13 +459,39 @@ struct FbDev {
     // textures using them as unsupported by the driver.
     bool pipe_tex_views = false;
     // Fixed-function hardware (abi::PipeLevel::kFixed) instead of pipe_draw: draws triangles the T&L layer made of a draw
-    // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. What the hardware lacks is drawn in its
-    // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
-    // sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. Textures are always in the driver's
+    // layout (pipe_tex_size 0: it cannot sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // What the hardware lacks: with fixed_exact false gpu-srv draws the triangles of that draw with the software pipe
+    // (docs/gpu-3d-interface.md), when it can address the targets and textures; else draw_tris draws it in its closest
+    // mode and reports that to mode_missing.
     // Fixed-function devices with hardware vertex processing consume the original draw.
     bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*fixed_fragment_ok)(const gpu::shader::Module&, const float (*)[4], uint32_t) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    // Optional, with draw_tris: false when draw_tris would draw st in a closest mode (a mode_missing note), with the mode
+    // as pipe_reason. Asked before a draw once the render state changed (State::gen_render).
+    bool (*fixed_exact)(FbDev* self, const gpu::pipe::State& st) = nullptr;
+    // Optional: false when draw_tris would draw this batch of st in a closest mode for its vertices (e.g. projective
+    // coordinates on two units), with the mode as pipe_reason. Asked for each batch of the states whose fixed_exact was
+    // true and set fixed_batch_check.
+    bool (*fixed_batch_exact)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    mutable bool fixed_batch_check = false;
+    // Optional, for those software draws and those of sw_layouts: level `level` of a texture or colour target in the
+    // driver's layout as the CPU reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw
+    // stays with draw_tris. A view of driver_zs depth without TexelView::codec has the words of the pipe's format.
+    bool (*cpu_tex_view)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, gpu::pipe::TexelView& out) = nullptr;
+    // Optional: rows [y, y + h) of a driver_zs depth target from the top as w words each in the driver's encoding, read
+    // into or written from words (the software draw's copy of its box); returns the encoding, null when it cannot
+    const gpu::pipe::DepthCodec* (*pipe_zs_words)(FbDev* self, const gpu::pipe::Texture& zs, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                                  uint32_t* words, bool write) = nullptr;
+    // Optional: closes the apertures cpu_tex_view opened for its views (HDP surfaces); gpu-srv calls it after each series
+    void (*cpu_views_end)(FbDev* self) = nullptr;
+    // Vintage cards only: software draws of programs beyond the hardware reach the driver's layouts as above, through
+    // cpu_tex_view, color_cpu_begin and pipe_tex_read/write. Modern drivers convert in the driver instead.
+    bool sw_layouts = false;
+    // Screen coordinates the rasterizer takes, in pixels of the target (e.g. 12.4 fixed point): tnl cuts triangles,
+    // lines and points to them, within its guard band. Points and lines whose centre lies beyond are dropped: keep a margin.
+    float tnl_coord_min = -1e30f, tnl_coord_max = 1e30f;
     // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
     // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.
     bool (*draw_begin)(FbDev* self, const gpu::pipe::State& st, bool fill, tnl::DirectSink& sink, bool& nothing, bool& failed) = nullptr;
@@ -440,6 +506,9 @@ struct FbDev {
     // Optional hardware mouse cursor hooks (64x64 ARGB8888; nullptr = built-in arrow).
     bool (*hw_cursor_set)(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) = nullptr;
     bool (*hw_cursor_move)(FbDev* self, int32_t x, int32_t y, bool visible) = nullptr;
+    bool (*rgb_to_yuv)(FbDev*, uint64_t src, uint64_t dst, const gpu::video::Conversion&) = nullptr;
+    gpu::video::Decoder* video = nullptr;
+    gpu::video::Encoder* encoder = nullptr;
 };
 
 // Declines a pipe operation with the reason gpu-srv reports (FbDev::pipe_reason); returns false.
@@ -448,6 +517,24 @@ inline bool pipe_decline(const FbDev& b, const char* why, uint32_t val = FbDev::
     return false;
 }
 template <typename E> constexpr uint32_t pipe_ev(E e) { return static_cast<uint32_t>(e); }
+
+// FbDev::fixed_exact of a driver: its state translation `translate` run with the notes to mode_missing taken, false
+// with the first as pipe_reason. The translation must not touch the hardware. `kept`, null-terminated: closest modes
+// of common paths the driver keeps for speed, documented as deviations.
+template <typename F> bool fixed_exact_by_notes(FbDev& b, F&& translate, const char* const* kept = nullptr) {
+    static const char* first;
+    static const char* const* keep;
+    first = nullptr, keep = kept;
+    void (*const missing)(const FbDev*, const char*) = b.mode_missing;
+    b.mode_missing = [](const FbDev*, const char* mode) {
+        for (const char* const* k = keep; k && *k; ++k)
+            if (!__builtin_strcmp(*k, mode)) return;
+        first = first ? first : mode;
+    };
+    translate();
+    b.mode_missing = missing;
+    return first ? pipe_decline(b, first) : true;
+}
 
 // Marks an operation the driver completes on the CPU, with the reason gpu-srv reports
 inline void pipe_cpu_done(const FbDev& b, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
@@ -458,22 +545,70 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_pdm_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_valkyrie_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_next_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_x68k_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_samsung_magic2_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sgi_crime(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_nvidia_tegra(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_ingenic_lcdc(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+[[gnu::weak]] FbDev* probe_apple_dcp(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+[[gnu::weak]] FbDev* probe_apple_agx(abi::IoRing& ring, const abi::PlatformDevInfo& dev, FbDev* display = nullptr);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_s3_savage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_s3_virge_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_nv1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_powervr_kyro_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_via_unichrome_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_ati_rage128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_intel_i810_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_intel_i740_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_curie_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool intel_gen6_claims(uint16_t device); // device IDs probe_intel_gen6_pci takes
+FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool intel_gen8_claims(uint16_t device); // device IDs probe_intel_gen8_pci takes
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool intel_xe_claims(uint16_t device); // device IDs probe_intel_xe_pci takes
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_vmware_svga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_smi_lynx3d_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+// The devices of g_probe_scope
 FbDev* probe_fb(abi::IoRing& ring);
 
 } // namespace fb

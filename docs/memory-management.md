@@ -44,6 +44,13 @@ the device can reach, of any size; `kShmDma` makes a contiguous one of at most
 `kDmaAllocMaxPages`. `kDmaAlloc` with `kDmaShmPages` pins an object and returns
 the addresses of a range in one call. Both need the rights of a driver.
 
+A `kShmLazy` object, for the memory of a virtual machine, begins without pages.
+A page comes with the first access of the process (`fault_shm_page`), of the
+kernel for it, or of a guest (`vm_fill`): with its whole block of 2 MiB if none
+of the block is there yet and an aligned one is free (`Pmm::alloc_aligned`),
+else alone. `kAdvise` with `kAdvDontNeed` takes pages out of the process and
+of all guests and frees them, unless others use the object. Devices cannot pin it.
+
 Storage grows on demand from the PMM and is returned by `VmMap::release()`
 when the process exits or is killed: the scheduler releases the address space,
 pages, SHM references, PCI bindings and IRQs of an exited process that no CPU
@@ -138,10 +145,14 @@ buffers.
 
 libc `mmap()` maps private anonymous memory with `kMapLazy` (demand-zero)
 and `MAP_SHARED` anonymous memory with `kMapShared` (eager, survives fork
-without CoW). Like BSS, the stack and every other `kMapLazy` user, a lazy
-mapping is not charged against free memory when it is created. Running out
-of memory surfaces at the first touch (the task is killed), not as
-`MAP_FAILED`.
+without CoW). The heap of libc grows with `kMapLazy` too, and `calloc()` of
+128 KiB or more asks for absent pages (`kAdvDontNeed`) instead of writing
+zeroes. Like BSS and the stack, a lazy mapping is not charged against free
+memory when it is created: the kernel overcommits. Running out of memory
+surfaces at the first touch, not as `MAP_FAILED` or a null pointer, and ends
+the process that touches, with SIGKILL and `no free page: killing task` in the
+log. That is so as well when the kernel touches for it, as `read()` does for a
+new buffer (`fault_user_range`). No other process is chosen.
 
 Requests that can return an error (eager `kMap`, SHM, DMA) therefore leave the
 last pages alone: `Pmm::can_spare()` keeps 1/16 of the memory, 16 MiB at most,
@@ -150,8 +161,101 @@ the last free page and the program was killed at its next stack or BSS page.
 Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
 may use the margin (`may_take()`), so that a shell still opens files, starts
 programs and ends the one that took the memory.
-This is a margin, not accounting: a program that touches more lazy memory than
-the margin for the first time can still be killed.
+First touches stop at half of the margin (`Pmm::can_touch()`) unless a server
+or a process below 1 MiB makes them: so the program that uses up the memory is
+the one that ends, not a server that needs its next page then. With swap space
+the program waits instead while a page goes out. Below the emergency reserve,
+when swapping has nothing to free (pages shared after a fork are not swapped
+out), the faulting program ends ("no free page"). A fault whose page,
+or page table, cannot be allocated waits as well; once swap is full, or the
+area is gone, nothing waits and the program ends. A swap-in without a free page
+waits for the swap-out that runs. If none runs, the slot and its data stay:
+the task waits for a swap-out or 10 ms (`swap_wait_page_memory()`) and reads
+the page again, a call is made again. A page is lost only by a read error or
+a wrong hash. After `g_swap_wait_ms` (30 s) without a page the program ends
+("no free page"), also in a call, before the call has any effect. A call does
+not fail with `kErrNoMem` there: libc maps that by call, to `EMFILE` (open,
+pipe2, dup), `ENOSPC` (mkdir), `EAGAIN` (fork), `ENOBUFS` (sockets), `ENOLCK`
+(fcntl locks), so a page that cannot come in would read as another error.
+`tests/oomtest.cc` checks this, with and without swap. It is a margin, not
+accounting.
+
+The kernel has no floor of its own beneath the margin yet: allocations of the
+kernel and those for programs take the same last pages. A first attempt, a
+quarter of the margin that only servers, `no_swap` processes and the swap path
+may take, did not hold under 64 small processes and a full area:
+- an allocation failed at 149 free pages, above that floor of 108: the spared
+  pages below 16 MiB for ISA DMA count as free, so `free_pages()` is the wrong
+  measure for a floor;
+- kernel allocations made for a program (kernel stack and structures of a
+  fork, `kKernel`) are not under it, and they are what took the pages;
+- a rivr shell that gets `kErrNoMem` ends ("std.string: out of memory"), so
+  who may take the floor decides whether the console survives.
+A floor needs a measure of usable free pages, accounting of kernel allocations
+by the program they are for, and a rule for who may take it.
+
+**Calls and swapping.** The kernel holds its lock in a copy from or to a
+program and cannot wait for the disk there. `swap_await_operands()` brings in
+the pages of a call before it starts, or makes room for new ones: the task
+waits with the call still in its ring and makes it again (`kSigReturn` never
+waits). Exact are the buffer (`addr`, `len`) and the arguments of a spawn; any
+other operand may be the address of a structure or a path, so a swapped-out
+page it points to comes in as well. Until the next call these pages and the
+ring are not swapped out. A copy that still finds a page missing, through a
+pointer in a structure, fails the call and `swap_repeat_call()` repeats it. If
+the page cannot be read, the call ends with `kErrIo`. While there is swap space
+one `read()` or `write()` moves at most 256 KiB, and `fork()`, `exec()`,
+`pipe()` and `socketpair()` wait for pages instead of failing.
+`tests/swaptest.cc` checks this; it needs a machine with little memory
+(56 MiB) to swap at all.
+
+**Swap areas.** As in Linux, the first page of an area is never written: slot
+n is page n, so a mkswap header, or the boot sector of a partition, stays. At
+swapon the kernel reads the first page and the one with the btrfs superblock
+(64 KiB) and refuses with `kErrExists` an area that holds a file system, an
+encrypted volume or a partition table and no swap header (`include/fs/volume.h`,
+the detectors of the mkfs tools); the swapon tool names what it found.
+A block device has to be opened with `kOpenExclusive`, so no mount or mkfs
+claims it beside swap; plain opens (`dd`) still can write there. So the kernel
+keeps a keyed hash of each slot as it went out (SipHash-2-4 with a random key
+per swapon, 8 bytes per page) and checks it at every swap-in: a slot that
+another writer or the disk changed is not loaded, its page is lost, the owner
+faults ("swapped-out page lost: killing task") and the log names the slot. The
+hash takes about 1 µs per 4 KiB page, a swap-in through blk-srv about 450 µs.
+Nothing that swapping itself depends on waits for a swapped-out page: init,
+servers and drivers (`kSpawnServer`), programs spawned with `kSpawnNoSwap` (by
+kCapSuper) and their forks are marked `no_swap` at spawn; an `exec()` keeps
+it for servers only, so what a `kSpawnNoSwap` shell runs swaps. The victim
+selection skips them, the backing server and every task with kCapServer, which
+serving a path needs (users have only kCapSpawn and kCapBind). `/proc/<pid>/status`
+shows `swapped=` (pages in swap) and `noswap`.
+
+**When the server of an area ends.** An area on a block device with a swap
+header stays when its blk-srv ends: it is detached (`/proc/swaps` State),
+keeps its pages and slots, and swap-outs pause. The kernel writes swap pages
+with `kIpcFlagWriteThrough`, so blk-srv answers only once a page went to the
+drive, past its own cache (any client may set the flag, it only costs speed);
+the one write without an
+answer stays in the kernel's buffer. After a restart init finds the area
+detached and hands the device over with `kSwapReattach` (an exclusive writable
+descriptor). The kernel reads the first page: another UUID or size refuses the
+server and the area stays detached; otherwise the unanswered page is written
+again before any page-in of its slot, then swapping goes on. A page-in waits
+for a successor up to `swapon -w <ms>` (`kSwapWait`, default 30 s, 0.1 s to
+1 h); then the call fails with `kErrIo` or the task faults. A server that ends
+during the reattach leaves the area detached. Every state change and timeout
+is logged. Swapfiles and areas without a header end with their server as
+before; their entries are lost, and each swap entry carries the generation of
+its area, so an old entry never resolves against a new swapon of the same
+device. Pages are lost only there: an area on a file or without a header, a
+swapoff of a detached area, or an expired wait.
+
+`scripts/test-swap.py`, part of `scripts/test.sh x86_64`, runs `swaptest` and
+`oomtest` on a 64 MiB machine with a mkswap area, a raw area and an ext2
+volume, starts programs while `swaptest <dev> hold <s>` keeps memory full, ends
+blk-srv under pressure (twice in a row, with another UUID or size in the
+header, with a 2 s wait, on the raw area followed by a new swapon) and last
+overwrites slots while pages are out (`swaptest <dev> lose`).
 
 ## Physical memory (`kern::Pmm`)
 
@@ -166,6 +270,18 @@ the margin for the first time can still be killed.
 - Two zones, below and above 4 GiB, each with one search hint per allocation
   size. Pages above 4 GiB are used first, and the last quarter of the low
   memory is kept for devices that need 32-bit addresses.
+- A reserve below `BootInfo::isa_dma_end` (and below `dma_limit`, where a platform sets one): its pages are handed out
+  only to requests that name an address limit, and a request whose limit is above the reserve takes them only when
+  nothing else is free. On x86 and x86_64 the reserve is the conventional memory from 64 KiB to the end of the free range
+  below 640 KiB (0x10000 – 0x9f000 in QEMU). It is the only RAM below 16 MiB when the kernel image, which a boot loader
+  places at 1 MiB, is larger than 15 MiB, and `kDmaAlloc` with `kDmaIsa` (below 16 MiB, inside one 64 KiB page, for the
+  8237) gets its buffers there. The memory joins the map after the loader's tables have been read, as they can be in it.
+  On x86_64 the free pages from 4 KiB to 64 KiB join the reserve too, once the other CPUs run: their start code and
+  mailbox are at 0x8000 (`BootInfo::held_ram`; there is no CPU hotplug or S3 resume that needs it again; a CPU that did
+  not come up keeps them taken). Page 0 (IVT, BDA), the EBDA and all that E820 or UEFI does not call free stay unused.
+  The boot log tells it once: `[kern] memory: +60 KiB after the CPUs started`. Linux leaves the whole first MiB alone
+  since f1d4d47c5851 ("x86/setup: Always reserve the first 1M of RAM"), as some firmware writes there; for such a
+  machine the boot option `lowmem=off` keeps these pages unused.
 - The firmware's memory map (`hal::MemMap`) has no maximum number of entries.
 - Startup takes 146 ms for 1 TiB and 223 ms for 2 TiB (host test). One page
   takes about 20 ns, 8 pages between holes about 1.1 us.
@@ -178,12 +294,34 @@ the margin for the first time can still be killed.
   unmapped. Because VA is now reused, a process's page tables stop growing
   once its working layout is established, and they are bounded by its window
   (x86: 2.75 GiB window -> at most 704 PT pages).
+- TLB shootdown: `tlb_shootdown_broadcast()` reaches the CPUs that run an address space; the others flush it when they
+  load it again (PCID generations on x86_64). `tlb_shootdown_all()`, for kernel mappings that went away or lost rights,
+  reaches every online CPU, idle ones too, and waits for each: they drop global entries as well
+  (`HalOps::tlb_flush_global_cpu`; x86_64: INVPCID type 2 or a toggle of CR4.PGE). A kernel built with `SELFTEST=1` checks it with the boot option `tlbtest`:
+  a global kernel page that every CPU has read must fault on every CPU after the unmap (`scripts/test.sh x86_64`, TCG).
+- W^X for kernel memory on x86_64: the HAL turns on EFER.NXE where the CPU has it. Before the kernel tables are
+  loaded, every leaf of the identity map gets NX, and with it the direct map, which shares those tables. The direct
+  map above 64 GiB, map_mmio and the early framebuffer get NX too. The image's own pages follow its PE section table:
+  UEFI loads the headers, and `mk_bzimage64.py` puts a copy at 0x100 of the bzImage payload with its offset at 0x3C. Code sections are read-only and
+  executable. The header and the sections without write access (.rdata, .rodata, .reloc) are read-only. Large pages
+  across section ends are split down to 4 KiB. `release_packed_modules` (EFI) makes the zstd module frames writable
+  again before they go to the PMM. The image's alias in the direct map shares these entries, so it has the same
+  rights; nxtest stores through it. Without a section table the HAL warns
+  (`[hal] nx: WARNING: ... kernel memory unprotected`) and drops every NX bit; nxtest then fails.
+  - The AP start code at 0x8000 is executable from the first `cpu_start` until `HalOps::cpus_started`. That hook
+    makes it NX and runs `tlb_shootdown_all()`, before pages 1..15 go to the PMM.
+  - `kexec` makes the page of its copied trampoline executable on the boot CPU right before the jump.
+  - The boot log shows `[hal] nx: kernel code <start>..<end>, header and <n> data sections read-only, the rest not
+    executable`.
+  - `SELFTEST=1` with `nxtest` checks every CPU: a fresh RAM page and the held start code pages, each holding a
+    `ret`, must not execute, and stores into the HAL's code and read-only data must fault.
 
 ### Memory of the UEFI firmware (x86_64)
 
-The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges.
-With the boot option `efi=take` it also gets those of the boot services (43 MiB with OVMF, at every RAM size), in
-`take_boot_services_memory()`. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
+The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges
+and those of the boot services (43 to 61 MiB with OVMF, at every RAM size), in `take_boot_services_memory()`, as UEFI
+allows after `ExitBootServices()`. krnl calls no runtime services, so no firmware code runs that could still use them.
+The boot option `efi=keep` leaves them alone, for firmware that turns out to need it. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
 there. By then the kernel runs on its own ones, and an INIT has taken the other CPUs out of that loop. Before that,
 page tables come from free ranges only. Never taken are the first MiB, ranges that hold an ACPI table or the
 framebuffer, and the memory of the loader and the runtime services.
@@ -199,14 +337,53 @@ are and whether they are on takes AML to tell, which runs much later, so the nam
 machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is not on the PCI bus. The log then says
 `[efi] boot services memory left alone, may not be able to stop INTL9C60`. A MacBook Air 2011 names none.
 
-GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
+GRUB passes the option on: `chainloader /BOOTX64.EFI efi=keep`.
+
+OVMF holds `BOOTX64.EFI` about three times while it loads it (the blob from fw_cfg, the file buffer and the image).
+With 34 MiB of embedded modules the image did not load below 176 MiB of RAM ("Out of Resources"). Boot modules of
+512 KiB and more (gpu-srv, the GL demos, net-srv, blk-srv) are therefore zstd frames in `BOOTX64.EFI`, 16 MiB in all, and
+`unpack_boot_modules()` unpacks them into loader memory before the boot services end. `krnl.bzImage` keeps them as they are.
+A frame without a content size, or one that does not unpack, drops its module with a message on the firmware console.
+The unpacked modules stay for the life of the system, like the image: every spawn and every page fault of a program
+started from `/boot` reads them again (init restarts servers, the shell starts tools). Freeing them after the first spawn
+would take a copy of each into the page cache or on disk. The compressed frames inside the image, about 10 MiB, are
+freed once unpacked: their whole pages go to the page allocator (`release_packed_modules()`), once for modules with
+several names (su and passwd). Nothing may read the frames after that, only their addresses.
+On q35 with 128 MiB the kernel gets 89 MiB, 33 MiB with `efi=keep`.
+
+A kexec passes on the RAM the kernel was started with (`remember_efi_ram()`, `remember_ram()`): free and boot-services
+ranges, the PE image and the unpacked modules. With 256 MiB the usable memory went 220440, 219640, 219216 KiB in two
+cycles (`scripts/test-kexec.py --ovmf`). That is no leak: the first kexec drops the RAM below 1 MiB (476 KiB,
+`remember_ram()` starts at 1 MiB) and 56 KiB of handover data, and the bzImage needs 0.8 MiB more than the EFI image
+and its unpacked modules. Each bzImage boot after that keeps its image up to the next MiB (`kern_end` in
+`bzimage_main()`), so up to 1 MiB depends on where the previous kernel put it: 492 KiB between cycles two and three.
+
+### Memory of the Open Firmware (sparc64 sun4u)
+
+`hal/sparc64/sun4u/hal.cc` takes RAM from the `available` property of `/memory` in the flattened tree
+(`hal::fdt::discover_available_memory`), without physical page 0, the kernel image and the tree. The kernel reaches
+all RAM at `kDirectBase` (0xfffff80000000000, above the VA hole) + PA: the DTLB miss handler in `trap.S` maps it, so
+RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts from QEMU 11.1.4 and its OpenBIOS:
+
+- QEMU loads the kernel ELF at its physical address, at most up to the end of RAM (`hw/sparc64/sun4u.c:172`
+  `load_elf`); OpenBIOS maps it at VA 0x40000000 too (`roms/openbios/arch/sparc64/openbios.c:568`), but does not claim
+  it: `OFMEM_FILL_RANGE` is off (`libopenbios/ofmem_common.c:28`), so `available` includes the image.
+- OpenBIOS runs from ROM and keeps its data and heap at the top of RAM (`arch/sparc64/entry.S:135-160`), claimed, so
+  outside `available` (1.5 MiB with 128 MiB, the tree included).
+- Client `claim` with an alignment takes memory from the top of RAM, mapped at VA = PA
+  (`libopenbios/ofmem_common.c:634-638`). The tree goes there, in a buffer doubled until it fits, as on ppc32 mac99.
+  A range released or mapped over is demapped page by page, which also drops locked 4 MiB entries over it
+  (`ofmem_common.c:713`, `target/sparc/ldst_helper.c:186`): nothing is claimed next to the kernel.
+- Each TLB of the UltraSPARC IIi has 64 entries (`target/sparc/cpu.h:498`); the lock bit keeps an entry from
+  replacement, except entry 63 when all are locked (`target/sparc/ldst_helper.c:231-299`). OpenBIOS leaves 2 ITLB and
+  5 DTLB entries locked; `start.S` locks one 4 MiB entry per 4 MiB of kernel image in both.
 
 ## Remaining limits
 
 | Limit | Where | Effect |
 |---|---|---|
 | task slots: usable RAM / 128 KiB, 64 to 4194303 | `kern/main.cc` `init_limits()` | process and thread count |
-| user window 1 GiB on x86_64, aarch64, riscv64 | each `hal.cc` | `user_vsize`: one process cannot use more, whatever the RAM |
+| user window 256 GiB on x86_64 and aarch64, 128 GiB on riscv64, 4 GiB on alpha and ia64, 1 GiB on ppc64 and sparc64 | each `hal.cc` | `user_vsize`: one process cannot map more, whatever the RAM |
 | user window 4 MiB on mips64 | each `hal.cc` | `user_vsize` |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
@@ -214,7 +391,10 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 | SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
 | persistent server SHM caches | `usr::ShmVaMap` users | objects of ended clients stay pinned until other clients come (gpu-srv: until the client exits) |
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
+| kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
+| no kernel floor beneath the margin | `kern::Pmm` | under many small processes kernel allocations and programs take the same last pages (see Page faults) |
+| sparc64 kernel image: 40 locked 4 MiB TLB entries (160 MiB from 0x400000) | `hal/sparc64/sun4u/linker.ld` | 64 entries, up to 8 for OpenBIOS, 16 kept unlocked; the link fails beyond. The embedded programs in `.rodata` count, but need no locked entry |
 
 ## Target design
 
@@ -229,17 +409,14 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 3. **Range unmap in the HAL** (`aspace_unmap_range`) that skips absent
    page-table levels and frees empty PT pages, instead of one
    `aspace_query_page` per page.
-4. **Commit accounting** for lazy private writable mappings, so a
-   demand-zero `mmap` can fail with `ENOMEM` up front instead of the task
-   being killed on first touch (policy decision: strict or overcommit).
-5. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
+4. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
    for contiguous requests once DMA and metadata pressure grows. Kernel
    metadata arrays should not need physically contiguous memory: a
    page-vector or a small slab for `Vma`/`ShmObject`-sized records.
-6. **SHM mappings in the VA index**: keep mapped SHM ranges sorted by VA (or
+5. **SHM mappings in the VA index**: keep mapped SHM ranges sorted by VA (or
    as a VMA kind), so the free-range search skips them by bisection instead
    of a linear scan over the process's SHM references.
-7. **Server cache eviction**: release cached client SHM mappings when the
+6. **Server cache eviction**: release cached client SHM mappings when the
    client closes or exits (as gpu-srv does by pid), so long-running servers
    do not pin every object a client ever passed.
 

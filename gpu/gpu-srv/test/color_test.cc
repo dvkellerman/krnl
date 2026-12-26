@@ -190,9 +190,15 @@ P::Rect g_stage_r;
 bool g_open, g_lose_in_read;
 constexpr size_t kMargin = 64;
 
-bool card_begin(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+uint32_t g_cut_views; // views within one tile of FbDev::view_tile_w
+bool card_begin(fb::FbDev* d, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
     known(s, "color_cpu_begin"), check(!g_open, "a second view");
     check(r.w && r.h && r.x + r.w <= s.width && r.y + r.h <= s.height, "the rectangle of a view: %u %u %u %u", r.x, r.y, r.w, r.h);
+    const uint32_t pb = pixel_bytes(s.fmt), tw = d->view_tile_w, th = d->view_tile_h;
+    if (tw && !(tw % pb) && !(tw / pb & 1)) { // gpu-srv cuts its views at the tiles of formats with whole, even tiles
+        const bool one = r.x * pb / tw == ((r.x + r.w) * pb - 1) / tw && r.y / th == (r.y + r.h - 1) / th;
+        g_cut_views += one, check(one, "a view across tiles of %u bytes by %u rows: %u %u %u %u", tw, th, r.x, r.y, r.w, r.h);
+    }
     if (declines(kView) || (keep && g_card.hw_lost)) return false;
     const uint32_t b = pixel_bytes(s.fmt), row = r.w * b;
     g_open = true, g_stage_r = r, g_stage_pitch = (row + 4 * kMargin) & ~63u, ++g_views;
@@ -349,6 +355,19 @@ void geometry_versions() {
     check(next && next != initial && next != changed, "allocation does not recycle geometry version");
     c.leave();
     g_card.pipe_draw = draw;
+}
+
+// Fixed-function drivers (draw_tris) take the layout as well; without a way to draw neither does
+void fixed_layout() {
+    const auto draw = g_card.pipe_draw;
+    g_card.pipe_draw = nullptr;
+    Client c{62};
+    const uint32_t none = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+    g_card.draw_tris = [](fb::FbDev*, const P::State&, const fb::tnl::Batch&) { return true; };
+    const uint32_t fixed = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+    check(!bo(none).color.tiling && bo(fixed).color.tiling == kX && bo(fixed).color.shows, "tiled buffers of a fixed-function driver");
+    c.leave();
+    g_card.draw_tris = nullptr, g_card.pipe_draw = draw;
 }
 
 fb::ColorSurf surf(const GemBo& b) {
@@ -919,14 +938,20 @@ void parts() {
 
 // DE2 accepts the address immediately and acknowledges it at the next
 // frame boundary. No GPU timeline is available for this kind of fence.
-void display_fence() {
+void display_fence(bool tiled) {
     Client c(47);
-    const uint32_t first = c.make(kW, kH, abi::kGemFlagVram);
-    const uint32_t second = c.make(kW, kH, abi::kGemFlagVram);
-    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram);
+    const uint32_t use = tiled ? abi::kTexUseTarget | abi::kTexUseScanout : 0;
+    g_card.scanout_mailbox = true;
+    const uint32_t first = c.make(kW, kH, abi::kGemFlagVram, use);
+    const uint32_t second = c.make(kW, kH, abi::kGemFlagVram, use);
+    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram, use);
     paint(first, 1), paint(second, 2), paint(third, 3);
     static uint32_t queued = 0;
-    g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
+    if (tiled) g_card.color_queue = [](fb::FbDev*, const fb::ColorSurf& s) {
+        queued = s.vram_off;
+        return s.shows;
+    };
+    else g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
         queued = off;
         return true;
     };
@@ -938,12 +963,17 @@ void display_fence() {
     check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, abi::kPageFlipFlagVsync}) >= 0 &&
           g_buffered == before + 1 && screen_is(2), "vsync bypasses queue");
     constexpr uint32_t kMailbox = abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox;
+    const auto dropped = g_dropped;
     check(c.submit(GpuCmdOp::kPresent, {first, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox arm first");
     check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox queue second");
     check(c.submit(GpuCmdOp::kPresent, {third, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox replace second");
+    check(queued == bo(first).vram_off && g_dropped == dropped + 1, "only the waiting frame is replaced");
     c.status(); // drain armed first + latest mailbox third
     check(queued == bo(third).vram_off && screen_is(3), "mailbox retired latest frame");
+    check(g_scanout_pitch == (tiled ? bo(third).color.pitch : 0), "mailbox keeps the displayed pitch");
     c.leave();
+    g_card.color_queue = nullptr;
+    g_card.scanout_mailbox = false;
     g_card.hw_queue_scanout = nullptr;
     g_card.hw_scanout_pending = nullptr;
 }
@@ -1006,19 +1036,42 @@ void stencil_image() {
     g_card.pipe_caps = caps, c.leave();
 }
 
+// kPipeFeatTexView follows FbDev::pipe_tex_views, whatever the driver's caps say
+void tex_view_caps() {
+    Client c{61};
+    const auto caps = [&] {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kPipeCaps), r.cs_shm_id = c.shm, r.cs_shm_off = 4096;
+        check(c.call(r) >= 0, "pipe caps");
+        abi::PipeCaps k;
+        return memcpy(&k, c.mem() + 4096, sizeof(k)), k;
+    };
+    const auto hook = g_card.pipe_caps;
+    g_card.pipe_tex_views = false;
+    check(!(caps().features & abi::kPipeFeatTexView), "no view bit without pipe_tex_views");
+    g_card.pipe_caps = [](fb::FbDev*, abi::PipeCaps& k) { gpu::sw::sw_pipe_caps(k), k.features |= abi::kPipeFeatTexView; };
+    check(!(caps().features & abi::kPipeFeatTexView), "a driver's own view bit is not taken");
+    g_card.pipe_tex_views = true;
+    check(caps().features & abi::kPipeFeatTexView, "the view bit of pipe_tex_views");
+    g_card.pipe_tex_views = false, g_card.pipe_caps = hook, c.leave();
+}
+
 int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
     display();
     geometry_versions();
-    display_fence();
-    g_tile_scanout = true, parts();
-    paths(), stencil_image(), lost();
+    display_fence(false);
+    g_tile_scanout = true, display_fence(true), parts(), fixed_layout();
+    paths(), stencil_image(), tex_view_caps(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
     g_card.pipe_tex_linear = true, full_pool();
     g_pairs_sys = true, commands(26), g_pairs_sys = false;
     pages_back("commands"), check(g_sys_takes > 80, "only %u times system pages", g_sys_takes);
+    // views within tiles of 128 bytes by 32 rows (FbDev::view_tile_w), after full_pool that wants all of video memory
+    g_card.view_tile_w = 128, g_card.view_tile_h = 32, g_card.pipe_tex_linear = true, commands(13);
+    g_card.view_tile_w = g_card.view_tile_h = 0, check(g_cut_views > 0, "views within a tile: %u", g_cut_views);
     check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views && g_reads, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
     printf("color_test: %d checks, %d failed; %u fills, %u copies, %u mono, %u draws, %u blits, %u views, %u reads\n", g_pass + g_fail, g_fail, g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views, g_reads);
     fflush(stdout);

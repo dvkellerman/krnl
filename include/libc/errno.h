@@ -45,9 +45,11 @@ int* __errno_location(void) __attribute__((const)); // of the calling thread
 #define ERANGE       34
 #define EDEADLK      35
 #define ENAMETOOLONG 36
+#define ENOLCK       37
 #define ENOSYS       38
 #define ENOTEMPTY    39
 #define EOVERFLOW    75
+#define EILSEQ       84
 #define EMSGSIZE     90
 #define EOPNOTSUPP   95
 #define ENOTSUP      EOPNOTSUPP
@@ -61,6 +63,7 @@ int* __errno_location(void) __attribute__((const)); // of the calling thread
 #define EISCONN      106
 #define ENOTCONN     107
 #define ETIMEDOUT    110
+#define ENOMEDIUM    123
 #define ECONNREFUSED 111
 #define EHOSTUNREACH 113
 #define EINPROGRESS  115

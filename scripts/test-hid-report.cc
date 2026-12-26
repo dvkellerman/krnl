@@ -6,6 +6,9 @@
 // every truncation and random changes of them, and feeds random reports (build with -fsanitize=address,undefined).
 
 #include "core/hid_input.h"
+#include "hid-srv/display_idle.h"
+#include "../kern/console_panel.h"
+#include "drivers/gameport/probe.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -42,6 +45,67 @@ void expect(const char* what, const std::string& got, const std::string& want) {
     const bool ok = got == want;
     g_failed += !ok;
     std::cout << (ok ? "ok   " : "FAIL ") << what << (ok ? "" : ": got \"" + got + "\", want \"" + want + "\"") << "\n";
+}
+
+void display_idle() {
+    using Type = abi::InputEvType;
+    auto check = [](const char* name, bool ok) { expect(name, ok ? "yes" : "no", "yes"); };
+    for (uint32_t initial : {0xabcd0007u, 0x67u}) {
+        uint32_t edp = 0x82000002, control = initial;
+        kern_int::ConsolePanel panel{&edp, &control};
+        hid::DisplayIdle idle;
+        auto set = [&](bool dark) { return dark ? panel.blank(13) : panel.wake(); };
+        auto event = [&](Type type, int value) { idle.input({static_cast<uint16_t>(type), 0, value, 0, 0, 0}); };
+        const uint64_t base = 0xffffffffull - 100;
+        check("idle: 10 minutes", idle.update(base, set) == 600000);
+        event(Type::kSync, 0);
+        event(Type::kRel, 0);
+        check("idle: no spurious activity", idle.update(base + 599999, set) == 1 && control == initial);
+        check("idle: backlight only", !idle.update(base + 600000, set) && control == (initial & ~4u));
+        check("idle: stays off", !idle.update(base + 700000, set) && idle.dark);
+        event(Type::kKey, 1);
+        check("idle: key wake", idle.update(base + 700001, set) == 600000 && control == initial);
+        check("idle: configure", idle.configure("3\n", 2) && idle.update(0, set) == 3000);
+        check("idle: invalid input", !idle.configure("86401", 5) && !idle.configure("-1", 2) &&
+              !idle.configure("\n", 1) && !idle.configure("1x", 2) && idle.seconds == 3);
+        for (auto type : {Type::kRel, Type::kAbs, Type::kBtn}) {
+            event(type, 1);
+            check("idle: restart", idle.update(2000, set) == 3000 && idle.update(4000, set) == 1000);
+            idle.update(5000, set);
+            event(type, 1);
+            check("idle: pointer wake", idle.update(5100, set) == 3000 && control == initial);
+        }
+        idle.update(8100, set);
+        event(Type::kKey, 0);
+        check("idle: retry failed wake", idle.update(8200, [](bool) { return false; }) == 100 && idle.dark);
+        check("idle: retry succeeds", idle.update(8300, set) == 3000 && !idle.dark);
+        idle.update(11300, set);
+        check("idle: disable wakes", idle.configure("0", 1) && !idle.update(11400, set) && control == initial);
+        check("idle: disabled", !idle.update(9999999, set) && control == initial);
+        check("idle: owner exit", panel.blank(13) && panel.owner == 13 && panel.wake() && !panel.owner && control == initial);
+        check("idle: takeover wakes", panel.blank(13) && (panel.takeover(), !panel.owner && control == initial));
+        check("idle: takeover clears stale owner if panel off",
+              panel.blank(13) && ((control &= ~1u), panel.takeover(), !panel.owner && !(control & 4)));
+        control = initial;
+        control &= ~4u;
+        check("idle: leave pre-existing darkness alone", !panel.blank(13) && panel.wake() && !(control & 4));
+        control = initial;
+        edp = 0;
+        check("idle: no eDP", !panel.blank(13) && control == initial);
+    }
+}
+
+void gameport() {
+    const auto probe = [](const Bytes& samples) {
+        size_t i = 0;
+        return hid::gameport_discharge([&] { return i < samples.size() ? samples[i++] : samples.back(); }) ? "yes" : "no";
+    };
+    expect("gameport stuck low", probe({0x00}), "no");
+    expect("gameport floating", probe({0xff}), "no");
+    expect("gameport static axes", probe({0xf3}), "no");
+    expect("gameport buttons only", probe({0xff, 0x0f}), "no");
+    expect("gameport single axis", probe({0xf8, 0xf8, 0xf0}), "yes");
+    expect("gameport partial discharge", probe({0xff, 0xff, 0xfd}), "yes");
 }
 
 struct Device {
@@ -103,6 +167,10 @@ void mouse() {
               0x81, 1, 0x09, 0x30, 0x09, 0x31, 0x05, 1, 0x16, 1, 0xF8, 0x26, 0xFF, 7, 0x75, 12, 0x95, 2, 0x81, 6, 0x09, 0x38, 0x15, 0x81,
               0x25, 0x7F, 0x75, 8, 0x95, 1, 0x81, 6, 0x05, 0x0C, 0x0A, 0x38, 2, 0x81, 6, 0xC0, 0xC0});
     expect("mouse found", d.ok && d.in.pointer() && !d.in.keyboard() ? "yes" : "no", "yes");
+    expect("pointer only", d.in.pointer_only() ? "yes" : "no", "yes");
+    Device mixed({0x05, 1, 0x09, 2, 0xA1, 1, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 2, 0x81, 6,
+                  0x05, 0x0c, 0x09, 0xe9, 0x95, 1, 0x81, 2, 0xc0});
+    expect("pointer with volume key", mixed.ok && mixed.in.pointer() && !mixed.in.pointer_only() ? "yes" : "no", "yes");
     expect("12-bit motion", d.send({1, 0xFE, 0x0F, 0x80, 0, 0}), "rel0=-2 rel1=-2048 btn0=1");
     expect("wheel, tilt, side button", d.send({0x11, 0, 0, 0, 0xFF, 1}), "rel2=-1 rel3=1 btn4=1");
     expect("mouse gone", d.release(), "btn0=0 btn4=0");
@@ -148,6 +216,29 @@ void touch() {
     expect("all lifted", two(finger(false, 1, 500, 500), none, 1), "");
     expect("next touch", two(finger(true, 5, 500, 0), none, 1), "abs0=32767 btn0=1");
     expect("finger vanishes", two(finger(true, 6, 0, 0), none, 1), "btn0=0");
+}
+
+void hybrid_touchpad() {
+    // One contact per packet, with scan time and contact count as on the ALPS 044e:120a.
+    Device d({0x05, 0x0D, 0x09, 5, 0xA1, 1, 0x85, 8, 0x09, 0x22, 0xA1, 2,
+              0x15, 0, 0x25, 1, 0x09, 0x47, 0x09, 0x42, 0x95, 2, 0x75, 1, 0x81, 2,
+              0x95, 1, 0x75, 3, 0x25, 5, 0x09, 0x51, 0x81, 2, 0x81, 3,
+              0x05, 1, 0x26, 0xE8, 3, 0x75, 16, 0x09, 0x30, 0x81, 2, 0x09, 0x31, 0x81, 2, 0xC0,
+              0x05, 0x0D, 0x09, 0x56, 0x81, 2, 0x09, 0x54, 0x25, 5, 0x75, 8, 0x81, 2, 0xC0});
+    auto finger = [&](uint8_t flags, uint8_t y, uint8_t scan, uint8_t count) {
+        return d.send({8, flags, 100, 0, y, 0, scan, 0, count});
+    };
+    expect("hybrid first finger", finger(3, 200, 1, 2), "");
+    expect("hybrid second finger", finger(7, 200, 1, 0), "");
+    expect("missing first packet is not a tap", finger(7, 180, 2, 0), "");
+    expect("incomplete frame", finger(3, 200, 3, 2), "");
+    expect("different scans stay separate", finger(7, 30, 4, 0), "");
+    expect("resume scrolling", finger(3, 120, 5, 2), "");
+    expect("one vertical tick", finger(7, 120, 5, 0), "rel2=1");
+    expect("lift after scroll", finger(0, 0, 6, 0), "");
+    expect("tap begins", finger(3, 100, 7, 2), "");
+    expect("tap second finger", finger(7, 100, 7, 0), "");
+    expect("two-finger tap", finger(0, 0, 8, 0), "btn1=1 btn1=0");
 }
 
 void pen() {
@@ -233,8 +324,11 @@ int main(int argc, char** argv) {
     mouse();
     tablet();
     touch();
+    hybrid_touchpad();
     pen();
     ignored();
+    gameport();
+    display_idle();
     std::cout << (g_failed ? "FAILED" : "PASS") << "\n";
     return g_failed ? 1 : 0;
 }

@@ -204,13 +204,12 @@ struct VertexRange {
             return true;
         }
         if (!ids.resize(draw.count)) return false;
-        const uint32_t restart = ib.restart_index & (n == 1 ? 255u : n == 2 ? 65535u : ~0u);
         first = UINT32_MAX;
         uint32_t last = 0;
         for (auto& index : ids) {
             const auto raw = n == 1 ? *src : n == 2 ? abi::rd_le16(src) : abi::rd_le32(src);
             const int64_t id = int64_t{raw} + draw.base_vertex;
-            if ((ib.restart && raw == restart) || id < 0 || id > UINT32_MAX) return false;
+            if ((ib.restart && raw == ib.restart_index) || id < 0 || id > UINT32_MAX) return false;
             index = static_cast<uint32_t>(id);
             if (index < first) first = index;
             if (index > last) last = index;
@@ -538,14 +537,6 @@ void attach_raster(Device& d) {
     };
     d.base.pipe_raster = raster;
     d.base.pipe_raster_clear = clear;
-    d.base.hw_clear_z24s8 = [](FbDev* self, uint32_t off, uint32_t pitch, uint32_t w, uint32_t h,
-                                uint32_t value, uint32_t planes) {
-        P::Surface z;
-        z.width = w, z.height = h, z.pitch = pitch * 4, z.fmt = Format::kZ24UnormS8Uint;
-        z.mem = {reinterpret_cast<uintptr_t>(self->pixels) + off, uint64_t{z.pitch} * h};
-        const uint32_t mask = (planes & 1 ? 0xffffffu : 0) | (planes & 2 ? 0xff000000u : 0);
-        return !mask || depth_fill(*reinterpret_cast<Device*>(self), z, value, mask);
-    };
     d.base.hw_3d_accel = true;
     d.base.hw_depth24 = true;
 }

@@ -11,7 +11,7 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
-inline constexpr uint32_t kDmaAllocMaxPages = 64; // largest kDmaAlloc, in pages of at least 4 KiB
+inline constexpr uint32_t kDmaAllocMaxPages = 256; // largest kDmaAlloc, in pages of at least 4 KiB (1 MiB)
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint, in the order of arrival
@@ -22,10 +22,16 @@ inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at
                                                 // returns that, too, see usr::ipc_recv()
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
-inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
+inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, of any length while there is a free run
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
+inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client
+inline constexpr uint32_t kShmLazy = 8u; // kShmCreate: zeroed pages come with their first use, by a process or a VM; kAdvDontNeed gives them back
+inline constexpr uint32_t kShmDmaGroup = 16u; // with kShmDmaPages: physically contiguous groups of aux[1] pages (a power of two, at most kDmaAllocMaxPages) at a multiple of their size, for 16 KiB GPU pages
+inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file mapping holding the page?
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
+inline constexpr uint32_t kDmaWc = 1u << 2; // kDmaAlloc op_flags: map write-combining/uncached for DMA coherence
+inline constexpr uint32_t kDmaUncached = 1u << 3; // kDmaAlloc op_flags: never cached, for descriptors; some CPUs cache write-combining memory
 inline constexpr uint32_t kIpcRecvWakeKlog = 8u; // kIpcRecvAny op_flags, /dev/kcons owner: unprinted kernel log text ends the wait -> 0
 
 enum class Syscall : uint32_t {
@@ -55,6 +61,7 @@ enum class OpCode : uint8_t {
     kBind      = 12, // Plan 9 namespace bind: addr=alias, len=alias_len, aux[0]=target, aux[1]=target_len
     kDmaAlloc  = 13, // capability-gated: maps len bytes of contiguous DMA memory at addr, writes uint64_t phys to aux[0];
                      // addr 0 = kernel first fit, uint64_t VA to aux[1]; aux[2] = highest end address (0 = any)
+                     // kDmaWc: map the CPU view uncached/write-combining (no cache maintenance before device access)
                      // kDmaIsa: below 16 MiB, within 64 KiB. kDmaShm: pins shm `handle` until kShmUnmap or exit, phys of
                      // byte `offset`, len ends in that page. kDmaShmPages: the same for whole pages, aux[0] = uint64_t[len / page]
     kSpawn     = 14, // spawns a new user task from boot module name (addr, len) -> task_id
@@ -84,12 +91,15 @@ enum class OpCode : uint8_t {
                        // no flags: no access, for demand-zero pages that were not touched yet
     kThreadSpawn = 34, // new thread of the process (addr = entry, aux[0] = stack_top, aux[1] = arg0, aux[2] = thread pointer;
                        // offset = uint32_t* that receives the id before the thread runs, 0 = none) -> tid
-    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms (0 = no limit) -> 0 if
+    kFutexWait   = 35, // blocks if *(uint32_t*)addr == op_flags until kFutexWake or for aux[0] ms + aux[1] us (0 = no limit) -> 0 if
                        // it differs, kErrAgain after a wait of any end. Each call has its own timeout
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
-    kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
+    kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid. Another uid than 0
+                       // leaves the process without capabilities, except kCapSpawn and kCapBind; kGroups keeps its groups.
+                       // aux[0] = request that waits for a server of uid 0: its client changes instead, with the groups
+                       // uint16_t[len] at addr, and as uid 0 gets kCapSuper, kCapSpawn and kCapBind if the server has them
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)
@@ -123,7 +133,7 @@ enum class OpCode : uint8_t {
                    // of kServePrefix and kServeOpenNotify paths stay dead -> 0
     kSetSched    = 62, // handle = tid (0 or 0xFFFFFFFF = self); op_flags = real-time priority 1..8 (8 highest, FIFO, no
                        // time slice), 0 = back to nice scheduling, 0x7FFFFFFF = query -> current RT priority (0 = none).
-                       // Setting needs uid 0 or kCapSuper
+                       // Setting needs uid 0 or kCapSuper. Without RT_CLASS (build option), non-zero priorities return kErrNotImpl
     kSleepAbs    = 63, // aux[0] = absolute deadline in timer counter ticks (rdtime on RISC-V, /dev/time freq_hz): blocks
                        // until timer_now() >= aux[0]; returns kErrAgain while waiting like kSleep, repeat the same SQE -> 0
     kTtyControl  = 64, // handle = fd, op_flags = TtyControl, SHM payload as for kRead
@@ -134,6 +144,33 @@ enum class OpCode : uint8_t {
     kKexec = 67,       // init with kCapSuper, op_flags = KexecOp. Staging copies the entire image from addr/len.
     kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
+    kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
+    kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
+    kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label;
+                       // the first page is never written, it holds a swap header or a boot sector; kErrExists if the
+                       // start holds a file system, encrypted volume or partition table and no swap header; kErrBusy
+                       // for a block device not opened with kOpenExclusive; kSwapOff)
+    kGroups      = 73, // supplementary groups, op_flags = GroupOp
+    kUmask       = 74, // handle = permissions to leave out of the kCreateMode of new files, or 0xFFFFFFFF to query -> old mask.
+                       // 022 at first; children inherit it
+    kLink        = 75, // another name for a file (addr/len = file, aux[0]/aux[1] = new name), paths as kRename; a link is not
+                       // followed -> 0, kErrNotImpl from file systems without hard links
+};
+
+enum GroupOp : uint32_t {
+    kGroupsGet  = 0, // addr = uint16_t[len], len = 0 only counts -> count
+    kGroupsSet  = 1, // uid 0 or kCapSuper: addr = uint16_t[len] -> 0
+    kGroupsTest = 2, // handle = process id, len = gid -> 1 if the process is in that supplementary group, else 0
+};
+
+// Every SwapOp needs uid 0 or kCapSuper (kErrPerm), kSwapWait too: it sets how long faulting tasks wait.
+enum SwapOp : uint32_t {
+    kSwapOn  = 0,
+    kSwapOff = 1,
+    // An area whose server ended (detached in /proc/swaps) goes on with a successor: handle = descriptor of the same
+    // area (writable, exclusive), offset = its size or 0. kErrExists if its swap header has another UUID or size.
+    kSwapReattach = 2,
+    kSwapWait = 3, // handle = ms (100..3600000) that page-ins of a detached area wait, then kErrIo (default 30000)
 };
 
 enum CapOp : uint32_t {
@@ -155,6 +192,7 @@ struct ClockTime {
 
 enum ClockOp : uint32_t {
     kClockRead       = 0, // addr -> abi::ClockTime {sec, nsec}
+    kClockRealtime   = 3, // UTC, including /dev/rtc adjustments
     kClockScaleBegin = 1, // kCapSuper: pause vDSO TSC before a CPU frequency change
     kClockScaleEnd   = 2, // kCapSuper: aux[0]=new_mhz, aux[1]=nominal_mhz -> re-anchor & rescale vDSO TSC
 };
@@ -174,11 +212,21 @@ enum ServeFlags : uint32_t {
     kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
-    kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount, aux[0] = FsType
+    kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount; aux[0]/aux[1] = optional fstype string
+    kServeFileControl = 512u, // accepts kFileControl and releases process locks on kClose and kDropLocks
+    kServeMap = 1024u, // kMap: fid, len in bytes, file_offset = offset | write bit, page size in high half.
+                       // Reply addr points to len (reply count) single-page SHM ids. kAdvise syncs, kUnmap drops idle pages.
     kServeReadOnly = 256u, // the mounted filesystem is read-only
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
+    kServeBlock = 2048u, // exact path: a block device
 };
+
+// kServe offset: kServeMode | permissions (rw for owner, group, others) | gid << 16. The owner is root, and kOpen
+// fails with kErrPerm for others without permission. With 0 only root may open paths in /dev, and everyone all others.
+inline constexpr uint64_t kServeMode = 1u << 12;
+// Groups of devices, as in /etc/group of T2
+inline constexpr uint32_t kGidVideo = 16, kGidAudio = 17, kGidInput = 31;
 
 enum ProtFlags : uint32_t {
     kProtRead  = 1u << 0,
@@ -192,9 +240,11 @@ enum ProtFlags : uint32_t {
 };
 
 enum AdviseOp : uint32_t {
-    kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero)
+    kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero), and pages of the caller's own
+                      // kShmLazy objects, also from VMs; kErrBusy if other processes or devices use the object
     kAdvWillNeed = 2, // Prefault lazy pages into physical memory
     kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
+    kAdvCacheFlush = 4, // Write back CPU cache for mapped pages/devices that scanout reads directly
 };
 
 // A read of length 0 on a disk writes out what blk-srv has cached of it; at this position (aux[1]) the drive does it with its own cache, too.
@@ -206,6 +256,19 @@ struct BlkDiscardRange {
     uint64_t offset; // byte offset relative to disk or partition
     uint64_t length; // byte length to discard
 };
+// A write at this position (aux[1]) by uid 0 opens the disk or partition as an encrypted volume, /dev/mapper/<name>. The payload,
+// in shared memory only, is a BlkCryptMap, the key (AES-XTS, 32 or 64 bytes) and the name. "crypt close <name>" in /dev/blk0.ctl ends it.
+constexpr uint64_t kBlkCrypt = 1ull << 60;
+
+struct BlkCryptMap {
+    uint64_t offset;      // of the data in the disk or partition, in bytes
+    uint64_t size;        // in bytes, 0 = all that follows
+    uint64_t iv;          // number of the first sector, which always counts units of 512 bytes
+    uint32_t sector_size; // 512 to 4096: what is encrypted as one
+    uint32_t flags;       // kCryptDiscards
+    uint32_t key_len, name_len;
+};
+inline constexpr uint32_t kCryptDiscards = 1u << 0; // pass discards on, which shows what is unused
 
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
@@ -223,6 +286,7 @@ enum OpenFlags : uint32_t {
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
+    kOpenNoFollow  = 1u << 7, // do not follow a trailing symbolic link
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
@@ -244,12 +308,24 @@ enum PositionOp : uint32_t { kPositionGet = 0, kPositionHold = 1, kPositionSet =
 inline constexpr uint32_t kCreateMode = 1u << 6;
 inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
+static_assert(((kCreateMode | kCreateModeMask << kCreateModeShift) &
+               (kOpenRead | kOpenWrite | kOpenCreate | kOpenAppend | kOpenTrunc | kOpenExclusive | kOpenNoFollow | kOpenCloseOnExec)) == 0);
+inline constexpr uint32_t kUnlinkDir = 1u << 0; // kUnlink: only if it is a directory
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
+// Optional aux[1] points to a ClockTime for mtime. Keeps the original StatInfo size.
+inline constexpr uint32_t kStatMtime = 1u << 3;
 // kStat on a path: writes its resolved filesystem mount point (including NUL) to aux[0], of capacity aux[1].
 inline constexpr uint32_t kStatMount = 1u << 1;
+// Opt in to a positive success result when the server supplies permissions.
+// A zero result still means success with no mode information.
+inline constexpr uint32_t kStatMode = 1u << 2;
+inline constexpr uint32_t kStatModeValid = 1u << 12; // low 12 bits are POSIX permissions
 
 inline constexpr bool must_create(uint32_t flags) {
     return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
+}
+inline constexpr bool follow_open(uint32_t flags) {
+    return !must_create(flags) && (flags & kOpenNoFollow) == 0u;
 }
 inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
     return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)
@@ -265,7 +341,17 @@ enum CapBits : uint32_t {
     kCapBind    = 1u << 5,
     kCapSuper   = 1u << 6, // Supervisor capability: gates kKill and kSpawnServer
     kCapHwmon   = 1u << 7, // Read-only hardware monitoring: allow-listed CPU/sideband registers, host bridge config
+    kCapHwCtl   = 1u << 8, // Hardware control writes in servers: I2C writes and scans, CPU speed and power controllers.
+                           // Spawn and fork keep it, setuid to root by a server that holds it adds it, another uid drops it
+    kCapsEnd,              // after the last bit: a new bit goes above and into one class below
 };
+
+// Role caps only let a server do its own job; privilege caps reach beyond the process: devices of a whole class,
+// port I/O and DMA (Console, Blk, Net), other processes (Spawn, Super), hardware registers (Hwmon, HwCtl).
+inline constexpr uint32_t kRoleCaps = kCapServer | kCapBind;
+inline constexpr uint32_t kPrivilegeCaps = kCapConsole | kCapBlk | kCapNet | kCapSpawn | kCapSuper | kCapHwmon | kCapHwCtl;
+static_assert((kRoleCaps & kPrivilegeCaps) == 0 && (kRoleCaps | kPrivilegeCaps) == ((kCapsEnd - 1u) << 1) - 1u,
+              "every capability bit is in exactly one class");
 
 inline constexpr uint32_t kAffinityGet = 0u; // kSetAffinity op_flags with a mask buffer
 inline constexpr uint32_t kAffinitySet = 1u;
@@ -284,6 +370,13 @@ inline constexpr uint32_t kSpawnServer = 1u << 11;// op_flags bit: grant kCapSer
 // back from /proc/argv; /proc/args keeps the legacy space-joined text form.
 inline constexpr uint32_t kSpawnArgv = 1u << 12;
 inline constexpr uint32_t kSpawnStopped = 1u << 13; // op_flags bit: the child first runs after kSignal with kSigCont
+// Inherit the controlling terminal independently of stdio unless explicitly
+// changed. kSpawnTty takes a read/write terminal descriptor in Sqe::offset.
+inline constexpr uint32_t kSpawnTty = 1u << 14;
+inline constexpr uint32_t kSpawnDetach = 1u << 15;
+// The child's pages never go to swap (kCapSuper, ignored without it): for programs that swap itself depends on.
+// Servers (kSpawnServer) are so anyway.
+inline constexpr uint32_t kSpawnNoSwap = 1u << 16;
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
@@ -303,6 +396,12 @@ enum ConsoleDevKind : uint32_t {
     kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
     kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
     kConsoleZ8530Sun4m     = 7, // Sun4m Slavio Zilog Z8530 SCC: Channel A ctrl=+4, data=+6
+    kConsoleZ8530Stride2   = 8, // Zilog Z8530 SCC with 2-byte stride: Channel A ctrl=+0, data=+2 (NeXT, Sharp X68030)
+    kConsoleZ8530Stride4   = 9, // Zilog Z85C30 SCC with 4-byte stride: Channel A ctrl=+0, data=+4 (NuBus PowerMac)
+    kConsole16550Stride8   = 10, // 16450 with 8-byte register stride (Samsung MAGIC Station II)
+    kConsoleAppleS5lMmio   = 11, // Apple Silicon Samsung S5L-derived UART (apple,s5l-uart)
+    kConsoleIngenicMmio    = 12, // Ingenic JZ47xx UART: 16550 with 32-bit registers, reg-shift=2; FCR bit 4 keeps it running
+    kConsoleBcmAuxMmio     = 13, // Mini UART of the BCM2835 to BCM2711: as kConsoleDwApbMmio, IER bit 2 lets its interrupts out
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;
@@ -352,8 +451,34 @@ inline constexpr uint64_t kReplyWorking = 2u;
 // the new client fd + 1 is returned in Cqe::flags (0 if none).
 inline constexpr uint64_t kReplyPassFd = 3u;
 // kStat keeps kind and low 28 size bits in status. aux[1] supplies the remaining four size bits.
+// Optional aux[2] = kStatModeValid | permissions, including for mode 0000.
 inline constexpr uint64_t kReplyStat = 4u;
+// Bit 4 of aux[1] indicates mtime in offset (seconds) and len (nanoseconds).
+inline constexpr uint32_t kReplyStatMtime = 1u << 4;
+// Terminal kOpen: aux[1] gives a nonzero generation for a controllable slave.
+// Reopen sends the original fid and generation in the high half of file_offset.
+inline constexpr uint64_t kReplyTerminal = 5u;
+// With status kErrLink: the path leads through a symbolic link, whose target is at addr/len. aux[1] = length of the path behind
+// the link, aux[2] = 1 for the second path of kRename and kLink. The kernel goes on with the new path, maybe at another server.
+inline constexpr uint64_t kReplyLink = 6u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
+
+// The payload SHM id travels in the high half of IpcMsg::file_offset, leaving
+// shm_id available for long paths. The low half carries the operation.
+// Stat and Lstat return the mount id and fill FileAttributes. Readlink returns
+// the byte count and raw target. GetLock and SetLock exchange FileLock.
+enum class FileControl : uint32_t {
+    kStat, kLstat, kReadlink, kSetTimes, kChmod, kChown, kSync, kGetLock, kSetLock,
+    kSymlink // makes the path a symbolic link to the NUL-terminated payload
+};
+struct FileAttributes {
+    uint32_t inode, mode, size, blocks, block_size, links, uid, gid;
+    uint32_t atime, mtime, ctime;
+};
+struct FileLock {
+    uint64_t first, last; // inclusive offsets, INT64_MAX for the rest of the file
+    uint32_t type, pid;   // 0 read, 1 write, 2 unlock. pid is output only
+};
 
 struct StatInfo {
     uint32_t inode;
@@ -361,8 +486,6 @@ struct StatInfo {
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
-
-enum class FsType : uint32_t { kUnknown, kExt2, kFat32, kExFat, kIso9660, kHfsPlus };
 
 struct FsSpace {
     uint64_t blocks = 0, free_blocks = 0, available_blocks = 0;
@@ -481,7 +604,13 @@ enum ErrCode : int32_t {
     kErrIntr     = -12, // a signal handler ran during the wait (EINTR)
     kErrWouldBlock = -13, // the file is non-blocking and the operation would have to wait
     kErrNotTty   = -14,
+    kErrNoXio    = -15, // no controlling terminal (ENXIO)
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
+    kErrXDev     = -17, // both paths of a kRename or kLink are not on the same file system (EXDEV)
+    kErrLink     = -18, // only from a file server to the kernel, with kReplyLink
+    kErrNotEmpty = -19, // the directory to remove or to replace has entries (ENOTEMPTY)
+    kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir
+    kErrNoMedium = -21, // no disk in the drive (ENOMEDIUM)
     kErrTimedOut = -110,
 };
 
@@ -493,8 +622,12 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
     kIpcFlagAppend  = 1u << 20, // kServeFiles servers: write at the end of the file, file_offset does not count
     kIpcFlagPassFd  = 1u << 21, // kWrite carried a kernel cap fd; msg.file_offset holds the server's new local fd
+    kIpcFlagWriteThrough = 1u << 22, // kWrite: reply once the data went to the device, past the server cache (kernel swap; any
+                                     // client may set it, it only costs speed)
 };
 
+// data starts at a multiple of 8: servers read 64-bit fields of inline payloads, and strict-alignment CPUs
+// (sparc64, mips, older ARM) trap on misaligned loads.
 struct IpcMsg {
     uint32_t req_id;
     uint32_t client_id;
@@ -507,8 +640,15 @@ struct IpcMsg {
     uint32_t fid;        // Server-assigned file handle for prefix-mounted VFS
     uint16_t client_uid; // Caller UID credential
     uint16_t client_gid; // Caller GID credential
-    char     data[100];  // Inline fallback payload / subpath for kOpen & kUnlink
+    // Caps of the sending thread when the kernel queued the message; set by the kernel, 0 for its own messages
+    // (client_id 0). A server that makes a request for one of its clients sends with its own caps.
+    uint32_t client_caps;
+    alignas(8) char data[104]; // Inline fallback payload / subpath for kOpen & kUnlink
 };
+static_assert(offsetof(IpcMsg, data) % 8 == 0 && sizeof(IpcMsg) == 152, "IpcMsg layout");
+
+// Root administration in a server, as the kernel grants it: uid 0, or kCapSuper of a server that changed its uid
+inline bool client_root(const IpcMsg& m) { return m.client_uid == 0 || (m.client_caps & kCapSuper) != 0; }
 
 struct alignas(64) Sqe {
     uint8_t  opcode;
@@ -517,13 +657,21 @@ struct alignas(64) Sqe {
     uint32_t handle;
     uint64_t offset;
     uint64_t addr;
-    uint32_t len;
+    uint32_t user_data;
     uint32_t op_flags;
-    uint64_t user_data;
+    uint64_t len;
     uint64_t aux[3];
 };
 
 static_assert(sizeof(Sqe) == 64, "Sqe must be 64 bytes");
+
+// The operations whose len is a size of memory; the len of every other one fits 32 bits.
+constexpr bool long_length(OpCode op) {
+    return op == OpCode::kShmCreate || op == OpCode::kShmMap || op == OpCode::kMap || op == OpCode::kUnmap ||
+           op == OpCode::kProtect || op == OpCode::kRemap || op == OpCode::kAdvise;
+}
+
+inline constexpr uint32_t kCqeFlagMore = 1u << 0; // kIpcRecv CQE: more messages are already queued on owned endpoints
 
 struct alignas(16) Cqe {
     uint64_t user_data;

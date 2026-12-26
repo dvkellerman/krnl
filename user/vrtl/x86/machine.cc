@@ -1,0 +1,452 @@
+// vrtl: the PC around the virtual CPUs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "machine.h"
+
+#include "acpi.h"
+#include "hw/acpi_tables.h"
+#include "hw/i8254.h"
+#include "hw/i8259.h"
+#include "hw/mc146818.h"
+#include "hw/x86_regs.h"
+#include "libc/poll.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqRtc = 8, kIrqAux = 12, kIrqFpu = 13;
+constexpr uint32_t kTimerPin = 2; // of the I/O APIC
+constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0, kGameport = 0x201, kLpt1Base = 0x378;
+
+Machine::Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware, Screen* screen) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {
+    _cpus.push(new Cpu(*this, vm, 0));
+}
+
+Machine::~Machine() {
+    for (Cpu* c : _cpus) delete c;
+}
+
+bool Machine::set_cpus(uint32_t n) {
+    for (uint32_t i = cpus(); i < n; ++i) {
+        if (_vm.add_vcpu() && _cpus.push(new Cpu(*this, _vm, i))) continue;
+        fprintf(stderr, "vrtl: the kernel cannot add CPU %u\n", i);
+        return false;
+    }
+    _apic = true;
+    _pci.connect(*this);
+    write_acpi(_vm, n, _pci.level_irqs());
+    _fw_cfg.init(_vm, n);
+    return true;
+}
+
+bool Machine::boot_pflash(const char* path, bool read_only) {
+    if (!_pflash.load(path, read_only)) return false;
+    _fw_cfg.init(_vm, cpus());
+    abi::x86::VmRegs regs{};
+    _vm.get_regs(regs);
+    regs.cs = {0xF000, hw::kSegCode16, 0xFFFFu, 0xFFFF0000ull};
+    regs.ds = regs.es = regs.ss = regs.fs = regs.gs = {0, hw::kSegData16, 0xFFFFu, 0};
+    regs.rip = 0xFFF0;
+    regs.rflags = hw::kEflagsFixed;
+    regs.cr0 = hw::kCr0Et;
+    return _vm.set_regs(regs);
+}
+
+void Machine::translate(bool on) {
+    for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
+}
+
+void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit, &_gus, _firmware); }
+
+// --- Interrupts ---
+
+void Machine::set_irq(uint32_t irq, bool on) {
+    _pics.set_irq(irq, on);
+    if (_apic) _ioapic.set(irq == kIrqTimer ? kTimerPin : irq, on);
+}
+
+void Machine::update_lines() {
+    if (!_pics.in_service(kIrqKbd)) _ps2.next_key();
+    set_irq(kIrqKbd, _ps2.irq());
+    set_irq(kIrqUart, _uart.irq());
+    set_irq(kIrqRtc, _rtc.irq());
+    set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
+    if (_sound) set_irq(_sound->irq_line(), _sound->irq());
+    set_irq(_gus.irq_line(), _gus.irq());
+    set_irq(Ide::kIrqLine, _ide.irq());
+    set_irq(Fdc::kIrqLine, _fdc.irq());
+    uint32_t pci = 0;
+    for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
+    for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
+        const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(lines));
+        set_irq(irq, pci >> irq & 1u);
+    }
+    const bool pending = _pics.pending();
+    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+    if (_apic && pending && !was) _cpus[0]->signal();
+}
+
+uint64_t Machine::update_deadlines() {
+    uint64_t due = _pit.next_irq();
+    if (_rtc.next_irq() < due) due = _rtc.next_irq();
+    if (_sound && _sound->due() < due) due = _sound->due();
+    __atomic_store_n(&_next_tick_ns, due, __ATOMIC_RELEASE);
+    return due;
+}
+
+void Machine::lines_changed() {
+    Guard guard(_mutex);
+    update_lines();
+}
+
+void Machine::mouse_irq(bool on) {
+    Guard guard(_mutex);
+    _mouse_irq = on;
+    update_lines();
+}
+
+void Machine::fpu_error() {
+    Guard guard(_mutex);
+    set_irq(kIrqFpu, true);
+    const bool pending = _pics.pending();
+    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+    if (_apic && pending && !was) _cpus[0]->signal();
+}
+
+bool Machine::tick_slow(uint64_t now, uint64_t& due) {
+    Guard guard(_mutex);
+    _vga_poll_count = 0, _vga_poll_seen = 0;
+    __atomic_exchange_n(&_tick_pending, false, __ATOMIC_ACQ_REL);
+    if (_pit.irq_due(now)) {
+        set_irq(kIrqTimer, false);
+        set_irq(kIrqTimer, true);
+    }
+    if (_rtc.tick(now)) set_irq(kIrqRtc, true);
+    if (_sound) _sound->run(now);
+    if (!_apic) update_lines(); // keys come without a port being used
+    due = update_deadlines();
+    const bool pending = _pics.pending();
+    __atomic_store_n(&_pic_pending, pending, __ATOMIC_RELEASE);
+    return pending;
+}
+
+int32_t Machine::pic_ack() {
+    Guard guard(_mutex);
+    const int32_t vector = _pics.pending() ? _pics.ack() : -1;
+    __atomic_store_n(&_pic_pending, _pics.pending(), __ATOMIC_RELEASE);
+    return vector;
+}
+
+void Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
+    enum { kSelf = 1, kAll, kOthers };
+    auto deliver = [&](Cpu* c) {
+        switch (i.mode) {
+        case kApicFixed:
+        case kApicLowest:
+            if (c->lapic().raise(i.vector, i.level)) c->signal();
+            return i.mode == kApicLowest;
+        case kApicNmi: c->nmi(); break;
+        case kApicInit: c->init(); break;
+        case kApicStartup: c->startup(i.vector); break;
+        default: break;
+        }
+        return false;
+    };
+    if (!shorthand && !i.logical && i.dest < _cpus.size() && _cpus[i.dest]->lapic().id() == i.dest) {
+        (void)deliver(_cpus[i.dest]);
+        return;
+    }
+    for (Cpu* c : _cpus) {
+        const uint32_t id = c->lapic().id();
+        if (!(shorthand == kSelf ? id == from : shorthand == kAll || (shorthand == kOthers ? id != from : c->lapic().accepts(i.dest, i.logical)))) continue;
+        if (deliver(c)) return;
+    }
+}
+
+void Machine::end_of_interrupt(uint32_t vector) {
+    Guard guard(_mutex);
+    _ioapic.end_of_interrupt(vector);
+}
+
+void Machine::message(uint64_t address, uint32_t data) {
+    if ((address & kMsiAddressMask) != kMsiAddress) return;
+    interrupt({.dest = static_cast<uint32_t>(address >> kMsiDestShift) & 0xFFu, .vector = data & 0xFFu, .mode = static_cast<ApicMode>((data & kApicModeMask) >> kApicModeShift),
+               .logical = (address & kMsiLogical) != 0, .level = false});
+}
+
+void Machine::cpu_halted() {
+    for (const Cpu* c : _cpus)
+        if (!c->dead()) return;
+    stop(Stop::kHalted);
+}
+
+// --- Memory and ports ---
+
+uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
+    uint64_t v = 0;
+    if (in_window(gpa)) {
+        Guard guard(_mutex);
+        for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(in_window(gpa + i) ? _vga.load(static_cast<uint32_t>(gpa + i - Vga::kWindow)) : 0xFFu) << i * 8u;
+        return v;
+    }
+    if (gpa - kIoApicBase < kIoApicBytes && _apic) {
+        Guard guard(_mutex);
+        return _ioapic.read(static_cast<uint32_t>(gpa - kIoApicBase));
+    }
+    if (_pflash.contains(gpa, bytes)) {
+        Guard guard(_mutex);
+        return _pflash.read(gpa, bytes);
+    }
+    if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
+        uint32_t part = 0;
+        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), true, bytes <= 4 ? bytes : 4, part);
+        return part;
+    }
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t part = 0;
+        if (!_pci.memory(gpa + i, true, bytes - i < 4 ? bytes - i : 4, part)) return ~0ull;
+        v |= static_cast<uint64_t>(part) << i * 8u;
+    }
+    return v;
+}
+
+void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
+    if (in_window(gpa)) {
+        Guard guard(_mutex);
+        for (uint32_t i = 0; i < bytes && in_window(gpa + i); ++i) _vga.store(static_cast<uint32_t>(gpa + i - Vga::kWindow), static_cast<uint8_t>(v >> i * 8u));
+    } else if (gpa - kIoApicBase < kIoApicBytes && _apic) {
+        Guard guard(_mutex);
+        _ioapic.write(static_cast<uint32_t>(gpa - kIoApicBase), static_cast<uint32_t>(v));
+    } else if (_pflash.contains(gpa, bytes)) {
+        Guard guard(_mutex);
+        _pflash.write(gpa, bytes, static_cast<uint32_t>(v));
+    } else if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
+        uint32_t part = static_cast<uint32_t>(v);
+        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), false, bytes <= 4 ? bytes : 4, part);
+    } else {
+        for (uint32_t i = 0; i < bytes; i += 4) {
+            uint32_t part = static_cast<uint32_t>(v >> i * 8u);
+            _pci.memory(gpa + i, false, bytes - i < 4 ? bytes - i : 4, part);
+        }
+    }
+}
+
+bool Machine::update_window() {
+    using View = Vga::View;
+    const View view = _vga.view(), was = _view;
+    if (view == was && (view != View::kBank || _vga.bank() == _bank)) return false;
+    const bool ram = view == View::kRam || view == View::kChained, was_ram = was == View::kRam || was == View::kChained;
+    if (was == View::kChained && view == View::kPlanes) _vga.unchain(_vm.at(Vga::kWindow, Vga::kPlane));
+    _view = view, _bank = _vga.bank();
+    bool ok = true;
+    if (view == View::kBank) ok = _vm.show(Vga::kWindow, Vbe::kBank, _vga.vbe().memory(), uint64_t{_bank} * Vbe::kBank);
+    else if (ram != was_ram || was == View::kBank) ok = _vm.map(Vga::kWindow, Vga::kPlane, ram);
+    if (!ok) {
+        fprintf(stderr, "vrtl: the kernel cannot map the VGA's memory\n");
+        stop(Stop::kError);
+    } else if (view == View::kChained && was == View::kPlanes) {
+        _vga.chain(_vm.at(Vga::kWindow, Vga::kPlane));
+    }
+    return true;
+}
+
+// The ACPI timer and power registers
+bool Machine::power_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+    if (port < kAcpiEvent || port >= kAcpiTimer + 4u) return false;
+    if (port == kAcpiControl && !in && (v & kAcpiCntSleep)) stop(Stop::kPowerOff);
+    if (port == kAcpiEvent + 2u && !in) _power_enable = static_cast<uint16_t>(v);
+    if (!in) return true;
+    const uint64_t now = now_ns(), seconds = now / 1'000'000'000u;
+    v = 0;
+    if (port == kAcpiControl) v = kAcpiCntSciEnable;
+    else if (port == kAcpiEvent + 2u) v = _power_enable;
+    else if (port >= kAcpiTimer) v = static_cast<uint32_t>(seconds * kAcpiTimerHz + now % 1'000'000'000u * kAcpiTimerHz / 1'000'000'000u) >> (port - kAcpiTimer) * 8u;
+    if (size < 4) v &= (1u << size * 8u) - 1u;
+    return true;
+}
+
+bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+    if (in) v = 0xFFFFFFFFu; // nothing there
+    if (_pci.io(port, in, size, v)) return false;
+    const bool vga_status_in = in && size == 1u && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst));
+    bool window_changed = false;
+    {
+        struct OptionalGuard {
+            Mutex* m;
+            explicit OptionalGuard(Mutex* mutex) : m(mutex) { if (m) m->lock(); }
+            ~OptionalGuard() { if (m) m->unlock(); }
+        } guard(_apic ? &_mutex : nullptr);
+        if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
+        if (power_io(port, in, size, v)) return false;
+        if (_fw_cfg.io(port, in, size, v, _vm)) return false;
+        if (Ide::has(port) && _ide.io(port, in, size, v)) {
+            update_lines();
+            return false;
+        }
+        bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
+        for (uint32_t i = 0; i < size; ++i) {
+            const uint16_t p = static_cast<uint16_t>(port + i);
+            uint8_t b = static_cast<uint8_t>(v >> i * 8u);
+            if (!port_byte(p, in, b)) continue;
+            if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
+            if (Vga::has(p)) vga_touched = true;
+            else if (!(in && _sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))) other_touched = true;
+            if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
+            if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
+            if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData || (_sound && (Sb16::has(p) || p == kLpt1Base)))) || (_sound && Dma::has(p)) || (_sound && Gus::has(p) && _gus.take_deadline_changed())) deadline_touched = true;
+        }
+        window_changed = vga_touched && !in && update_window();
+        if (other_touched) {
+            update_lines();
+            if (deadline_touched) {
+                update_deadlines();
+                request_tick();
+            }
+            if (_apic) {
+                if (uart_touched && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
+                if (pit_touched && !in) _cpus[0]->signal(); // it waits for the timer
+            }
+        }
+    }
+    if (vga_status_in && _firmware && !_apic) {
+        // Vertical-retrace spin-wait relief: once hblank (bit 0) has toggled both 0 and 1 while vblank (bit 3)
+        // stayed constant, the guest is waiting for vblank, not hblank. Sleep/yield so snd-srv & gpu-srv run freely.
+        const bool retrace = (v & kVgaStatusRetrace) != 0u, blank = (v & kVgaStatusBlank) != 0u;
+        if (retrace != _vga_poll_retrace) {
+            _vga_poll_retrace = retrace, _vga_poll_count = 1, _vga_poll_seen = blank ? 2u : 1u;
+        } else {
+            _vga_poll_seen |= blank ? 2u : 1u;
+            ++_vga_poll_count;
+            if (_vga_poll_count >= 32u && _vga_poll_seen == 3u && !pic_pending()) {
+                const uint64_t now = now_ns();
+                uint64_t target = _vga.retrace_edge(now);
+                const uint64_t next_t = next_tick_ns();
+                if (next_t < target) target = next_t;
+                if (_next_frame < target) target = _next_frame;
+                if (now >= next_t || now >= _next_frame) {
+                    _vga_poll_break = true;
+                    _vga_poll_count = 0;
+                } else if (target > now + 1'500'000u) {
+                    const uint64_t ms = (target - now - 500'000u) / 1'000'000u;
+                    poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
+                    _vga_poll_count = 0;
+                    const uint64_t after = now_ns();
+                    if (after >= next_t || after >= _next_frame) _vga_poll_break = true;
+                } else if (target > now + 200'000u && (_vga_poll_count & 31u) == 0u) {
+                    usleep(0);
+                }
+            }
+        }
+    }
+    return window_changed;
+}
+
+bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
+    if (port >= kCom1 && port < kCom1 + kUartRegs) {
+        _uart.io(port - kCom1, in, v);
+        return true;
+    }
+    if (port == kCmosIndex || port == kCmosData) {
+        _rtc.io(port, in, v, now_ns());
+        return true;
+    }
+    if (port == kGameport) {
+        const uint64_t now = now_ns();
+        if (!in) _joy_start = now;
+        else {
+            // Centered analog joystick discharges in ~550 us; buttons bits 7..4 active-low (1 = unpressed).
+            const uint8_t axes = _joy_start && now >= _joy_start && (now - _joy_start) < 550'000u ? 0x0Fu : 0x00u;
+            v = static_cast<uint8_t>(0xF0u | axes);
+        }
+        return true;
+    }
+    if (port >= kLpt1Base && port <= kLpt1Base + 2u) {
+        if (port == kLpt1Base) {
+            if (in) v = _lpt_data;
+            else {
+                _lpt_data = v;
+                if (_sound) _sound->covox_write(v, now_ns());
+            }
+        } else if (port == kLpt1Base + 1u) {
+            if (in) v = 0xDFu; // printer/Disney Sound Source ready (not busy, FIFO not full)
+        } else {
+            if (in) v = _lpt_ctrl;
+            else _lpt_ctrl = v;
+        }
+        return true;
+    }
+    if (Vga::has(port)) {
+        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
+        _vga.io(port, in, v, now);
+        return true;
+    }
+    if (_sound && Sb16::has(port)) {
+        if (in && port == Sb16::kBase + 0x0Cu) {
+            v = 0x7Fu;
+            return true;
+        }
+        if (in && Sb16::is_opl(port) && !_sound->opl_timers_active()) {
+            v = 0;
+            return true;
+        }
+        _sound->io(port, in, v, now_ns());
+        return true;
+    }
+    if (_sound && Gus::has(port)) {
+        const bool was_active = _gus.active();
+        const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
+        _gus.io(port, in, v, _dma, now);
+        if (!in && !was_active && _gus.active()) _sound->notify_extra(now ? now : now_ns());
+        return true;
+    }
+    if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
+    if (Dma::has(port)) {
+        if (_sound && _sound->dma_active()) _sound->run(now_ns());
+        _dma.io(port, in, v);
+        return true;
+    }
+    if (port == kPort92) {
+        if (in) v = _port92;
+        else _port92 = v;
+        if (!in && (v & 1u)) stop(Stop::kReset);
+        return true;
+    }
+    if (port == kPs2Data || port == kPs2Stat) {
+        _ps2.io(port, in, v);
+        if (_ps2.reset()) stop(Stop::kReset);
+        return true;
+    }
+    if (port == kFpuBusy) {
+        if (!in) set_irq(kIrqFpu, false);
+        return true;
+    }
+    if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
+    if (_pics.io(port, in, v)) return true;
+    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
+        const uint64_t now = now_ns();
+        const bool ok = _pit.io(port, in, v, now);
+        if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
+        return ok;
+    }
+    return false;
+}
+
+void Machine::start_devices() {
+    auto out = [this](uint16_t port, uint8_t v) { port_byte(port, false, v); };
+    constexpr uint8_t kMasterBase = 0x08, kSlaveBase = 0x70;
+    out(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic1Data, kMasterBase), out(kPic1Data, 1u << kPicCascadeIrq), out(kPic1Data, 1);
+    out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
+    out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
+    out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
+    _rtc.set_memory(_vm.ram_size());
+    _ps2.enable();
+    update_deadlines();
+    request_tick();
+}
+
+} // namespace vrtl

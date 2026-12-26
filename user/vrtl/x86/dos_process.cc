@@ -1,0 +1,276 @@
+// vrtl: DOS: programs and their ends
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "dos.h"
+#include "dos_data.h"
+
+#include "hw/x86_regs.h"
+#include "libc/fcntl.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/sys/stat.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+namespace {
+
+struct [[gnu::packed]] ExeHeader {
+    uint16_t magic, last_page, pages, relocations, header, min_extra, max_extra, ss, sp, checksum, ip, cs, table, overlay;
+};
+constexpr uint16_t kExeMagic = 0x5A4D, kExeMagic2 = 0x4D5A;
+
+bool read_fd(int fd, Image& image, size_t max_bytes) {
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > max_bytes) return false;
+    const size_t total = static_cast<size_t>(st.st_size);
+    image.data = static_cast<uint8_t*>(malloc(total));
+    if (!image.data) return false;
+    while (image.size < total) {
+        const ssize_t n = ::read(fd, image.data + image.size, total - image.size);
+        if (n <= 0) break;
+        image.size += static_cast<size_t>(n);
+    }
+    return image.size == total;
+}
+
+} // namespace
+
+// Registers for the entry of a program
+static void enter(abi::x86::VmRegs& g, uint16_t psp, uint16_t cs, uint16_t ip, uint16_t ss, uint16_t sp) {
+    auto seg = [](uint16_t s, uint16_t attributes) { return abi::x86::VmSeg{s, attributes, 0xFFFF, static_cast<uint64_t>(s) << 4}; };
+    g.rax = g.rbx = g.rcx = g.rdx = g.rsi = g.rdi = g.rbp = 0;
+    g.cs = seg(cs, kSegCode16), g.ss = seg(ss, kSegData16);
+    g.ds = g.es = seg(psp, kSegData16);
+    g.rip = ip, g.rsp = sp;
+    g.rflags = kEflagsFixed | kEflagsIf;
+}
+
+void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
+    const uint32_t psp = linear(segment, 0);
+    if (!_vm.zero(psp, kPspBytes)) return;
+    _vm.put(psp, static_cast<uint16_t>(0x20CD)); // INT 20h, where a RET of the program leads
+    _vm.put(psp + kPspTop, top);
+    for (uint32_t i = 0; i < 3; ++i) _vm.put(psp + kPspVectors + i * 4u, _vm.get<uint32_t>((0x22u + i) * 4u));
+    _vm.put(psp + kPspParent, parent);
+    for (uint32_t i = 0; i < kHandles; ++i) {
+        uint8_t index = i < 3 ? 0 : i < 5 ? 1 : 0xFF; // input, output, errors; serial port and printer
+        if (i == 2) index = 2;
+        uint32_t at = 0;
+        if (parent) {
+            index = i < jft(parent, at) ? _vm.get<uint8_t>(at + i) : 0xFF;
+            if (index < _files.size() && _files[index].kind != File::kFree) ++_files[index].refs;
+            else index = 0xFF;
+        }
+        _vm.put(psp + kPspHandles + i, index);
+    }
+    _vm.put(psp + kPspCount, static_cast<uint16_t>(kHandles));
+    const uint16_t table[2] = {static_cast<uint16_t>(kPspHandles), segment};
+    _vm.put(psp + kPspTable, table);
+    const uint8_t call_dos[3] = {0xCD, 0x21, 0xCB};
+    _vm.put(psp + 0x50u, call_dos);
+    if (uint8_t* const p = _vm.at(psp + 0x5Du, 11)) memset(p, ' ', 11);
+    if (uint8_t* const p = _vm.at(psp + 0x6Du, 11)) memset(p, ' ', 11); // file names of no arguments
+}
+
+// Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
+uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block) {
+    Image image;
+    std::string host = path, name;
+    if (_psp) {
+        uint8_t drv = _cur_drive;
+        if (const uint16_t error = host_path(path, host, false, &drv)) return error;
+        canonical(path, name, &drv);
+        uint16_t error = kOk;
+        const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error, drv);
+        if (fd < 0) return error;
+        const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
+        const bool ok = read_fd(fd, image, max_img);
+        close(fd);
+        if (!ok) return kNoFile;
+    } else {
+        const size_t slash = path.rfind('/');
+        canonical(slash == std::string::npos ? path : path.substr(slash + 1), name);
+        struct stat st{};
+        if (stat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
+        if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
+    }
+
+    ExeHeader exe{};
+    if (image.size >= sizeof(exe)) memcpy(&exe, image.data, sizeof(exe));
+    const bool is_exe = exe.magic == kExeMagic || exe.magic == kExeMagic2;
+    const size_t skip = is_exe ? exe.header * 16u : 0;
+    size_t bytes = image.size;
+    if (is_exe) {
+        if (exe.last_page > 512u || (exe.pages == 0 && exe.last_page != 0)) return kBadFormat;
+        const size_t told = exe.pages * 512u - (exe.last_page ? 512u - exe.last_page : 0u);
+        if (told < bytes) bytes = told;
+        if (skip > bytes || exe.table + exe.relocations * 4u > image.size) return kBadFormat;
+        bytes -= skip;
+    } else if (bytes > 0xFF00u - kPspBytes) {
+        return kBadFormat;
+    }
+
+    // Its environment: the strings, then its own path
+    static constexpr char kFirst[] = "PATH=C:\\\0COMSPEC=C:\\COMMAND.COM\0PROMPT=$P$G\0";
+    constexpr size_t kMaxEnv = 32768;
+    std::string strings(kFirst, _psp ? 0 : sizeof(kFirst) - 1u);
+    if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0', strings += Gus::kUltrasnd, strings += '\0';
+    if (!_psp)
+        for (const std::string& e : _extra_env) strings += e, strings += '\0';
+    if (_psp)
+        for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0);
+             strings.size() < kMaxEnv && _vm.at(at, 1) && _vm.get<char>(at);) {
+            const std::string s = text(at);
+            if (strings.size() + s.size() + 1u > kMaxEnv) break;
+            strings += s, strings += '\0';
+            at += static_cast<uint32_t>(s.size()) + 1u;
+        }
+    strings += '\0', strings += '\1', strings += '\0';
+    strings += "C:" + name, strings += '\0';
+    uint16_t largest = 0;
+    const uint16_t saved = _strategy;
+    _strategy = 0;
+    const uint16_t env = allocate(static_cast<uint32_t>((strings.size() + 15u) / 16u), kSystem, largest);
+    const uint32_t body = static_cast<uint32_t>((bytes + 15u) / 16u) + kPspBytes / 16u, need = body + (is_exe ? exe.min_extra : 0x10u);
+    uint32_t want = is_exe ? body + exe.max_extra : 0xFFFFu;
+    uint16_t psp = env ? allocate(0xFFFF, 0, largest) : 0;
+    if (want > largest) want = largest;
+    if (env && want >= need) psp = allocate(want, 0, largest);
+    _strategy = saved;
+    const uint16_t load = static_cast<uint16_t>(psp + kPspBytes / 16u);
+    if (!psp || !_vm.at(linear(env, 0), strings.size()) || !_vm.at(linear(psp, 0), kPspBytes) || !_vm.at(linear(load, 0), bytes)) {
+        if (psp) release(psp);
+        if (env) release(env);
+        return kNoMemory;
+    }
+    _vm.copy_to(linear(env, 0), strings.data(), strings.size());
+    _vm.put(linear(static_cast<uint16_t>(env - 1u), 0) + 1u, psp); // its owner
+    Mcb m = _vm.get<Mcb>(linear(static_cast<uint16_t>(psp - 1u), 0));
+    const size_t file_at = name.rfind('\\') + 1u;
+    for (size_t i = 0; i < sizeof(m.name); ++i) m.name[i] = file_at + i < name.size() && name[file_at + i] != '.' ? name[file_at + i] : '\0';
+    _vm.put(linear(static_cast<uint16_t>(psp - 1u), 0), m);
+
+    if (_psp) _vm.put(0x22u * 4u, _vm.get<uint32_t>(linear(_g->ss.selector, _g->rsp))); // it ends behind this call
+    make_psp(psp, _psp ? _psp : psp, static_cast<uint16_t>(psp + m.size));
+    if (!_psp)
+        for (uint32_t i = 0; i < 5; ++i) _vm.put(linear(psp, kPspHandles + i), static_cast<uint8_t>(i == 2 ? 2 : i < 2 ? 0 : 1));
+    _vm.put(linear(psp, kPspEnv), env);
+    const size_t n = tail.size() < kTailMax ? tail.size() : kTailMax;
+    _vm.put(linear(psp, kPspTail), static_cast<uint8_t>(n));
+    _vm.copy_to(linear(psp, kPspTail + 1u), tail.data(), n);
+    _vm.put(linear(psp, kPspTail + 1u + n), '\r');
+
+    _vm.copy_to(linear(load, 0), image.data + skip, bytes);
+    uint16_t cs = psp, ip = kPspBytes, ss = psp, sp = static_cast<uint16_t>(m.size >= 0x1000u ? 0xFFFEu : m.size * 16u - 2u);
+    if (is_exe) {
+        for (uint32_t i = 0; i < exe.relocations; ++i) {
+            uint16_t at[2];
+            memcpy(at, image.data + exe.table + i * 4u, sizeof(at));
+            const uint32_t fix = linear(static_cast<uint16_t>(load + at[1]), at[0]);
+            _vm.put(fix, static_cast<uint16_t>(_vm.get<uint16_t>(fix) + load));
+        }
+        cs = static_cast<uint16_t>(load + exe.cs), ip = exe.ip, ss = static_cast<uint16_t>(load + exe.ss), sp = exe.sp;
+    } else {
+        _vm.put(linear(ss, sp), static_cast<uint16_t>(0));
+    }
+
+    if (!run) {
+        const uint16_t entry[4] = {static_cast<uint16_t>(sp - 2u), ss, ip, cs};
+        _vm.put(linear(ss, entry[0]), static_cast<uint16_t>(0)); // the AX it starts with
+        _vm.put(block + 0x0Eu, entry);
+        _psp = psp;
+        return kOk;
+    }
+    _psp = psp;
+    _dta[0] = psp, _dta[1] = kPspTail;
+    enter(*_g, psp, cs, ip, ss, sp);
+    return kOk;
+}
+
+uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor) {
+    std::string host;
+    if (const uint16_t error = host_path(path, host)) return error;
+    uint16_t error = kOk;
+    const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
+    if (fd < 0) return error;
+    Image image;
+    const size_t max_img = _vm.ram_size() < (16ull << 20) ? static_cast<size_t>(_vm.ram_size()) : (16u << 20);
+    const bool ok = read_fd(fd, image, max_img);
+    close(fd);
+    if (!ok) return kNoFile;
+    ExeHeader exe{};
+    if (image.size >= sizeof(exe)) memcpy(&exe, image.data, sizeof(exe));
+    const bool is_exe = exe.magic == kExeMagic;
+    const size_t skip = is_exe ? exe.header * 16u : 0;
+    if (skip > image.size || (is_exe && exe.table + exe.relocations * 4u > image.size)) return kBadFormat;
+    uint8_t* to = _vm.at(linear(segment, 0), image.size - skip);
+    if (!to) return kNoMemory;
+    memcpy(to, image.data + skip, image.size - skip);
+    for (uint32_t i = 0; is_exe && i < exe.relocations; ++i) {
+        uint16_t at[2];
+        memcpy(at, image.data + exe.table + i * 4u, sizeof(at));
+        const uint32_t fix = linear(static_cast<uint16_t>(segment + at[1]), at[0]);
+        _vm.put(fix, static_cast<uint16_t>(_vm.get<uint16_t>(fix) + factor));
+    }
+    return kOk;
+}
+
+// Ends the program; with paragraphs to keep it stays in memory.
+void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
+    _child_code = static_cast<uint16_t>(how << 8 | code);
+    if (!keep) {
+        uint32_t at = 0;
+        for (uint16_t i = 0, n = jft(_psp, at); i < n; ++i) close_index(_vm.get<uint8_t>(at + i));
+        uint16_t block = kFirstBlock;
+        for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
+            Mcb m = _vm.get<Mcb>(linear(block, 0));
+            if (m.type != 'M' && m.type != 'Z') break;
+            if (m.owner == _psp) m.owner = 0, _vm.put(linear(block, 0), m);
+            if (m.type == 'Z') break;
+            const uint32_t next32 = uint32_t{block} + m.size + 1u;
+            if (next32 > kMemoryTop || next32 <= block) break;
+            block = static_cast<uint16_t>(next32);
+        }
+    } else {
+        uint16_t largest = 0;
+        resize(_psp, keep, largest);
+    }
+    for (uint32_t i = 0; i < 3; ++i) _vm.put((0x22u + i) * 4u, _vm.get<uint32_t>(linear(_psp, kPspVectors + i * 4u)));
+    // To the parent's last call of DOS, but to the terminate address (INT 22h) of the child
+    const uint16_t child = _psp, parent = _vm.get<uint16_t>(linear(child, kPspParent));
+    const uint32_t to = _vm.get<uint32_t>(linear(child, kPspVectors));
+    size_t i = 0;
+    while (i < _frames.size() && _frames[i].psp != parent) ++i;
+    if (parent == child || i == _frames.size()) {
+        _exit_code = code;
+        return _machine->stop(Machine::Stop::kPowerOff);
+    }
+    _psp = parent;
+    *_g = _frames[i].regs;
+    _dta[0] = _frames[i].dta[0], _dta[1] = _frames[i].dta[1];
+    for (i = 0; i < _frames.size();)
+        if (_frames[i].psp == child) _frames[i] = _frames.back(), _frames.pop_back();
+        else ++i;
+    const uint32_t sp = linear(_g->ss.selector, _g->rsp);
+    _vm.put(sp, to);
+    _vm.put(sp + 4u, static_cast<uint16_t>(kEflagsFixed | kEflagsIf));
+}
+
+// The registers a process calls DOS with
+void Dos::remember() {
+    constexpr size_t kMaxFrames = 64;
+    size_t i = 0;
+    while (i < _frames.size() && _frames[i].psp != _psp) ++i;
+    if (i == _frames.size()) {
+        if (_frames.size() >= kMaxFrames) _frames.erase(_frames.begin());
+        _frames.emplace_back();
+        i = _frames.size() - 1u;
+    }
+    _frames[i] = {*_g, _psp, {_dta[0], _dta[1]}};
+}
+
+} // namespace vrtl

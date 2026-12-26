@@ -3,7 +3,8 @@
 Status: the steps at the end say what is done.
 
 All 3D goes through the pipe commands (`GpuCmdOp::kPipe*`, 0x0200 and up). The triangle commands of the first drivers
-(`k3d*`, `kTexUpload*`, `kTexCopy`, `kTexGenMips`, 0x0100 to 0x0115) and their hooks in `fb_drv.h` go away.
+(`k3d*`, `kTexUpload*`, `kTexCopy`, `kTexGenMips`) and their hooks in `fb_drv.h` are removed; their numbers 0x0100 to
+0x0115 stay unused.
 
 ```
 libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
@@ -16,6 +17,9 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 `PipeCaps::level` is `PipeLevel::kFixed` for a card without shaders. libGL then offers the GL 1.x version and the
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
+`PipeCaps::stencil_bits` is for hardware with fewer stencil planes than its depth/stencil formats have (the Elite3D
+has 4 under `kZ24UnormS8Uint`): libGL reports them as `GL_STENCIL_BITS` and in the stencil size queries, and clamps
+stencil references to them.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
@@ -23,7 +27,10 @@ A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPip
 
 What the hardware lacks is not drawn by a software rasterizer. The CPU only does the small things programs rely on:
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
-and is logged once, with its name.
+and is logged once, with its name. The exception are rare combinations of state within the caps that a vintage
+fixed-function card cannot draw: gpu-srv draws the card's closest mode by default, in software with `set fixed_sw 1` (see
+"Software draws on vintage cards" below).
+Modern GPUs convert such cases in their driver.
 
 ### OpenGL 4 extensions
 
@@ -44,6 +51,8 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_framebuffer_object, depth and stencil attachments from two images | `kPipeFeat2StencilTarget`, else `GL_FRAMEBUFFER_UNSUPPORTED`; only level 0, images of the same size and layer, not layered |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| EXT_texture_sRGB, EXT_texture_sRGB_decode | `kPipeFeatSrgb`: sRGB textures decode before filtering; without it sRGB internal formats are stored linear |
+| ARB_framebuffer_sRGB, EXT_framebuffer_sRGB (OpenGL 3.0) | also `kPipeFeat2SrgbRender`: sRGB targets encode and blend in linear space; without it `GL_FRAMEBUFFER_SRGB` cannot be enabled and sRGB attachments take stored values (raw views) |
 | ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
 | ARB_ES3_1_compatibility | the former, compute shaders, atomic counters, ARB_gpu_shader5, storage buffers of 128 MiB, `kPipeFeat2HelperInput`, `kPipeFeat2FloatExchange` |
 | ARB_shader_draw_parameters | instancing, buffer textures |
@@ -370,11 +379,11 @@ coordinates from 8 on. Cards with shaders never see this state, libGL generates 
 |---|---|---|
 | cards with shaders, displays without a GPU | generated shaders, or the program of the client | pipe |
 | fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
-| cards with the triangle commands only | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
 
-`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Displays without
-a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passes 110 of 110 tests there, with the triangle commands
-it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple scenes:
+`hw_fixed()` tells the last row, `has_glsl()` whether there are shaders. A context needs the pipe; libGL has no other
+path. Displays without a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passed
+110 of 110 tests there, with the removed triangle commands it failed 13, and `gltest` 29 of 29, where 4 failed. It was
+slower for simple scenes:
 
 | QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
 |---|---|---|
@@ -382,19 +391,23 @@ it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple sce
 | glgears --stress 4 | 297 to 305 fps | 201 to 207 fps (112 before) |
 | gldemo 200, GLSL in both cases | | 0.8 s (1.5 s before) |
 
-The two do not draw the same: the triangle commands have 16 bits of depth, no stencil, colours without perspective and
-texture coordinates that are exact every 16 pixels only.
+The triangle commands had 16 bits of depth, no stencil, colours without perspective and texture coordinates that were
+exact every 16 pixels only.
 
 On fixed-function cards:
 
 - Textures are stored as the RGBA of their base format, in 16 bits where the internal format allows it. Sizes other than
-  powers of two are an error where the card cannot sample them.
+  powers of two are an error where the card cannot sample them. `PipeCaps::fixed_tex_rgb` names the 16 bit format a
+  card samples without a copy (the Trident 3DImage at 16 bpp, whose texels are in the target's format): RGB images of
+  up to 8 bits are stored in it, so the driver needs no converted copy.
 - Materials that change between glBegin and glEnd are vertex attributes (`kPipeMatVertex`).
 - Colour images of glDrawPixels are a texture while texturing is off. Other images and bitmaps are rectangles of equal
   neighbours in a row.
 - A window draw to the front and back buffer runs twice, as the cards have one colour target.
 - `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
   texture of another width is rendered through a copy.
+
+Raster position and feedback vertices run the same vertex stage as drawing (the program in use, or the generated fixed-function one on the CPU); their colours are taken before colour sum and fog, which apply per fragment (GL 2.1 sections 2.13, 3.9, 3.10, 5.3). `glBitmap` and `glDrawPixels` fragments are fogged once, at the raster distance.
 
 ## Software pipe
 
@@ -403,6 +416,14 @@ same triangle, `flush()` interpolates and shades up to `kGroups` of them in one 
 the late tests and writes. A fragment program that only copies inputs is not interpreted. Constant inputs are set once
 per triangle. Vectors are those of the compiler (`core/shader/vec.h`), so 32-bit and big-endian targets build the same
 code, and the result does not depend on how many quads run together.
+
+Multisampled targets are drawn once per sample into its plane. With `kPipeRsMultisample` each pass rasterizes at its
+sample's position; LINE_SMOOTH has no effect there (GL 4.6 section 14.5.4) and round points (`kPipeRsPointSmooth`)
+cover the samples inside their circle without changing alpha (GL 2.1 section 3.3.3). Without it every sample takes the
+pixel centre's coverage and smoothing applies; alpha to coverage then takes the alpha times that coverage (GL 4.6
+sections 17.1 and 17.3.1). Sample shading needs multisample rasterization (GL 4.6 section 14.3.1.1); without it
+`gl_SampleID` is 0 and `gl_SampleMaskIn` has bit 0 only (section 15.2.2). Multisampled lines keep a deviation
+([software pipe conformance](sw-pipe.md#conformance)).
 
 ## Shared T&L layer (`gpu/drivers/common/`)
 
@@ -415,6 +436,8 @@ with 1/w, the render state, the fragment state and the bound textures. A driver 
 - its caps.
 
 Filled triangles end within 1024 pixels of the target (`tnl::kGuard`), so that the coordinates fit the hardware. A
+rasterizer with a smaller range sets `FbDev::tnl_coord_min` and `tnl_coord_max` (screen pixels, e.g. -2047 and 2047 for
+12.4 fixed point): tnl cuts filled triangles, lines and points to it as well. A
 batch says whether it has filled polygons: the polygon stipple applies to these only. The secondary colour is a separate
 vertex colour; `tnl::color_with_spec()` adds it for cards that cannot do so after texturing.
 
@@ -425,12 +448,238 @@ in the middle of a draw.
 Render targets are textures, or the older VRAM surfaces. The driver places the textures. Vertex and index data is read
 when the draw runs.
 
+## Software draws on vintage cards
+
+Vintage cards cannot draw everything their caps promise. gpu-srv can draw those draws with the software pipe instead,
+one draw at a time, for vintage cards only. Modern GPUs convert such cases in their driver.
+
+**Fixed-function state.** A fixed-function card offers a mode in its caps when the hardware draws it, but some
+combinations of state within the caps are beyond it (the R100 cannot scale DOT3_RGBA when the next unit samples a
+texture). By default gpu-srv draws them in the closest mode and logs the mode once (`mode_missing`): on these early cards
+a fast approximation is worth more than an exact picture at the speed of the CPU (docs/coding-style.md, "Standards
+Conformance"). `set fixed_sw 1` (gpu-srv's control file, `fixed_sw=` in its statistics) draws them with the software pipe
+instead:
+
+- The host rigs run with the switch on, so that the exact path stays tested; `FIXED_CLOSEST=1` runs them with the
+  default, where a noted scene is drawn in the closest mode, not compared, and must have logged its notes.
+- `Rig::subpixel_bits` (fixed_driver.h) names a card's documented vertex grid of 2^-bits pixel: the rig's states carry it
+  as `pipe::Raster::subpixel_bits`, and the software pipe snaps the vertices of polygons, lines and points to that grid
+  instead of its 1/256, so vertices clipping moves off the grid land where the card puts them; lines snap before the
+  span of their stipple counter (`gr::line_span`), as hardware does. 0 (default) keeps 1/256; drivers ignore the field.
+- `FbDev::fixed_exact(dev, st)` is false when `draw_tris` would draw `st` in a closest mode, with the mode as
+  `pipe_reason`. A driver runs its state translation with `mode_missing` noted and does not touch the hardware. gpu-srv asks
+  once per render state (`State::gen_render` and the fragment program) and keeps the answer.
+- Notes a driver takes from the vertices of a batch come from `FbDev::fixed_batch_exact(dev, st, batch)`, false with
+  the mode as `pipe_reason`. gpu-srv asks it after tnl made the batch and before `draw_tris`, only for states whose
+  `fixed_exact` set `fixed_batch_check` (a driver sets it where its vertices can matter, e.g. two texture stages), and
+  draws the refused batches in software. Such states take no direct vertex sink (`draw_begin`) while `fixed_sw` is on.
+- When the answer is false and software reaches every target and texture of the draw, `fixed_draw` passes the T&L batches
+  to `fixed_sw_tris` instead of `draw_tris`. Otherwise the draw stays in the closest mode with `mode_missing`, as before.
+  Draws with a fragment program of the client, several colour targets or a separate stencil buffer stay with the hardware.
+  Each such render state is counted as `pipe_sw[kept:<why>]` in the statistics, with why software cannot draw it (e.g.
+  "texture level without CPU view"); the first of each reason goes to the console.
+- `core/util/sw_pipe_fixed.cc` makes an IR program of `State::ff`: the texture environments of GL 2.1 3.8.13 (all
+  combiner modes, crossbar, DOT3 with `ALPHA_SCALE` on its alpha), colour sum, fog and the alpha test. A vertex program
+  passes the window coordinates, 1/w, both colours, fog and texture coordinates of the batch on. The programs are kept for
+  32 states. The software pipe does polygon stipple, depth, stencil, blending, logic op, colour masks and scissor.
+- `soft_card.h` stays the independent reference: it draws the same state through GLSL.
+
+**Programs beyond the hardware.** A programmable vintage card declines programs it cannot run (the R3xx/R4xx fragment
+unit has no derivatives, docs/R300.md); gpu-srv then draws with the software programs (`PipeClient::sw_draw`), and so for
+draws the driver declines in `pipe_draw_supported`. With `FbDev::sw_layouts` set, `sw_layout_draw` reaches the targets
+and textures in the driver's layouts as the fixed-function draws do. Without it, a draw into a driver layout fails with
+"software draw into driver layouts", so that no modern driver gets software draws without notice. Refused, with the
+reason, are multisampled or layered targets in a driver layout, images in a driver layout, depth textures in the
+driver's depth layout and memory without a CPU mapping. The textures of every stage a draw runs (vertex, tessellation,
+geometry, fragment) and those of a dispatch take this path; `sw_linear` checks them all.
+
+**Every software stand-in.** Whatever gpu-srv does in software for a driver that has the feature in its caps reaches the
+driver's native layouts through the same layer, or the feature is not offered:
+
+| Stand-in | On a vintage card (`sw_layouts`) | Otherwise, with driver layouts |
+|---|---|---|
+| programs beyond the hardware, draws the driver declines, texture views without driver support | `sw_layout_draw` | refused with the reason; no `kPipeFeatFallback` |
+| samples queries without driver queries (counted by software draws) | `sw_layout_draw` counts them | no `samples_bits`, `kSamplesPassed` refused |
+| clears the driver declines | `sw_layout_clear`: the scissor box | refused with the driver's reason |
+| blits the driver declines (scaling, conversion, mirroring, depth aspects) | `cpu_blit`: boxes of both surfaces staged, as for fixed-function clients | refused with the driver's reason |
+| compute without driver compute | `sw_layout_dispatch`: textures in place, images in a driver layout and depth textures in the driver's depth layout refused | no software compute in the caps |
+| time and compute invocation queries | the CPU clock and count, no memory | the same |
+
+`sw_reaches()` is true for vintage cards and for drivers without layouts of their own (no `color_layout`,
+`pipe_zs_size` or `pipe_tex_size`); `pipe_caps` offers the software stand-ins only then.
+
+**Memory, zero copy.** Software works where the hardware has its data, in the hardware's layout. `SwLayouts` in gpu-srv
+is the one access layer of the software draws, clears and dispatches:
+
+| Target or texture | Access |
+|---|---|
+| linear colour or depth in VRAM or system memory | in place |
+| colour or depth target in a driver layout with rows (`cpu_tex_view`) | in place |
+| tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only; further tiled targets of the draw copied through it, the box both ways |
+| depth or stencil in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
+| depth in rows of the driver's own encoding (`TexelView::codec`) | in place: the software pipe rounds the fragment depth with the driver's `pipe::DepthCodec`, compares and writes its words |
+| depth the CPU reaches only through the driver, in its own encoding (`FbDev::pipe_zs_words`) | the box as words of the driver's `pipe::DepthCodec`, read before and written after; untouched words come back unchanged |
+| texture in the driver's layout | `FbDev::cpu_tex_view`: the level in place, as rows (`TexelView::pitch`) or as texels the driver decodes (`TexelView::texel`, for swizzled or packed layouts) |
+| linear texture | in place |
+
+The targets keep their size and coordinates (FragCoord, stipple and viewport stay as they are): a staged or viewed box is
+addressed from where pixel (0, 0) would be, and the scissor keeps the draw within the box. Staged rows reach from the
+left edge of the target to the end of the box, since the software pipe takes no more of a target than its pitch holds; a
+copy in video memory of the driver's view with shorter rows is staged too. The box is in whole quads,
+since the software pipe reads the 2x2 pixels of a quad at once. For fixed-function batches it is the bounding box of
+their vertices; for programs it is, per viewport, the scissor within the targets and the viewport with a margin for wide
+lines, without the viewport when points may be drawn. Staged boxes are read before the driver's view of the held target
+opens and written after it closes, since a driver has one CPU view at a time.
+
+**Views within a tile.** A driver whose CPU views of tiled colour are in place only within one tile (no detiling
+aperture, as on the SGI O2 CRIME) sets `FbDev::view_tile_w` (bytes) and `view_tile_h` (rows). `SwLayouts::run` then
+cuts the box of a draw, a declined clear or a CPU blit into colour at the tile edges, only the tiles the box touches, and
+runs the operation once per piece: the held target opened in place for the piece, its rows as the tile has them
+(`pipe::Surface::tile_view`), the scissor cut to the piece. Targets staged otherwise (depth of `pipe_zs_words`,
+`pipe_tex_read`, further tiled targets) are read once for the whole box before the first piece and written once after
+the last; their rows are decoded and encoded once. Views of textures and of targets in place (`cpu_tex_view`) are asked
+once for all pieces and ended (`cpu_views_end`) after the last. A piece refused after the first leaves the pieces before it written,
+and the access fails, as a hardware draw lost midway. The edges in pixels must be even in x and y, so the 2x2 quads and the mipmap level stay those of
+the whole target; a format whose tile is not a whole, even number of pixels is not cut. Everything else stays where it is
+for the whole target: coordinates, the line stipple counter (it counts from the primitive's first pixel, not from the
+first one written), point sprite coordinates (from the point's centre) and the polygon stipple (anchored to the window).
+Primitive and statistics queries count the vertex stages once, in the first piece, fragments and samples per piece; draws
+with stream output or stores of their shaders are refused (`kErrNotImpl`) when their box crosses a tile, they would
+repeat; within one tile they run at once. Copies through `color_rows`, the CPU 2D
+paths (`CpuTarget::run` in draw2d.cc, clipped per piece by `sw2d::composite` and `sw2d::text`) and readbacks take the
+same pieces (`color_pieces` in color_view.h).
+
+A CPU blit into tiled colour goes through `SwLayouts` also without `view_tile_w`: one view of the box, read and written
+back, instead of a copy read before and written after; the pixels are the same.
+
+Depth and stencil targets in a driver layout are neither read nor written by a draw without depth, stencil or depth
+bounds test (GL 2.1 4.1.6: no depth writes without the test), nor by a clear without depth or stencil.
+
+Copies of the box are temporary, made for one draw and dropped after it; nothing is kept per texture or target.
+`cpu_tex_view` may open apertures for its views (the HDP surfaces of the R300, which show macro tiles as rows);
+`FbDev::cpu_views_end` closes them after each series of views. Memory without a CPU mapping (high heaps of the Wildcat,
+Glint, FFB) keeps a fixed-function draw on the hardware in its closest mode and refuses a draw of programs.
+
+**Feedback loops.** A draw may sample a texture one of whose levels is its target. Software reads the texture in place
+while it writes the target in place through the same view (on the R300 the same HDP surface) or into a copy of the box
+that is written back after the draw. A fragment that reads only the texel it writes gets the value from before the draw,
+as GL 4.6 section 9.3.1 defines after a texture barrier, and levels outside the texture's base and maximum level are no
+feedback loop. Other reads of texels the draw writes are undefined in GL (9.3.1) and get either value; nothing is
+refused (`swlay_test` and the R300 rig, "feedback").
+
+**Cost of a software draw.** One `gpu_wait_idle` (the queue drains), the CPU raster of the box, and for tiled colour or
+`driver_zs` depth the transfer of the box both ways. The first draw of a fixed-function state builds two IR programs and
+a software shader; a program builds its software shader at its first software draw. Draws the hardware does exactly cost
+one cached comparison. On the R300 the box of a program's draw is mostly the viewport, so a full-window draw with
+derivatives copies the window's depth twice and draws it on the CPU.
+
+**Not covered.** Wide and smooth lines, smooth points and depth clamp are turned into triangles by tnl before the batch,
+so software draws them as tnl made them. Batches are in host byte order and the software pipe reads them as
+little-endian: big-endian hosts are open. Bump mapping (`kBump`), 3D or cube shadow textures and units the software
+sampler cannot address keep the closest mode.
+
+Notes of the vertices (`fixed_batch_exact`), all drawn in software, none is common in games of the time: projective
+coordinates on two units (s3-savage, sis-315, via-unichrome, matrox-mga), the G200's doubled vertex colours above one
+half (matrox-mga), interpolated alpha, saturated colour sums and coordinates beyond the sampled range (3dlabs-permedia,
+which runs its triangles without sending them), colour sums above one (3dfx-voodoo), values beyond the setup's range
+(s3-virge), linear filters on levels that are not square (nv-riva NV3, also the levels below 4x4 of square textures).
+
+**Depth encodings.** Floating depth with a short mantissa and packed stencil words of fewer bits are tested in place:
+`pipe::DepthCodec` has the driver's rounding of a window depth to its depth bits (`enc`), the depth of stored bits
+(`dec`, for the bounds test and for words that do not sort as integers), and the place and width of the stencil. Stencil
+results above the top of fewer bits saturate for increments and keep their low bits otherwise. The SiS 315 stores Z24S8
+as an unsigned float E7M17 (in place), the VPro EyeZ24 of its scaled depth beside a stencil plane (staged with the
+stencil in bits 31:24), the Kyro D28S4 with a zero marker that sorts above every depth (`ordered` false, staged).
+gpu-srv never assumes the place of the depth bits in a word of the driver: staged rows of `pipe_tex_read`/
+`pipe_tex_write` are in the pipe format (Z24S8: depth in bits 23:0), views in place and the staged words of
+`pipe_zs_words` carry the driver's codec, which software draws and clears both honour (R3xx Z24S8: depth in bits 31:8,
+stencil in 7:0).
+
+**Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout.
+`fixed_exact_by_notes()` (fb_drv.h) runs the driver's state translation with the `mode_missing` notes taken; state
+functions with side effects (they write registers) first need a pure part for the query. The driver rigs draw their
+random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the scenes drawn in software; a rig sets
+`hw_wait_idle` as the probe does, since gpu-srv waits with it before the CPU draws.
+
+| Driver | Colour | Depth | Textures | Hooks |
+|---|---|---|---|---|
+| gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
+| gpu-srv programmable test card (`swlay_test`) | tiled | Z24S8 words (`pipe_zs_words`) | tiles as `texel` or padded rows | `sw_layouts`: dispatches, declined clears, geometry stage textures, feedback loops, accesses cut at tiles of in-place views (`view_tile_w`), all through the command path |
+| ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
+| ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
+| amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs` in place through an HDP surface: Z24S8 in the card's words (`kZ24S8Codec`), its zmask resolved first, Z16 in the pipe's | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |
+| number9-i128, sis-300, via-unichrome, matrox-mga | linear | linear | rows | both |
+| rendition-verite | linear | linear | rows at the aperture's pixel size, else the engine's word order as `texel` | both |
+| intel-i915 | linear | linear | linear rows | candidate, pure state function (Intel work paused) |
+| intel-i740 | linear | Z16 rows behind a fence (`driver_zs`, `pipe_tex_read`) | AGP pages in the tiles of Intel's HAL as `texel` | both; the query leaves the fences alone |
+| smi-lynx3d | linear | linear | tiles of 16 bytes by 8 as `texel` | both; prepare has a query mode without the texture padding |
+| 3dlabs-permedia | linear | linear | rows, patched layouts as `texel` | both |
+| nv-riva (with NV3) | linear | linear or own | swizzled and NV3 Morton squares as `texel` | both; the query takes no tile region |
+| s3-savage | tiled | tiled (`pipe_tex_read`) | DRI1 tiles and DXT blocks as `texel` | both |
+| s3-virge | linear | linear | rows of the level squares | both; the query leaves the padding alone |
+| 3dfx-voodoo | tiled | tiled (`pipe_tex_read`) | rows, levels stretched to 8:1 as `texel` | both |
+| 3dfx-voodoo Voodoo Graphics, Voodoo2 | the buffers of the mode, through the LFB (`color_cpu_begin`) | Z16 of aux through the LFB (`pipe_tex_read`) | TMU memory without CPU reads: textured draws keep the closest mode | both |
+| nv-nv1 | canvas | none | rows | both; the query writes no registers |
+| sis-315 | linear | Z24S8 as E7M17 words in place (`DepthCodec`), Z16 linear | rows | both |
+| sgi-vpro | linear (host copy, written back before) | EyeZ24 and the stencil plane of the host copy, rows from the bottom, as words (`pipe_zs_words`) | host rows, BC1 - BC3 in rows of blocks | `fixed_exact` |
+| powervr-kyro | linear | D28S4 words, which exist between scenes only: the scene ends first (`pipe_zs_words`) | none: textured draws keep the closest mode | both; fog and two-texture batches checked |
+| sgi-impact | tiled (driver's view) | board Z buffer, no CPU path: draws with depth keep the closest mode | TRAM: textured draws keep the closest mode | `fixed_exact` |
+| 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
+| trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
+
+Closest modes a driver keeps on common paths also with `fixed_sw` on, where a software draw would cost too much
+(documented deviations):
+
+- ati-mach64: fog with blending, fog on a target with alpha, texture alpha with fog, the alpha of a texture without
+  alpha, the filters of two textures (no blend between levels, no nearest minification, no levels of the second one),
+  a nearest filter blended between levels, and GL_CLAMP with linear filters. Games of its time use these on most
+  draws. To fix each, the draw would go to the CPU.
+- rendition-verite: one level of detail per triangle and trilinear filters (mipmapped games of its time), GL_CLAMP
+  with linear filters (edge clamps of every sky box and HUD texture).
+- via-unichrome, sis-300, nv-riva NV04 to NV2x, s3-savage: GL_CLAMP with linear filters, as above. NV3 also draws
+  linear filters between levels with the nearest level, the only mipmap filter of its games.
+- number9-i128: GL_CLAMP with linear filters; trilinear filters with blending, alpha test, fog or a raster operation,
+  where the trilinear pass takes the blender (most mipmapped draws of its games blend or fog).
+- matrox-mga: fog without the WARP microcode (trapezoid path of the Mystique, fog on most draws of its games), mipmap
+  levels beyond five on the G200 and after one of 32 bytes on the G400. The Millennium MGA-2064W has no texture unit:
+  textured draws come untextured (note "textures"; with `fixed_sw` they go to the software pipe).
+- smi-lynx3d: the units a chip lacks (texture, depth buffer, bilinear filter, mipmaps, blending, depth test without
+  writes): without them every draw would go to the CPU. Also level chains that end at 8 texels and GL_CLAMP with
+  linear filters.
+- 3dlabs-permedia: trilinear filters with two textures, wrap modes the chip lacks and the border of a one-texel level,
+  common on multitextured and small mipmapped draws.
+- s3-virge: nearest filters between levels instead of linear ones, border clamps for the other clamp modes and one
+  wrap mode for s and t; ViRGE games use them on nearly every textured draw.
+- 3dfx-voodoo: trilinear filters (one pass on one TMU), one filter for both directions with mipmaps, GL_CLAMP with
+  linear filters: Glide games draw these on most textured triangles. The Voodoo2 also draws mirrored repeat as
+  repeat (its tLOD has no mirror bits), as does Voodoo Graphics. This and its other textured closest modes stay in hardware with `fixed_sw` on,
+  because TMU memory is write only (spec 10): software has no CPU view of the texture (`pipe_sw[kept:texture layout
+  without CPU view]`).
+- nv-nv1: painter's order instead of a depth buffer, the NV1 has none; every draw with depth would go to the CPU.
+- sis-315: GL_CLAMP with linear filters.
+
+DOT3_RGBA with an `ALPHA_SCALE` of its own: the alpha portions of register combiners have no dot product. nv-riva NV2x
+draws it in hardware with two stages, the first the dot product at the alpha scale into spare1 with its blue to alpha
+(`kRcAbBlueToAlpha`), the second the colour at its scale with alpha from spare1; four units take at most eight stages.
+sis-315 draws it in software: the alpha word of its DOT3_RGBA is known only as the traced constant of the ICD, whose
+fields, the scale included, are open (docs of the Mesa driver, DRIVER-NOTES.md).
+
+Former silent deviations are notes now, decided by the same rule:
+
+- matrox-mga: mipmap levels beyond five (the G200's five texture origins) and after one of 32 bytes (the G400 computes no
+  smaller level): kept, every full chain of a mipmapped draw has them. Fractional `min_lod` and `max_lod`, which the level
+  range stands for: software, games of the time leave the clamps at their defaults.
+- nv-nv1: SrcAlpha blending with an alpha that comes from texels (`texel_alpha()`, the arguments each mode reads): the
+  betas interpolate the alpha of the control points of a patch. A 16x16 texture of varying alpha on 128x128 pixels
+  differs in 5471 of them (`test_texel_alpha`). Software: blended textures with alpha are a small share of the draws.
+
 ## Matrox
 
 `state.h` makes register values of the state, `driver.cc` sends them. The G400 has two texture units with a combiner
 each; GL_BLEND and some interpolations take both. The G200 has one unit with fixed modes. Vertices go through the WARP
 where its microcode is loaded, otherwise through the trapezoid registers with corners on whole pixels, without fog, a
-second texture, or stencil. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
+second texture, or stencil. The Storm chips (Millennium MGA-2064W, Mystique MGA-1064SG, Millennium II MGA-2164W) have only the
+trapezoid path; the 2064W has no texture unit and sets modes through a TI TVP3026 DAC, as the 2164W. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
 
 Runs on a PCI G450 in a K6-III (glsuite, glbench, Quake), the other cards only on the model in `test/emu.h`. What this card showed:
 
@@ -452,9 +701,11 @@ of all units as sources, and cube maps. The hardware lacks 3D textures, mipmaps 
 two (`kPipeFixedRect` allows texture rectangles only), levels of cube maps, separate alpha blending and stencil state for
 back faces.
 
+A dot product with RGB_SCALE or ALPHA_SCALE is scaled by the next combiner when that one samples no texture; otherwise,
+and on the last unit, gpu-srv draws it in software (`fixed_exact`, see above).
+
 Depth buffers of the R100 and RV200 are always tiled. The driver says so with `pipe_zs_size`, clears them with a
-rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`. The triangle commands take them
-for linear, which is only right on the RV100 and for whole clears.
+rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`.
 
 Tested on a model of the card only. Not certain are: coordinates far outside of the target, the corners of pixels (Mesa's
 offset of 1/8), the address of a tiled pixel seen by the CPU, the bit order of the polygon stipple, the layout of DXT
@@ -477,9 +728,6 @@ Tested on a model of the chips only, for the layouts of the i915 and the i945. N
 linear on the screen, the row order of the stipple, linear depth buffers (Mesa tiles them), targets at any level of a
 texture, 3D textures less than four texels wide and compressed cube maps less than four texels wide on the i915, overlapping
 2D copies, anisotropic filters, and where magnification ends with different filters.
-
-The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
-instructions). They are not corrected, as step 5 removes them.
 
 ## Reusing vertex and index data
 
@@ -505,11 +753,14 @@ are needed for geometry caching.
 | Drivers | Change |
 |---|---|
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| 3dfx-voodoo | new, the one draw function only: Banshee and Voodoo3 at 16 bpp, VSA-100 at 16 and 32 bpp; colour (`color_layout`) and depth (`pipe_zs_size`, depth textures) in tiles, depth on an odd page, `set tile_zs 0` for linear depth. Voodoo2 at 16 bpp through its command FIFO: the two colour buffers and aux of the mode are the only render targets, placed BOs (`hw_bo_place`), shown by swapbufferCMD; textures in the high heap of TMU memory, copied to every TMU; no stencil. Voodoo Graphics the same through register writes in the PCI FIFO (the packets executed by the driver), triangles with gradients the host computes, texture writes in whole words |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
 | [mali-400](pine-a64-plus.md#scope-of-acceleration) | Utgard compiles selected shared IR vertex programs, bins triangles, interpolates color, tests depth and presents by GPU copy or direct writeback to a flippable frame |
 | intel-xe, intel-gen6 | none |
+| number9-i128 | new: Revolution IV (T2R4), display lists, one texture unit, `draw_tris` |
+| intel-i740 | new: `draw_tris` in batches of AGP pages bound through the kernel's GART (`kDevMapAgpGart`), the instruction encoding traced from Intel's Win9x Direct3D HAL (`i740_3d_regs.h`); one texture unit, textures in AGP pages only, colour and Z16 in local memory, Z16 behind a fence |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
 them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
@@ -517,7 +768,7 @@ control, and have no vertex shaders. What is missing, with rough sizes in lines 
 
 | Driver | Shader compiler | Pipe hooks and state | Note |
 |---|---|---|---|
-| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only |
+| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only; Z24S8 depth textures sample 16 bits of depth on R3xx/R4xx (no 24-bit integer texture format, fp24 shader), while GL_TEXTURE_DEPTH_SIZE reports the 24 bits stored, which GL defines as the stored resolution and has no cap for the sampled one; R5xx samples 24 bits (TX_FMT_24_8, UNVERIFIED) |
 | amd-r600 | VLIW5 instruction groups, clauses, control flow stack, register allocation: 3500 | 3000 | no code generator of another driver fits; instruction encoding is there |
 | intel-i965 | `intel-xe/eu` encodes Gfx4 and Gfx4.5, but selects no code for them: 1000 for messages, payloads and flow control, and 1000 for the programs that set up, clip and split primitives | 2000 with ring and memory | `intel-common` starts at Gen6; the simulator of the shader tests can be extended |
 
@@ -527,12 +778,75 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
 2. [x] matrox-mga, without the old hooks
-3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
-   of steps 4 and 5, see the table in libGL above
+3. [x] libGL sends the fixed-function state
 4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
-5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
+5. [x] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed, with the
+   CPU vertex path and the plain texture buffers of libGL. amd-r300, amd-r600 and intel-i965 draw 2D only until step 4,
+   GL runs on the software pipe there
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
+
+## Screen depths
+
+The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and sets them in `gpu/drivers/fb_drv.h`:
+
+| Depth | `FbDev::fmt` | `bpp` | Bytes |
+|---|---|---|---|
+| 8 | `Fmt2d::kRgb332`: red in bits 7..5, green 4..2, blue 1..0, TrueColor through a fixed palette | 8 | 1 |
+| 15 | `kXrgb1555` | 16 | 2 |
+| 16 | `kRgb565` | 16 | 2 |
+| 24 | `kRgb888`, packed bytes B, G, R | 24 | 3 |
+| 32 | `kXrgb8888` (default), or by `set_format`: `kXbgr8888` (the bytes R, G, B, X) or `kRgbx8888` (X, B, G, R) | 32 | 4 |
+
+- **`depths`:** the depths `hw_set_mode` takes, as `kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32`. The default is
+  `kDepth32` only.
+- **`hw_set_mode(dev, width, height, depth)`:** programs the CRTC and DAC for one of them and sets `width`, `height`,
+  `pitch` and `set_depth(depth)`, which fills in `fmt` and `bpp`. It returns false for anything it cannot do and leaves
+  the old mode.
+- **Probe:** the driver chooses the depth of its first mode itself, for example the largest one whose front buffer,
+  back buffer and depth buffer fit into its VRAM, and calls `set_depth` for it. gpu-srv derives `fmt` from `bpp`
+  (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
+- **Other channel orders:** a display that reads 32-bit pixels in another order calls `set_format` after `set_depth`
+  (`set_depth` keeps it at 32 bpp). `kRgbx8888` is the big-endian word 0xXXBBGGRR of Sun FFB/AFB; its X byte (their
+  window ID plane) is never alpha: 2D writes it as 0, the software pipe leaves it alone, and a driver that keeps window
+  IDs maps an aperture that leaves it alone. Its pipe format is `kX8B8G8R8Unorm` (bytes X, B, G, R, alpha reads 1), the
+  layout the FFB engine writes whatever target format is set: a driver reporting `kFmtCapRender` for it gets windows
+  in `kRgbx8888` that it renders and flips, and gpu-srv reads them back; otherwise windows stay 32-bit and gpu-srv
+  converts them at present. 2D on `kRgbx8888` stays on the CPU. With `kXbgr8888` windows render in it
+  (`kR8G8B8A8Unorm`) and flip.
+- **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
+  ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
+  used: `docs/tga/NOTES.md`). Colour index modes are not offered.
+- **Byte order:** the formats are little-endian pixel words in memory on every CPU (`kXrgb8888` is the bytes B, G, R,
+  X; 16 bpp has the low byte first), and gpu-srv, the software pipe and the CPU paths write them so on big-endian hosts
+  too. A display that reads other byte orders is set to this one by its driver (bochs-vbe: the QEMU framebuffer
+  endianness register, which QEMU starts big-endian on ppc and sparc64). Of big-endian pixel words only `kRgbx8888` is
+  defined.
+- **Direct colour at 15, 16, 24 and 32 bpp:** the driver loads its gamma table as an identity ramp, at the index the
+  DAC uses at that depth.
+- **2D hooks:** `hw_fill_rect` and `hw_blit_2d` get surfaces of the screen's pixel size, `hw_blit_mono1bpp` surfaces of
+  its format; `pitch_px` counts such pixels and colours are pixel values of the screen's format (0x00RRGGBB at 32 bpp).
+  A 2D engine set up for the screen's depth can take them as they come. `hw_fill_area` and `hw_copy_area` take any
+  pixel size.
+
+Clients choose a depth with `DrmOp::kModeSetCrtc` (`DrmReq::bpp` holds the depth, 0 keeps the current one) or
+`mode <width> <height> [depth]` written to `/dev/fb0/ctl`. Mode lists count the frame at the smallest depth the driver
+has. `kGetResources` and `kModeSetCrtc` return the screen's `Fmt2d` in `DrmResp::shm_id` (`Drm2d::fmt`), `/dev/fb0/ctl`
+shows `fmt=`, `depth=` and `depths=`. bochs-vbe implements all five depths (8 bpp with the VGA DAC of the std VGA).
+
+Colour buffers take the format of a screen depth in `DrmReq::fmt` (see `include/abi/drm.h`) and render as
+`gpu::fmt2d_color()` of it: `kB8G8R8Unorm` at 24 bpp, `kB2G3R3Unorm` at 8 bpp (the software pipe renders both; drivers
+list what they render in `kFormatCaps`). One in the screen's format flips; any other is converted when it is presented.
+The screen formats sample and bind as images only where the driver reports `kFmtCapTexture` for them, as the stencil
+view `kS8Uint` (`pipe::fmt_texture_by_caps()`); gpu-srv answers `kErrNotImpl` for them elsewhere. At the fixed level
+libGL stores `GL_R3_G3_B2` and `GL_RGB8` textures in them where the pipe samples them with filtering, else in the
+formats it took before (`kB5G6R5Unorm`, the device's RGB format or `kB8G8R8A8Unorm`), as GL allows.
+libGL creates its window buffers in the screen's format when the pipe renders it, like a GLX visual of the screen's
+depth, and reports their channel sizes in `GL_RED_BITS` and the others; else they are 32-bit and converted at present.
+`KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered. Vulkan swapchains keep
+`VK_FORMAT_B8G8R8A8` images on every screen and are converted when presented at other depths: the GPUs Vulkan runs on
+drive 32 bpp screens, where they flip. wm-srv composes into scanout buffers of the screen's format, the text console
+draws into one, and both flip them.
 
 ## Colour buffers in the driver's layout
 
@@ -545,7 +859,7 @@ Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a pla
 | `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
 | 0, unknown | linear, as today | | |
 
-The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
+The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw` or, at the fixed level, `draw_tris`. `tile_scanout`
 starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
@@ -557,6 +871,9 @@ reads them, so `shows` is false and flips copy. Without `color_layout` they get 
 the server, which the GPU does not reach.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
+`pipe_tex_align` and `pipe_zs_align` give the alignment of such a BO in GPU memory, a power of two (default 4 KiB), for
+layouts that need more, such as fence regions aligned to their size. gpu-srv honours it in every heap, in system pages and in
+the questions to `hw_bo_place`.
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
 through the CPU. A driver that also takes linear textures sets `FbDev::linear_tex` and gets the setting `tile_tex`, which
 starts on. Like the others it decides about new textures only.
@@ -572,7 +889,7 @@ client's row length, and Vulkan's linear images live in client memory, tight, as
 | `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |
 | `color_show` | shows such a buffer, with its own tiling and pitch; `hw_set_scanout` stays for linear rows |
 | `color_2d` | fills, copies and 1 bpp text with the 2D engine |
-| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU |
+| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU; with `view_tile_w`/`view_tile_h` only within one tile |
 
 - The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
   get the `tiling`, so that the driver can draw to the buffer, sample and copy it.
@@ -598,6 +915,7 @@ A hint is never a promise. Every use has to give the correct picture, only the s
 | target and scanout | flip with another size than the screen | copied to the screen in the same way |
 | no hint | drawn to, flipped | linear, as today |
 | any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
+| any tiled one | blit that a fixed-function driver declines (conversion, scaling, mirroring) | by the CPU through `color_cpu_begin` |
 | any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
 | any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
 
@@ -662,9 +980,117 @@ Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of 
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
+## Video memory the driver places
+
+Some cards render only to fixed places: the Wildcat II draws into its two screen windows and the depth window behind them,
+the FFB into its frame buffer planes. Such a driver sets `FbDev::hw_bo_place` (with `hw_bo_unplace`), and gpu-srv asks it
+for every BO that would go into video memory: colour, depth, textures and linear BOs (buffers, 2D surfaces), with kind,
+size, pitch, usage hints and the layout `color_layout` chose. The handle 0 alias of the firmware's framebuffer and textures
+in the GPU-only heap (`high_start`) are not asked.
+
+- True places the BO at the offset the driver returns, aligned like a heap allocation. gpu-srv never gives that range to its
+  heap. Once the GPU is done with the BO (the same fences and waits as for heap ranges), it calls `hw_bo_unplace`, and the
+  driver can place the next one there.
+- False means "not in video memory": the BO gets system memory, as when video memory is full. A flippable buffer with
+  `kGemFlagScanout` has no such fallback and its creation fails.
+- A driver without the hook keeps the heap. With it, gpu-srv has no heap at all, also not for the staging memory of the 2D
+  paths and `vram_take`, which then fail as when video memory is full; drivers that render anywhere have no reason to set it.
+  `vram_bytes` stays the size of the aperture, which bounds the offsets of placed BOs and the mode list.
+- The driver decides with its own knowledge of the mode: the Wildcat places a screen-size colour buffer with the layout pitch
+  in the second screen window and a screen-size depth buffer in the depth window, one client at a time, and refuses the rest.
+  The FFB refuses linear BOs.
+
+Fixed-function drivers whose textures live in memory the CPU does not reach (the Wildcat's texture memory) set `high_start`,
+`high_end`, `high_write` and `high_read`: their driver-layout textures then come from that GPU-only heap, as the textures of
+`pipe_draw` drivers do. Uploads and reads go through `pipe_tex_write` and `pipe_tex_read`.
+A driver whose depth buffer lives in such memory (the local buffer of the GLINT MX) also sets `zs_high`: depth/stencil
+surfaces then come from the GPU-only heap, after `hw_bo_place` was asked and before the VRAM heap and system memory. Every
+allocation is announced with `high_write(off, nullptr, bytes)` as for textures. The CPU has no view of them: uploads, reads
+and copies go through `pipe_tex_write`/`pipe_tex_read` for a `driver_zs` layout, else through `high_write`/`high_read`. Either
+may decline, which fails only that CPU access.
+
+`sh gpu/gpu-srv/test/run_place.sh` checks placement with a mock card of two screen windows and a depth window: the first client
+gets both, a second one system memory, a linear buffer is refused, released windows go back to the driver and not into the
+heap, and a client that leaves releases what it held. `FIXED_HIGH=1 objs/fixed-test/fixed_test` runs the fixed-function test
+with the textures and the depth buffer in a GPU-only heap.
+
+## One gpu-srv per card
+
+Each display device has its own gpu-srv process, which serves `/dev/dri/cardN` and `/dev/fbN` (`ctl`, `data`, `modes`,
+`edid`). A crash, a reset or a reload of one card leaves the others alone, and each instance knows only its own device: its
+buffers, clients, losses and hooks such as `hw_last_client` are those of that card.
+
+init reads `/dev/pci` and counts the display devices: class 03, and the 3dfx Voodoo Graphics and Voodoo2 add-ons, which
+have class 04. With fewer than two, one gpu-srv starts without arguments as before: it probes every device and serves
+card 0. With two or more, init starts one instance per device (`user/init/main.cc` `plan_gpus`):
+
+- card 0 is the console card: the first VGA-class device to which legacy VGA is routed (I/O and memory decoding on, VGA
+  enable set in every bridge above it), else the first device. It gets `pci=BB:SS.F card=0 console`. Only the console
+  instance may also take the firmware framebuffer, the platform displays, a render add-on (PowerVR PCX2) and the headless
+  fallback, so a console card without a driver still shows the boot framebuffer.
+- the other devices follow in `/dev/pci` order as card 1, 2, ... with `pci=BB:SS.F card=N`. An instance probes its device
+  in the one probe table (`gpu/drivers/probe.cc`, native drivers, then the fallback ones) and ends with status 0 and
+  "no driver for BB:SS.F" if none takes it. The number stays with the device: card N is the Nth device found, so a
+  device without a driver leaves a gap.
+
+`gpu/drivers/probe_scope.h` parses the arguments into `fb::g_probe_scope`; `tests/host/probe-scope` checks the parser and
+that an instance maps only its device. The console card is chosen in user space; the firmware framebuffer's device would be
+a better hint, but no interface tells its address yet. A platform display beside two PCI cards is reachable only through
+the console instance's fallback.
+
+Rights: only the card 0 instance has `kCapConsole`, with all ports, the boot framebuffer and the legacy VGA ports.
+- init starts the others stopped with `kCapServer` only. It binds their device to them (`bind BB:SS.F gpu-srv <pid>`)
+  and then continues them, as devmgr does with drivers (`ManagedSvc::pci`, `bind_and_run`). This also holds for restarts
+  and for `load`. `/proc/<pid>/status` shows `caps=0x2`.
+- The binding gives them their device's interrupt, DMA, configuration space, and the ports of its I/O BARs
+  (docs/device-model.md).
+- Such an instance cannot bind its device again. After a failed probe it therefore keeps the binding, where the console
+  instance would unbind it.
+- `vga::port_io()` without an I/O BAR base (`gpu/drivers/common/vga_io.h`) is not `ok()` on other cards than card 0.
+  This is how the drivers that need the legacy ports behave there:
+  - cirrus-laguna leaves SR07, GR06-0B and MISC alone, as on non-x86. Its MMIO covers the rest of the mode.
+  - via-unichrome refuses the card: the MMIO VGA registers need SR1A through the ports.
+  - trident-3dimage and smi-lynx3d need the ports only when the firmware left their MMIO undecoded; they refuse the
+    card then.
+  - bochs-vbe refuses a device without its BAR2 MMIO, because its VBE ports 0x1CE/0x1CF would reach card 0.
+- Drivers that reach the VGA registers through an I/O BAR alias (3dfx Banshee and Voodoo3 BAR2 + 0xc0, SiS BAR2 + 0x40,
+  number9-i128, vmware-svga BAR0) or through MMIO work on every card.
+- The two-display test checks the rights of card 1. QEMU cannot test a second card with an I/O BAR: its vmware-svga, cirrus
+  and ati-vga have their own VGA core, and a second VGA core is refused ("duplicate SaveStateEntry id=vga"). The tasktest
+  covers the I/O BAR grant with `pci-testdev`.
+
+`/proc/svc` commands take `gpu-srv` for every instance and `gpu-srv@N` for the one of card N: `start`, `stop` and
+`load gpu-srv@1 /nfs/x86_64/bin/gpu-srv` (each instance is reloaded with its own arguments). init reaps the instances of
+cards 1 and up and restarts them after a crash like other daemons; card 0 is handled as before.
+
+`gpu=boot` on the kernel command line keeps every GPU driver off, native, platform and render-only ones: gpu-srv serves the
+framebuffer that the firmware or loader set up (VBE, UEFI GOP, Multiboot, device tree) in its mode, drawn by the CPU.
+Without such a framebuffer the console stays in text mode. Meant for cards whose driver does not work.
+
+Clients use card `GPU_CARD` from the environment, 0 without it: libGL, libvk, `Drm2d`, term, libSDL and glbench open
+`/dev/dri/card$GPU_CARD` and `/dev/fb$GPU_CARD`. libGL uses wm-srv only on card 0, where the desktop is. Programs that
+follow the console, wm-srv among them, keep card 0. `GPU_CARD=1 gldemo` draws on the second card.
+
+### Multiple CRTCs per card
+
+Drivers that drive more than one display pipe implement `FbDev::hw_crtc_count`, `hw_crtc_info`, `hw_crtc_get_modes`,
+`hw_crtc_get_edid`, `hw_crtc_set_mode`, `hw_crtc_set_scanout` and `hw_crtc_detect` (`gpu/drivers/fb_drv.h`). When a
+driver reports more than one CRTC, `kGetResources` advertises `kDrmCapMultiCrtc`.
+
+- `DrmOp::kModeGetCrtcs` writes an array of `DrmCrtcInfo` (64 bytes each: id, connector kind, name, flags, active and
+  preferred geometry, bound GEM handle and scanout origin) into client SHM; single-CRTC drivers synthesize one entry for
+  CRTC 0.
+- `DrmReq::target` selects the CRTC index (`0` = primary) on `kModeGetModes`, `kModeGetEdid`, `kModeSetCrtc` and
+  `kPageFlip`. `kModeCrtcDisable` turns off a secondary CRTC; `kModeCrtcClone` (or `handle = 0`) mirrors CRTC 0's active
+  scanout and follows its page flips; binding a VRAM GEM BO with `(x, y)` drives an independent or extended viewport.
+- `/dev/fbN/crtcs` lists all CRTCs as text; `/dev/fbN/ctl` accepts `crtc <id> detect`, `crtc <id> clone`,
+  `crtc <id> <width> <height> [depth]` and `crtc <id> off`.
+- `intel-poulsbo` exposes CRTC 0 (built-in LVDS on Pipe B) and CRTC 1 (external SDVO-B on Pipe A: VGA on Sony VAIO P,
+  HDMI/DVI with CEA-861 AVI InfoFrames on Nokia Booklet 3G).
+
 ## Clients
 
-A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,
+A client of gpu-srv is an open of `/dev/dri/cardN`, not a process. The server serves the path with `kServeOpenNotify`,
 answers each `kOpen` with a new fid and gets one `kClose` when the last descriptor of that open is closed, also when a
 fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
 (`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one
@@ -712,7 +1138,9 @@ release of objects that a driver has no hook for. A buffer of 64 KiB or more is 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
 
 - `DrmOp::kResetStatus` writes a `DrmResetStatus`. Its counts only grow, so a context or device keeps those of its
-  creation and compares. `DrmResp::size` of `kCsSubmit` is their sum, which needs no request of its own.
+  creation and compares. `DrmResp::size` of `kCsSubmit` is their sum, which needs no request of its own. A submission
+  whose answer is not read (libvk: `kSqeFlagWaitReply`, one IPC) sends the sum it knows in `DrmReq::handle` with
+  `kCsSubmitLosses`; the server answers `kErrReset` when the file's sum differs at the end of the stream.
 - guilty: only this client had work in the request that hung. innocent: its work was queued behind it. unknown: several
   clients shared the request, or the driver cannot tell. `kResetGpuDown`: the reset failed, nothing runs any more.
 - A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
@@ -734,7 +1162,9 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
   fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
-  lives on. What a driver cannot do has to show in the limits, features and format properties before.
+  lives on. `kErrReset` and `kErrTimedOut` of a submission mean lost; other errors can also come from the kernel for a
+  server that is gone, so libvk asks `kResetStatus` then, and no answer, `kResetGpuDown` or changed counts mean lost.
+  What a driver cannot do has to show in the limits, features and format properties before.
 
 A driver that gives its ring or channel up (amd-gcn, intel-gen6, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
 `ok` false and sets `FbDev::hw_lost` until it has a new ring. The device is lost, with no new error code:
@@ -764,15 +1194,19 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp,
   also from start values with an error of 2^-14.
 - `f64_test` (not in the repository) runs SPIR-V modules with Float64 from glslang and glslc on the interpreter.
-- `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
-- `glsuite --precision [batches]` (`user/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
+- `glsuite` (`tests/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `glsuite --precision [batches]` (`tests/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
   functions of GLSL against the table in section 4.7.1 of GLSL 4.60, with the error closest to its limit; doubles against the CPU.
-- `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
+- `glsuite --gl43 [part of a name]` (`tests/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
-  `spirv_*` run modules from `user/glsuite/shaders`, which `user/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
+  `spirv_*` run modules from `tests/glsuite/shaders`, which `tests/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
+- `gpu/core/util/test/run_tex.sh`: threads that sample one texture stage at once, as the raster and compute workers do,
+  under ThreadSanitizer.
+- `gpu/core/util/test/run_sw2d.sh`: software composition of every operator into every 2D format, more JIT spans than
+  any fixed cache holds.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
 - `gpu/gpu-srv/test/run_lost.sh`: a driver that loses its ring mid-work, also withdrawing its hooks: what is refused,
   what goes on, and opens before and after the new ring.
@@ -785,7 +1219,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   either, so the server reaps retired memory and shaders with the next allocation or shader, not when it goes idle.
 - `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
   guilty resets over two opens, the screen until the last open.
-- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+- `vklost` (`tests/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
   other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
@@ -796,6 +1230,15 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/3dfx-voodoo/test/run_voodoo.sh`: the same for Banshee, Voodoo3 and VSA-100. The model reads the command
+  FIFO from video memory and reports stale texel cache data, unset VSA-100 combine modes and vertices beyond 12.4. It
+  addresses colour, aux, 2D and desktop surfaces in tiled space as the spec describes it (17.3), and fails tiled bases
+  off a page. Voodoo Graphics and Voodoo2 have a model of their own from the Voodoo2 spec: init registers, PLLs,
+  DACs, the command FIFO with packet 3 setup, the triangle registers with start values and gradients, the LFB by lfbMode buffer roles, texture port writes (8-bit sequential,
+  byte disables) at the spec's level offsets, and swaps.
+- `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
+  lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
+  2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.
 - `gpu/drivers/intel-gen6/test/run_sysmem.sh`: GTT entries, flushes and pages of BOs in system memory, with the addresses, the
   pages or the budget used up.
 

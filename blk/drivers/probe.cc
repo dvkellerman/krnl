@@ -36,9 +36,14 @@ struct ClassDriver {
 constexpr ClassDriver kControllers[] = {
     {"cls=01:06", probe_ahci_pci},
     {"cls=01:08", probe_nvme_pci},
+    {"cls=01:07", scsi::probe_mptsas_pci},
     {"cls=01:00", scsi::probe_esp_pci},
     {"cls=01:00", scsi::probe_lsi53c8xx_pci},
+    {"cls=01:00", scsi::probe_mptsas_pci},
     {"cls=01:00", scsi::probe_aic7xxx_pci},
+    {"cls=01:00", scsi::probe_qla1040_pci},
+    {"cls=01:00", scsi::probe_qla2xxx_pci},
+    {"cls=0c:04", scsi::probe_qla2xxx_pci},
     {"cls=08:05", probe_sdhci_pci},
 };
 constexpr ClassDriver kFireWire[] = {{"cls=0c:00", sbp2::probe_sbp2_pci}};
@@ -55,7 +60,7 @@ struct Finder {
         // Several ports of the same PCI function share one controller.
         for (size_t i = 0; i < out->size(); ++i) {
             const BlkDev* d = (*out)[i];
-            if (d->usb_id) continue;
+            if (d->usb_id || d->unit) continue;
             bool counted = false;
             if (d->pci_bdf != kNoPci)
                 for (size_t j = 0; j < i; ++j) if ((*out)[j]->pci_bdf == d->pci_bdf) counted = true;
@@ -67,16 +72,22 @@ struct Finder {
         for (const BlkDev* d : *out) if (d->pci_bdf == bdf) return true;
         return false;
     }
-    // Takes a disk if its controller can be bound to this server.
+    // Takes the units of a controller if that can be bound to this server.
     bool add(BlkDev* d, uint32_t bdf) {
         if (!d) return false;
-        d->pci_bdf = bdf;
         char row[8];
         if (bdf != kNoPci) usr::pci_format_bdf(row, bdf);
         const bool ours = bdf == kNoPci || usr::pci_bind(ring, row, "blk-srv", pid) >= 0 || !d->release;
-        if (ours && out->push(d)) return true;
-        if (d->release) d->release(d, ring);
-        return false;
+        bool any = false;
+        while (d) {
+            BlkDev* next = d->next_unit;
+            d->next_unit = nullptr;
+            d->pci_bdf = bdf;
+            if (ours && out->push(d)) any = true;
+            else if (d->release) d->release(d, ring);
+            d = next;
+        }
+        return any;
     }
     uint32_t ports(uint32_t bdf) const {
         uint32_t mask = 0;
@@ -113,6 +124,14 @@ struct Finder {
         usr::for_each_pci_row(p, [&](const usr::PciRow& r) {
             if (full()) return false;
             if (r.len < 27 || in_use(r.bdf)) return true;
+            if (r.vendor == abi::kPciVendHp && r.device == abi::kPciDevHpSmartArrayG6) {
+                if (!by_id) return true;
+                abi::PciDevInfo info{};
+                if (usr::pci_map(ring, r.bdf, &info) == 0 &&
+                    (info.owner_pid == pid || (!info.owner_pid && usr::pci_bind(ring, r.line, "blk-srv", pid) >= 0)))
+                    probe_ciss(ring, info, *out);
+                return true;
+            }
             const PciBlkDriverEntry* exact = nullptr;
             for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == r.vendor && e.device == r.device) exact = &e;
             if (exact) {
@@ -139,6 +158,19 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             if (dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
             else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformDwMmc) (void)f.add(probe_dw_mmc(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformBcmSdhost) (void)f.add(probe_bcm_sdhost(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformIngenicMmc) (void)f.add(probe_ingenic_mmc(ring, dev, i), kNoPci);
+            else if (dev.kind == abi::kPlatformIngenicNand) (void)f.add(probe_ingenic_nand(ring, dev, i), kNoPci);
+            else if (dev.kind == abi::kPlatformEspScsi) (void)f.add(scsi::probe_esp_platform(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPdmEsp) (void)f.add(scsi::probe_pdm_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPerformaEsp) (void)f.add(scsi::probe_performa_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformNextEsp) (void)f.add(scsi::probe_next_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformM2Scsi) (void)f.add(scsi::probe_m2_scsi(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformX68kSpc) (void)f.add(scsi::probe_x68k_spc(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformMagicst2Scsi) (void)f.add(scsi::probe_magicst2_wd33c93(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformMagicst2Fdc) (void)f.add(probe_floppy_magicst2(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformF108Ata) (void)f.add(probe_f108_ata(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformAppleAns) (void)f.add(probe_apple_ans(ring, dev, i), kNoPci);
             return true;
         });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
@@ -169,11 +201,11 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
     if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
 
-    // Empty SATA sockets must not displace a boot disk or the fallback ramdisk.
+    // Empty sockets of controllers with a disk stay polled; a controller without any disk stays unbound
+    // for other drivers, and a scan takes it once a disk appears. They must not displace a boot disk or the ramdisk.
     const bool found = !out->empty();
     if (has_pci) usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
-        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 &&
-            (f.ports(r.bdf) || (!f.full() && !f.in_use(r.bdf))))
+        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 && f.ports(r.bdf))
             (void)f.ahci(r.bdf, AhciProbe::Empty);
         return true;
     });

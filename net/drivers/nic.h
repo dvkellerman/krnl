@@ -55,7 +55,10 @@ struct WifiStatus {
     uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
-    char       hw_diag[160]{};
+    uint32_t   rx_group_pn = 0, rx_unicast_pn = 0;
+    uint32_t   rx_group_invalid = 0, rx_unicast_invalid = 0;
+    uint32_t   rx_group_ok = 0;
+    char       hw_diag[320]{};
 };
 
 // Requests start the work and return; scan results and the link state tell how it went.
@@ -77,12 +80,43 @@ struct WifiOps {
 
 enum class NicBus : uint8_t { kPlatform, kPci, kIsolated, kUsb };
 
+// Hardware offload capability flags on NicDev::offloads.
+constexpr uint32_t kNicOffloadTxCsum4 = 1u << 0; // IPv4 TCP/UDP TX checksum offload
+constexpr uint32_t kNicOffloadTxCsum6 = 1u << 1; // IPv6 TCP/UDP TX checksum offload
+constexpr uint32_t kNicOffloadRxCsum  = 1u << 2; // Hardware-verified L4 RX checksum
+constexpr uint32_t kNicOffloadTso4    = 1u << 3; // IPv4 TCP Segmentation Offload (GSO/TSO)
+constexpr uint32_t kNicOffloadTso6    = 1u << 4; // IPv6 TCP Segmentation Offload (GSO/TSO)
+
+// Per-packet TX offload metadata passed to NicDev::tx_frame_iov.
+struct TxOffload {
+    static constexpr uint8_t kCsumL4 = 1u << 0; // L4 checksum field pre-filled with non-inverted pseudo-header sum
+    static constexpr uint8_t kTso    = 1u << 1; // TCP Segmentation Offload (gso_size = MSS)
+    static constexpr uint8_t kIpv6   = 1u << 2; // IPv6 packet (otherwise IPv4)
+    static constexpr uint8_t kUdp    = 1u << 3; // UDP packet (otherwise TCP)
+
+    uint8_t  flags = 0;
+    uint8_t  l2_len = 14;
+    uint16_t l3_len = 20;
+    uint16_t l4_len = 20;
+    uint16_t gso_size = 0;
+    uint16_t csum_start = 0;  // byte offset of L4 header (l2_len + l3_len)
+    uint16_t csum_offset = 0; // offset of checksum field from csum_start (16 TCP, 6 UDP)
+};
+
+struct LinkMode {
+    uint32_t mbps;
+    bool full_duplex;
+};
+
 struct NicDev {
     const char* name = nullptr;
     NicBus bus = NicBus::kPlatform;
     uint32_t unit = 0; // PCI address (pci_encode_bdf), number of the isolated /dev/etherN or id of the USB device
     uint8_t mac[6]{};
+    bool vlan_mtu = false; // accepts four extra bytes on the wire
     uint16_t mtu = 1500;
+    uint32_t offloads = 0;         // kNicOffload* capability bitmask
+    uint32_t max_tso = 0;          // max TCP payload per TSO superframe (0 = TSO unsupported)
     NicDma* dma = nullptr;         // memory released with the device
     const WifiOps* wifi = nullptr; // null for wired NICs
     uint32_t irq_id = 0;
@@ -94,9 +128,24 @@ struct NicDev {
     uint32_t rx_ring_size = 16;
     bool needs_rx_poll_sleep = false;
     bool irq_wait_broken = false;
+    bool rx_csum_ok = false;       // set by rx_pop() when hardware verified L4 checksum of current frame
 
+    // Opt in to a larger receive window and short cumulative ACK batches
+    // while the data queue still has outstanding frames.
+    bool (*defer_bulk_ack)(const NicDev* self) = nullptr;
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
+    // Optional zero-copy scatter-gather TX with hardware CSUM/TSO offload: hdr + p1 + p2 copied directly to DMA.
+    bool (*tx_frame_iov)(NicDev* self, abi::IoRing& ring,
+                         const uint8_t* hdr, size_t hdr_len,
+                         const uint8_t* p1, size_t len1,
+                         const uint8_t* p2, size_t len2,
+                         const TxOffload* offload) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
+    // Optional hint to pause new bulk TCP data while the NIC drains.
+    bool (*tx_congested)(const NicDev* self) = nullptr;
+    // Optional batched doorbells: called once after a burst of tx_frame* / rx_repost calls.
+    void (*tx_kick)(NicDev* self) = nullptr;
+    void (*rx_kick)(NicDev* self) = nullptr;
     bool (*rx_has_pending)(const NicDev* self) = nullptr;
     bool (*rx_pop)(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) = nullptr;
     void (*rx_repost)(NicDev* self, uint32_t token) = nullptr;
@@ -109,6 +158,10 @@ struct NicDev {
     void (*tx_poll)(NicDev* self) = nullptr;
     // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
     bool (*link_up)(NicDev* self) = nullptr;
+    // Optional negotiated mode while carrier is up. Zero speed means unknown.
+    LinkMode (*link_mode)(NicDev* self) = nullptr;
+    // Override the receive address. Keep mac[] as the permanent address for restoration.
+    int32_t (*set_mac)(NicDev* self, const uint8_t mac[6]) = nullptr;
     // Optional: change unicast reception while retaining broadcast and multicast.
     int32_t (*set_promisc)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
     // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
@@ -118,7 +171,8 @@ struct NicDev {
 constexpr uint64_t kDma32 = 1ULL << 32;
 
 // Zeroed contiguous memory of `nic` ending at or below `limit` (0 = anywhere); returns its VA or 0.
-uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0);
+uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0, bool wc = false);
+void nic_recycle_dma(NicDev* nic); // only after the device has stopped DMA
 void nic_free(NicDev* nic);
 bool nic_claim_irq(NicDev* nic, abi::IoRing& ring, uint32_t irq);
 
@@ -141,6 +195,9 @@ template <class T> struct NicProbe {
 };
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+// Lightweight DMA descriptor ordering: free on x86_64 TSO, proper barriers on weakly-ordered CPUs.
+inline void nic_dma_wmb() { __atomic_thread_fence(__ATOMIC_RELEASE); }
+inline void nic_dma_rmb() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 
 inline void nic_fast_copy(void* dst, const void* src, size_t n) {
 #if defined(__i386__) || defined(__x86_64__)
@@ -237,6 +294,7 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
 // Per-driver probe entry points (implemented in net/drivers/<name>/driver.cc).
 NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit); // /dev/ether<unit>
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
+NicDev* probe_starfive_gmac(abi::IoRing& ring, const abi::PlatformDevInfo& dev, uint32_t unit);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -248,17 +306,33 @@ NicDev* probe_ne2k_isa(abi::IoRing& ring);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_sunhme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_tulip_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_amic_mace(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_next_mb8795(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_x68k_neptune(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_intel_82596(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_davicom_dm9000(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_ioc3_eth_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool bnx2_firmware_ready(abi::IoRing& ring);
+NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool    intel_wifi_claims(uint16_t vendor_id, uint16_t device_id);
+NicDev* probe_intel_wifi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool    brcmfmac_pci_claims(uint16_t vendor_id, uint16_t device_id);
+NicDev* probe_brcmfmac_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_orinoco_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_airport_macio(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics);
+// Returns true if BCM5709 ports are waiting for the root filesystem.
+bool probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot);
+bool retry_bnx2(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics);
 // Appends USB adapters that were plugged in since the last call; cheap if there was no change.
 void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics);
 

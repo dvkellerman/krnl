@@ -243,7 +243,7 @@ uint32_t parse_u32(const char* s) {
         usr::close(ring, ffd);
     }
     char tbuf[64]{};
-    const int32_t tfd = open_retry(ring, "/mnt/note", abi::kOpenRead);
+    const int32_t tfd = open_retry(ring, "/mnt/note/note", abi::kOpenRead);
     if (tfd >= 0) {
         char* sbuf = shm_buf + 2560;
         sbuf[0] = '\0';
@@ -349,14 +349,12 @@ uint32_t parse_u32(const char* s) {
         drop();
         rx_len = mark = 0;
         closed = false;
-        cfd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        cfd = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
         if (cfd < 0) break;
         if (io(abi::OpCode::kRead, cfd, 16) <= 0) continue;
         const uint32_t cid = parse_u32(shm_buf + 2560);
         char path[32];
-        size_t p = usr::append_str(path, 0, "/net/tcp/");
-        p = usr::append_uint(path, p, cid);
-        path[usr::append_str(path, p, "/ctl")] = '\0';
+        (void)usr::fmt_buf(path, "/dev/net/tcp/%u/ctl", cid);
         const int32_t ctl_fd = open_retry(ring, path, abi::kOpenWrite);
         if (ctl_fd >= 0) {
             static constexpr char kConn[] = "connect 127.0.0.1!2324";
@@ -364,11 +362,11 @@ uint32_t parse_u32(const char* s) {
                                                       reinterpret_cast<uintptr_t>(kConn), sizeof(kConn) - 1, 0, 178));
             usr::close(ring, ctl_fd);
         }
-        path[usr::append_str(path, p, "/data")] = '\0';
+        (void)usr::fmt_buf(path, "/dev/net/tcp/%u/data", cid);
         dfd = open_retry(ring, path, abi::kOpenRead | abi::kOpenWrite);
     }
 
-    // Isolated drivers run as elf-exec, too, so the program under test is the one that adds to the count.
+    // Programs from files carry the name of their argv[0]: the wc under test adds to the count.
     auto live_programs = [&]() {
         static char ps[4096];
         const int32_t fd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
@@ -376,7 +374,7 @@ uint32_t parse_u32(const char* s) {
         if (fd >= 0) usr::close(ring, fd);
         ps[n > 0 ? n : 0] = '\0';
         uint32_t count = 0;
-        for (const char* q = ps; *q; ++q) count += starts_with(q, " elf-exec ") && q[10] != 'Z';
+        for (const char* q = ps; *q; ++q) count += starts_with(q, " wc ") && q[4] != 'Z';
         return count;
     };
     // An external program only sees PTY input sent after sh switched the line back to cooked mode.
@@ -390,14 +388,14 @@ uint32_t parse_u32(const char* s) {
     // How often rshd ran, read from its status
     auto switches = [&]() {
         char path[48];
-        path[usr::append_str(path, usr::append_uint(path, usr::append_str(path, 0, "/proc/"), static_cast<uint32_t>(tid)), "/status")] = '\0';
+        (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(tid));
         static char status[512];
         const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
         const int32_t n = fd >= 0 ? usr::p9_read(ring, fd, status, sizeof(status) - 1) : -1;
         if (fd >= 0) usr::close(ring, fd);
         status[n > 0 ? n : 0] = '\0';
         for (const char* q = status; *q; ++q) if (starts_with(q, " sw=")) return parse_u32(q + 4);
-        return 0u;
+        return uint32_t{0};
     };
     char got[64]{};
     bool ok = dfd >= 0 && !closed;
@@ -418,7 +416,7 @@ uint32_t parse_u32(const char* s) {
     if (ok) {
         stage = "elf-echo";
         const uint32_t before = live_programs();
-        ok = send("/ext2/tmp/bin/wc\r", 17) && expect("/ext2/tmp/bin/wc\r\n", 1000);
+        ok = send("/var/tmp/bin/wc\r", 17) && expect("/var/tmp/bin/wc\r\n", 1000);
         if (ok) stage = "elf-spawn", ok = wait_child(before);
         if (ok) {
             stage = "elf-output";
@@ -435,20 +433,14 @@ uint32_t parse_u32(const char* s) {
     drop();
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     char out[256];
-    size_t pos = usr::append_str(out, 0, (ok && rc == 0) ? "[sh] rshd_pty OK (rx=" : "[sh] rshd_pty FAIL (rx=");
-    pos = usr::append_str(out, pos, got);
+    size_t pos = usr::fmt_buf(out, "[sh] rshd_pty %s (rx=%s", (ok && rc == 0) ? "OK" : "FAIL", got);
     if (!ok) {
-        pos = usr::append_str(out, pos, " stage=");
-        pos = usr::append_str(out, pos, stage);
-        pos = usr::append_str(out, pos, " tail=");
-        for (size_t k = (rx_len > 120) ? rx_len - 120 : 0; k < rx_len; ++k) {
+        pos = usr::fmt_append(out, pos, " stage=%s tail=", stage);
+        for (size_t k = (rx_len > 120) ? rx_len - 120 : 0; k < rx_len && pos + 16 < sizeof(out); ++k) {
             out[pos++] = (static_cast<uint8_t>(rx[k]) >= 0x20 && static_cast<uint8_t>(rx[k]) < 0x7F) ? rx[k] : '.';
         }
     }
-    pos = usr::append_str(out, pos, " exit=");
-    pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-    pos = usr::append_str(out, pos, ")\n");
-    out[pos] = '\0';
+    (void)usr::fmt_append(out, pos, " exit=%u)\n", static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -467,7 +459,7 @@ uint32_t parse_u32(const char* s) {
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char sbuf[256]{};
-    const int32_t sfd = open_retry(ring, "/ext2/var/log/syslog", abi::kOpenRead);
+    const int32_t sfd = open_retry(ring, "/var/log/syslog", abi::kOpenRead);
     if (sfd >= 0) {
         char* shm = shm_buf + 2560;
         shm[0] = '\0';
@@ -486,7 +478,7 @@ uint32_t parse_u32(const char* s) {
     const bool ok = (rc == 0 && str_contains(kbuf, "[kern] krnl booting on") &&
                      str_contains(sbuf, "[syslogd] t=") && str_contains(sbuf, "[kern] krnl booting on"));
     sh_print(ring, cons_fd, shm_id, shm_buf,
-             ok ? "[sh] klog_syslog OK (klog=OK syslog=/ext2/var/log/syslog exit=0)\n"
+             ok ? "[sh] klog_syslog OK (klog=OK syslog=/var/log/syslog exit=0)\n"
                 : "[sh] klog_syslog FAIL\n");
 }
 
@@ -513,15 +505,10 @@ uint32_t parse_u32(const char* s) {
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char out[96];
-    size_t pos = 0;
     const bool ok = (str_contains(rbuf, "epoch=") && str_contains(rbuf, "UTC") &&
                      date_str[0] == '2' && date_str[1] == '0' && rc == 142);
-    pos = usr::append_str(out, pos, ok ? "[sh] rtc_alarm OK (date=" : "[sh] rtc_alarm FAIL (date=");
-    pos = usr::append_str(out, pos, date_str);
-    pos = usr::append_str(out, pos, " alarm_exit=");
-    pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-    pos = usr::append_str(out, pos, ")\n");
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] rtc_alarm %s (date=%s alarm_exit=%u)\n",
+                       ok ? "OK" : "FAIL", date_str, static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -533,12 +520,8 @@ uint32_t parse_u32(const char* s) {
                                                            sizeof(kMod) - 1, 21u, 194));
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     char out[64];
-    size_t pos = usr::append_str(out, 0, rc == 0 ? "[sh] cons_burst OK (refused=0)\n" : "[sh] cons_burst FAIL (refused=");
-    if (rc != 0) {
-        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 999));
-        pos = usr::append_str(out, pos, ")\n");
-    }
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] cons_burst %s (refused=%u)\n",
+                       rc == 0 ? "OK" : "FAIL", static_cast<unsigned>(rc >= 0 ? rc : 999));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -585,19 +568,10 @@ uint32_t parse_u32(const char* s) {
     const uint32_t after = read_cow_faults(ring);
     const uint32_t delta = (after >= before) ? (after - before) : 0;
     char out[96];
-    size_t pos = 0;
-    if (rc == 0 && delta >= 2) {
-        pos = usr::append_str(out, pos, "[sh] cow_fork OK (faults=");
-        pos = usr::append_uint(out, pos, delta);
-        pos = usr::append_str(out, pos, " exit=0)\n");
-    } else {
-        pos = usr::append_str(out, pos, "[sh] cow_fork FAIL (faults=");
-        pos = usr::append_uint(out, pos, delta);
-        pos = usr::append_str(out, pos, " exit=");
-        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-        pos = usr::append_str(out, pos, ")\n");
-    }
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] cow_fork %s (faults=%llu exit=%u)\n",
+                       (rc == 0 && delta >= 2) ? "OK" : "FAIL",
+                       static_cast<unsigned long long>(delta),
+                       static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -660,39 +634,32 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
 }
 
-int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path,
-                     char* out, size_t capacity) {
-    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
-    if (fd < 0) return fd;
-    const size_t len = capacity < kListingBytes ? capacity : kListingBytes;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(len), 0, 93);
-    rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-    rd.aux[0] = shm_id;
-    rd.offset = 4096 - kListingBytes;
-    const int32_t n = ring_call_retry(ring, rd);
-    usr::close(ring, fd);
-    if (n > 0 && static_cast<size_t>(n) > len) return abi::kErrInval;
-    for (int32_t i = 0; i < n; ++i) out[i] = shm_buf[rd.offset + i];
-    return n;
-}
-
 int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
-    static constexpr char prefix[] = "[sh] ";
-    static char line[sizeof(prefix) + kListingBytes + 1];
-    size_t pos = usr::append_str(line, 0, prefix);
-    const int32_t n = read_listing(ring, shm_id, shm_buf, path, line + pos, kListingBytes);
+    usr::Vec<char> line;
+    (void)line.fmt("[sh] ");
+    const size_t start = line.size();
+    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
+    int32_t n = fd;
+    if (fd >= 0) {
+        usr::SharedPage page(ring);
+        while ((n = page.read(fd, line.size() - start)) > 0)
+            if (!line.append(page.data(), static_cast<size_t>(n))) {
+                n = abi::kErrNoMem;
+                break;
+            }
+        usr::close(ring, fd);
+    }
     if (n < 0) {
-        pos = usr::append_str(line, pos, "ls: ");
-        pos = usr::append_str(line, pos, path);
-        pos = usr::append_str(line, pos, n == abi::kErrNoEnt ? ": ENOENT" : ": cannot read directory");
+        (void)line.resize(start);
+        (void)line.fmt("ls: %s: %s", path, n == abi::kErrNoEnt ? "ENOENT" : "cannot read directory");
     } else {
-        const size_t end = pos + static_cast<size_t>(n);
+        for (char& c : line)
+            if (c == '\0') c = ' ';
         if (g_interactive) {
             // Leave the last column free on an 80-column serial terminal.
             constexpr size_t width = 79;
-            size_t row = 0, space = pos - 1;
-            for (size_t i = pos; i < end; ++i) {
-                if (line[i] == '\n') row = i + 1;
+            size_t row = 0, space = start - 1;
+            for (size_t i = start; i < line.size(); ++i) {
                 if (line[i] == ' ') space = i;
                 if (i >= row + width && space > row) {
                     line[space] = '\n';
@@ -700,11 +667,8 @@ int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm
                 }
             }
         }
-        pos = end;
     }
-    line[pos++] = '\n';
-    line[pos] = '\0';
-    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    if (line.push('\n') && line.push('\0')) sh_print(ring, cons_fd, shm_id, shm_buf, line.data());
     return n < 0 ? 1 : 0;
 }
 
@@ -717,11 +681,7 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 #endif
     if (fd < 0) {
         char line[192];
-        size_t pos = 0;
-        pos = usr::append_str(line, pos, "[sh] cat: ");
-        pos = usr::append_str(line, pos, path);
-        pos = usr::append_str(line, pos, ": ENOENT\n");
-        line[pos] = '\0';
+        (void)usr::fmt_buf(line, "[sh] cat: %s: ENOENT\n", path);
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return false;
     }
@@ -934,19 +894,18 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
         rline.p[rp] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, rline.p);
         if (cur < len) {
-            char mv[16]{};
-            size_t mp = usr::append_str(mv, 0, "\x1b[");
-            mp = usr::append_uint(mv, mp, static_cast<uint64_t>(len - cur));
-            mv[mp++] = 'D';
-            mv[mp] = '\0';
+            char mv[16];
+            (void)usr::fmt_buf(mv, "\x1b[%zuD", utf8::columns(out + cur, len - cur));
             sh_print(ring, cons_fd, shm_id, shm_buf, mv);
         }
     };
 
     auto erase_at = [&](size_t at) {
         if (at >= len) return;
-        for (size_t k = at; k + 1 < len; ++k) out[k] = out[k + 1];
-        out[--len] = '\0';
+        const size_t n = utf8::next(out + at, len - at);
+        __builtin_memmove(out + at, out + at + n, len - at - n);
+        len -= n;
+        out[len] = '\0';
         redraw();
     };
 
@@ -987,20 +946,28 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                     if (size) add_completion(matches, name, size, command);
                 }
             };
+            auto append_nul_matches = [&](const char* listing, size_t llen) {
+                for (size_t p = 0; p < llen;) {
+                    while (p < llen && listing[p] == '\0') ++p;
+                    if (p >= llen) break;
+                    const size_t start = p;
+                    while (p < llen && listing[p] != '\0') ++p;
+                    size_t size = p - start;
+                    const char* name = listing + start;
+                    if (!size || size < prefix_len || __builtin_memcmp(name, out + replace_from, prefix_len) != 0) continue;
+                    const bool directory = name[size - 1] == '/';
+                    if ((command && directory) || (followed_by_slash && !directory)) continue;
+                    if (followed_by_slash) --size;
+
+                    if (size) add_completion(matches, name, size, command);
+                }
+            };
             auto append_dir = [&](const char* dir) {
                 abi::StatInfo info{};
-                if (sh_stat_path(ring, dir, info) == 0) {
-                    if (info.kind != 2) return;
-                    usr::Vec<char> listing;
-                    if (usr::read_all(ring, dir, listing)) append_matches(listing.data());
-                } else {
-                    // Kernel directories such as /boot and / still supply listings without stat.
-                    char listing[kListingBytes + 1];
-                    const int32_t n = read_listing(ring, shm_id, shm_buf, dir, listing, kListingBytes);
-                    if (n <= 0) return;
-                    listing[n] = '\0';
-                    append_matches(listing);
-                }
+                // Kernel directories such as /boot and / supply listings without stat.
+                if (sh_stat_path(ring, dir, info) == 0 && info.kind != 2) return;
+                usr::Vec<char> listing;
+                if (usr::read_all(ring, dir, listing)) append_nul_matches(listing.data(), listing.size());
             };
 
             ShText dir;
@@ -1055,6 +1022,7 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
     };
 
     bool done = false;
+    utf8::Decoder decoder; // of the characters typed
     const bool tty = cons_fd == g_tty_fd;
     while (!done) {
         for (int32_t z = 0; z < 32; ++z) shm_buf[2560 + z] = '\0';
@@ -1138,13 +1106,15 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                     }
                 } else if (ch == 'C') { // Right arrow
                     if (cur < len) {
-                        ++cur;
-                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[C");
+                        const size_t n = utf8::next(out + cur, len - cur);
+                        cur += n;
+                        for (size_t k = utf8::columns(out + cur - n, n); k > 0; --k) sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[C");
                     }
                 } else if (ch == 'D') { // Left arrow
                     if (cur > 0) {
-                        --cur;
-                        sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[D");
+                        const size_t n = utf8::last(out, cur);
+                        cur -= n;
+                        for (size_t k = utf8::columns(out + cur, n); k > 0; --k) sh_print(ring, cons_fd, shm_id, shm_buf, "\x1b[D");
                     }
                 }
                 continue;
@@ -1179,22 +1149,21 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                 continue;
             }
             if (ch == '\b' || ch == 0x7F) {
-                if (cur > 0) erase_at(--cur);
+                if (cur > 0) erase_at(cur -= utf8::last(out, cur));
                 continue;
             }
-            if (ch >= 0x20 && ch < 0x7F && grow(len + 2)) {
-                for (size_t k = len; k > cur; --k) out[k] = out[k - 1];
-                out[cur] = ch;
-                ++len;
-                ++cur;
-                out[len] = '\0';
-                if (cur == len) {
-                    char s[2] = {ch, '\0'};
-                    sh_print(ring, cons_fd, shm_id, shm_buf, s);
-                } else {
-                    redraw();
-                }
-            }
+            decoder.feed(ch, [&](uint32_t c) {
+                char s[utf8::kMostBytes + 1]{};
+                if (c == utf8::kInvalid || utf8::is_control(c)) return;
+                const size_t n = utf8::encode(c, s);
+                if (!grow(len + n + 1)) return;
+                __builtin_memmove(out + cur + n, out + cur, len - cur + 1);
+                __builtin_memcpy(out + cur, s, n);
+                len += n;
+                cur += n;
+                if (cur == len) sh_print(ring, cons_fd, shm_id, shm_buf, s);
+                else redraw();
+            });
         }
         if (done) {
             int32_t from = i + 1;
@@ -1211,9 +1180,8 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
     if (!g_ctl_path || g_ctl_path[0] == '\0') return;
     const int32_t cfd = open_retry(ring, g_ctl_path, abi::kOpenWrite);
     if (cfd < 0) return;
-    char msg[24]{};
-    size_t mp = usr::append_str(msg, 0, "fg ");
-    mp = usr::append_uint(msg, mp, static_cast<uint64_t>(pid > 0 ? pid : 0));
+    char msg[24];
+    const size_t mp = usr::fmt_buf(msg, "fg %u", static_cast<unsigned>(pid > 0 ? pid : 0));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
                                        reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 252));
     usr::close(ring, cfd);

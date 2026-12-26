@@ -6,16 +6,6 @@
 
 namespace fb::mga {
 
-uintptr_t mga_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001C0000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20000000U);
-#else
-    return driver_fixed_va(0x101C0000U);
-#endif
-}
-
 MgaDev g_mga{};
 
 void mga_invalidate_cache(MgaDev* m) {
@@ -224,6 +214,10 @@ void mga_flip_wait(MgaDev* m) {
 void mga_dma_kick(MgaDev* m) {
     if (!m->dma_enabled) return;
     if (m->vtx_open) mga_vtx_close(m, false);
+    const bool fix = mga_flag(m, kMgaIdleFix);
+    // only the MACCESS a kick left for the work after it: nothing to send, the next draw sets its own
+    if (fix && m->pend_cnt == 1u && m->pend_reg[0] == kMgaMAccess && m->prim_tail == m->prim_start) m->pend_cnt = 0u, m->last_maccess = 0xFFFFFFFFu;
+    const uint32_t was = m->last_maccess;
     if (m->pend_cnt > 0u) {
         for (; m->pend_cnt < 4u; ++m->pend_cnt) {
             m->pend_reg[m->pend_cnt] = kMgaDmaPad;
@@ -233,6 +227,14 @@ void mga_dma_kick(MgaDev* m) {
     }
     if (m->prim_tail == m->prim_start || !mga_dma_wait(m)) return;
     mga_flip_wait(m);
+    const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
+    if (fix) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            for (uint32_t i = 0; i < 4u; ++i) m->pend_reg[i] = kMgaMAccess, m->pend_val[i] = ma;
+            mga_dma_pack_block(m);
+        }
+        m->last_maccess = ma;
+    }
     ++m->seq;
     const bool sync = !mga_is_storm(m);
     m->pend_reg[0] = m->pend_reg[1] = kMgaDmaPad;
@@ -257,6 +259,8 @@ void mga_dma_kick(MgaDev* m) {
     m->busy_vtx_hi = m->vtx_tail;
     m->prim_start = m->prim_tail += 40u;
     m->vtx_start = m->vtx_tail;
+    // a draw or copy going on across the submission draws with its own pixel width again
+    if (fix && was != ma && was != 0xFFFFFFFFu) mga_set_reg(m, m->last_maccess, kMgaMAccess, was);
 }
 
 // Space for so many bytes of registers and vertices, without a submission in between.
@@ -298,11 +302,22 @@ void mga_wait_idle_mmio(uintptr_t mmio) {
     }
 }
 
+// The Win9x HAL of the 1064SG and 2164W PCI writes MACCESS 8 times with the screen's before it waits for the engine
+// (mesa-remeber tools/mystemu/NOTES.md, 15 sites in mgaxdd32.dll)
+void mga_idle_fix(MgaDev* m) {
+    if (!mga_flag(m, kMgaIdleFix)) return;
+    const uint32_t ma = mga_maccess(m, m->base.bpp / 8u);
+    mga_fifo(m->mmio, 8);
+    for (uint32_t i = 0; i < 8u; ++i) w32(m->mmio, kMgaMAccess, ma);
+    m->last_maccess = ma;
+}
+
 void mga_wait_idle(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     mga_dma_kick(m);
     mga_dma_wait(m);
     mga_flip_wait(m); // the CPU draws next
+    if (!m->dma_enabled) mga_idle_fix(m);
     mga_wait_idle_mmio(m->mmio);
     w8(m->mmio, 0x1FFFu, 0u); // MGAREG_CACHEFLUSH: flush G400 3D pixel write cache to VRAM
     mga_wait_idle_mmio(m->mmio);
@@ -323,11 +338,11 @@ void mga_init_2d(MgaDev* m) {
     w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
     w32(mmio, kMgaSrcOrg, 0u);
     w32(mmio, kMgaDstOrg, 0u);
-    w32(mmio, kMgaOpMode, m->dma_enabled ? 0x00000000u : 0x00000004u); // DMAMOD=GENERAL when primary DMA active
+    w32(mmio, kMgaOpMode, m->opmode_swap | (m->dma_enabled ? 0x00000000u : 0x00000004u)); // DMAMOD=GENERAL when primary DMA active
     w32(mmio, kMgaCxBndry, (max_x << 16) | 0u);
     w32(mmio, kMgaYTop, 0u);
     w32(mmio, kMgaYBot, max_y);
-    w32(mmio, kMgaMAccess, 0x00000002u); // 32-bpp (PW32)
+    w32(mmio, kMgaMAccess, mga_maccess(m, m->base.bpp / 8u));
     w32(mmio, kMgaFogCol, 0u);
     w32(mmio, kMgaWFlag, 0u);
     if (mga_is_g400(m)) {
@@ -375,13 +390,15 @@ void mga_init_2d(MgaDev* m) {
 
 // --- I2C Bit-Banged DDC2B / VESA EDID Probing (MGA1064 XGENIOCTRL/XGENIODATA) ---
 void mga_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high.
-    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~kMgaDdcMask);
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    const uintptr_t mmio = m->mmio;
+    const uint8_t mask = m->ddc_sda | m->ddc_scl;
+    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high. The other pins stay as they are.
+    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~mask);
     w_dac(mmio, kDacXGenIoData, data);
-    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~kMgaDdcMask);
-    if (!sda_hi) ctrl |= kMgaDdcSdaBit;
-    if (!scl_hi) ctrl |= kMgaDdcSclBit;
+    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~mask);
+    if (!sda_hi) ctrl |= m->ddc_sda;
+    if (!scl_hi) ctrl |= m->ddc_scl;
     w_dac(mmio, kDacXGenIoCtrl, ctrl);
 }
 
@@ -461,6 +478,12 @@ void mga_hw_status(FbDev* self, gpu::Vec<char>& out) {
     } else {
         append("pci");
     }
+    if (m->warp_enabled) {
+        append(" warp=1");
+    } else if (m->warp_err) {
+        append(" warp_err=");
+        append_u(m->warp_err);
+    }
 }
 
 bool mga_hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
@@ -499,7 +522,7 @@ void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
         m->agp_aper_size = static_cast<uint32_t>(m->agp_bridge.aper_size);
     }
     if (mga_is_storm(m)) {
-        m->agp_capable = (pinfo.device == abi::kPciDevMatrox2164W_AGP);
+        m->agp_capable = pinfo.device == abi::kPciDevMatrox2164W_AGP || pinfo.device == abi::kPciDevMatroxG100;
         return;
     }
     // G200 AGP (0x0521) and G400/G450/G550 AGP boards have AGP capability; G200 PCI (0x0520) is PCI-only.
@@ -509,6 +532,14 @@ void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
         const uint32_t agp_pll = mga_is_g400(m) ? r32(m->mmio, kMgaAgpPll) : 0u;
         m->agp_capable = (pinfo.device == abi::kPciDevMatroxG200) || (pinfo.bus > 0u) || ((agp_pll & 1u) != 0u);
     }
+}
+
+bool mga_cfg_write(abi::IoRing* ring, uint32_t bdf, uint32_t off, uint32_t value, uint32_t mask) {
+    abi::PciCfgWrite w{value, mask};
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 139);
+    sqe.aux[0] = bdf;
+    sqe.aux[1] = off;
+    return usr::ring_call(*ring, sqe) == 0;
 }
 
 // Configure AGP rate (1x/2x/4x) and GART aperture once a chipset AGP bridge provides aper_pa/aper_size.
@@ -561,44 +592,83 @@ bool mga_hw_fence_passed(FbDev* self, uint64_t token) {
     return m->done >= token || mga_dma_poll(m) || m->done >= token;
 }
 
+// Pitches the Storm engine linearizes: the 2164W manual (PITCH) and the X driver's Pitches2 of the 1064SG and 2164W, its
+// Pitches1 of the 2064W (xf86-video-mga 2.1.0 mga_driver.c:2357-2361, matroxfb_Ti3026.c:701-706)
+constexpr uint16_t kPitches2064[] = {640, 768, 800, 960, 1024, 1152, 1280, 1600, 1920, 2048, 0};
+constexpr uint16_t kPitchesStorm[] = {512, 640, 768, 800, 832, 960, 1024, 1152, 1280, 1600, 1664, 1920, 2048, 0};
+constexpr uint32_t kMiB = 1u << 20;
+
+// Pixel clocks of the TVP3026 boards: the lowest grade the Millennium PInS names (matroxfb_misc.c:537), matroxfb's limit
+// of the Millennium II PCI (matroxfb_base.c:1439)
+constexpr MgaChip kMgaChips[] = {
+    {abi::kPciDevMatrox2064W, MgaChipset::kStorm2064, "matrox-2064w", kMgaTvp3026 | kMgaRegsBar0 | kMgaNoDma | kMgaIdleFix | kMgaNoTmu,
+     kPitches2064, 8 * kMiB, 175000},
+    {abi::kPciDevMatrox1064SG, MgaChipset::kStorm1064, "matrox-1064sg", kMgaIdleFix, kPitchesStorm, 8 * kMiB, 0},
+    {abi::kPciDevMatrox1064SG_2, MgaChipset::kStorm1064, "matrox-1064sg", 0, kPitchesStorm, 8 * kMiB, 0},
+    {abi::kPciDevMatrox2164W, MgaChipset::kStorm2164, "matrox-2164w", kMgaTvp3026 | kMgaIdleFix, kPitchesStorm, 16 * kMiB, 220000},
+    {abi::kPciDevMatrox2164W_AGP, MgaChipset::kStorm2164, "matrox-2164w", kMgaTvp3026, kPitchesStorm, 16 * kMiB, 220000},
+    {abi::kPciDevMatroxG100_PCI, MgaChipset::kG100, "matrox-g100", 0, kPitchesStorm, 8 * kMiB, 0},
+    {abi::kPciDevMatroxG100, MgaChipset::kG100, "matrox-g100", 0, kPitchesStorm, 8 * kMiB, 0},
+    {abi::kPciDevMatroxG200_PCI, MgaChipset::kG200, "matrox-g200", 0, nullptr, 16 * kMiB, 0},
+    {abi::kPciDevMatroxG200, MgaChipset::kG200, "matrox-g200", 0, nullptr, 16 * kMiB, 0},
+    {abi::kPciDevMatroxG400, MgaChipset::kG400, "matrox-g400", 0, nullptr, 32 * kMiB, 0},
+    {abi::kPciDevMatroxG550, MgaChipset::kG550, "matrox-g550", 0, nullptr, 32 * kMiB, 0},
+};
+
+const MgaChip* mga_chip(uint16_t device) {
+    for (const MgaChip& c : kMgaChips)
+        if (c.device == device) return &c;
+    return nullptr;
+}
+
+// Video memory in 2 MiB steps: a tag in each, written from the top down and read from the bottom up after a VGA register
+// write drops the host read cache (2164W manual 4.1.6, mesa-remeber MYSTIQUE.md); the first step without its tag, one
+// that repeats a lower step included, ends the memory
+size_t mga_probe_vram(MgaDev* m, volatile void* fb, size_t max_bytes) {
+    constexpr size_t kStep = 2u << 20;
+    const size_t steps = max_bytes / kStep;
+    usr::Vec<uint32_t> saved;
+    if (!steps || !saved.resize(steps)) return 0;
+    auto tag = [](size_t i) { return 0x5AC30000u ^ static_cast<uint32_t>(i * 0x01010101u); };
+    for (size_t i = steps; i-- > 0;) saved[i] = vr32(fb, i * kStep);
+    for (size_t i = steps; i-- > 0;) vw32(fb, i * kStep, tag(i));
+    w8(m->mmio, kMgaCrtcIndex, r8(m->mmio, kMgaCrtcIndex));
+    size_t n = 0;
+    while (n < steps && vr32(fb, n * kStep) == tag(n)) ++n;
+    for (size_t i = steps; i-- > 0;) vw32(fb, i * kStep, saved[i]);
+    return n * kStep;
+}
+
 } // namespace fb::mga
 
 namespace fb {
 using namespace mga;
 
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    // BAR0 = framebuffer aperture, BAR1 = 16 KiB control registers (1064SG/2164W/G-series).
     if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 1) == 0) return nullptr;
+    if (const MgaServerChip* srv = mga_srv_chip(pinfo.device)) return mga_srv_probe(ring, pinfo, srv);
+    const MgaChip* chip = mga_chip(pinfo.device);
+    if (!chip) return nullptr;
 
+    // Registers in BAR 0 on the 2064W and the 1064SG before revision 3 (xf86-video-mga old_BARs, probe_BARs)
+    const bool regs0 = (chip->flags & kMgaRegsBar0) || (pinfo.device == abi::kPciDevMatrox1064SG && pinfo.rev < 3u);
+    const uint32_t regs_bar = regs0 ? 0u : 1u, fb_bar = regs0 ? 1u : 0u;
     MgaDev& m = g_mga;
     m = MgaDev{};
-    m.mmio      = abi::pci_bar_va(pinfo, 1);
+    m.mmio      = abi::pci_bar_va(pinfo, regs_bar);
     m.ring      = &ring;
     m.device_id = pinfo.device;
     m.pci_rev   = pinfo.rev;
     m.irq       = pinfo.irq;
     m.bdf       = static_cast<uint32_t>(pinfo.bus) << 8 | static_cast<uint32_t>(pinfo.slot) << 3 | pinfo.func;
-    switch (pinfo.device) {
-        case abi::kPciDevMatrox1064SG:
-        case abi::kPciDevMatrox1064SG_2:
-            m.chipset = MgaChipset::kStorm1064; m.base.name = "matrox-1064sg"; break;
-        case abi::kPciDevMatrox2164W:
-        case abi::kPciDevMatrox2164W_AGP:
-            m.chipset = MgaChipset::kStorm2164; m.base.name = "matrox-2164w"; break;
-        case abi::kPciDevMatroxG200_PCI:
-        case abi::kPciDevMatroxG200:
-            m.chipset = MgaChipset::kG200; m.base.name = "matrox-g200"; break;
-        case abi::kPciDevMatroxG550:
-            m.chipset = MgaChipset::kG550; m.base.name = "matrox-g550"; break;
-        default:
-            m.chipset = MgaChipset::kG400;
-            m.base.name = (pinfo.rev >= 0x80u) ? "matrox-g450" : "matrox-g400";
-            break;
-    }
+    m.info      = chip;
+    m.chipset   = chip->chipset;
+    m.base.name = chip->chipset == MgaChipset::kG400 && pinfo.rev >= 0x80u ? "matrox-g450" : chip->name;
     m.is_g450_dac = (m.chipset == MgaChipset::kG550) ||
                     (m.device_id == abi::kPciDevMatroxG400 && m.pci_rev >= 0x80u);
 
     mga_take_over(&m);
+    if (mga_g200_pll(&m)) m.pll_ref = mga_g200_ref_khz(m.mmio);
     mga_agp_probe(&m, pinfo);
 
     // Claim PCI IRQ for MGA_SOFTRAP DMA fence completion (falls back gracefully to MMIO polling).
@@ -611,15 +681,12 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    const size_t chip_max_vram = mga_is_storm(&m) ? (8u * 1024u * 1024u)
-                               : (m.chipset == MgaChipset::kG200) ? (16u * 1024u * 1024u)
-                               : (32u * 1024u * 1024u);
-    const size_t bar_vram = (pinfo.bar[0].map_size < chip_max_vram)
-        ? static_cast<size_t>(pinfo.bar[0].map_size) : chip_max_vram;
-    auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
+    const size_t bar_vram = pinfo.bar[fb_bar].map_size < chip->max_vram ? static_cast<size_t>(pinfo.bar[fb_bar].map_size) : chip->max_vram;
+    auto* fb_ptr = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, fb_bar));
     mga_wait_idle_mmio(m.mmio);
-    const size_t mapped_vram = mga_probe_vram_bytes(ring, fb_ptr, bar_vram);
-    usr::KlogLine(ring).s("[mga] ").s(m.base.name).s(", video memory ").u(mapped_vram >> 10).s(" KiB");
+    const size_t mapped_vram = mga_probe_vram(&m, fb_ptr, bar_vram);
+    usr::KlogLine(ring).s("[mga] ").s(m.base.name).s(", video memory ").u(static_cast<uint32_t>(mapped_vram >> 10)).s(" KiB");
+    if (mapped_vram < (2u << 20)) return nullptr;
 
     m.base.hw_present         = true;
     m.base.hw_2d_accel        = true;
@@ -647,13 +714,15 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Contiguous DMA memory below 4 GiB: registers, 8 KiB of microcode and the vertices
     const bool want_warp = !mga_is_storm(&m);
+    const bool want_dma = !(chip->flags & kMgaNoDma);
     auto try_dma = [&](uint32_t total, uint32_t prim, uint32_t ucode) -> bool {
-        uint64_t dma_pa = 0;
-        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, mga_dma_va_base(), total, 0, 131);
+        uint64_t dma_pa = 0, dma_va = 0;
+        abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 131);
         dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-        if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 &&
+        dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+        if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 &&
             dma_pa + total <= 0xFFFFFFFFULL && (dma_pa & 0x3Fu) == 0u) {
-            m.dma_va              = mga_dma_va_base();
+            m.dma_va              = static_cast<uintptr_t>(dma_va);
             m.dma_pa              = static_cast<uint32_t>(dma_pa);
             m.prim_bytes     = prim;
             m.warp_ucode_off = prim;
@@ -666,18 +735,20 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return false;
     };
     bool dma_ok = false;
-    if (want_warp) {
+    if (!want_dma) {
+    } else if (want_warp) {
         dma_ok = try_dma(1048576u, 262144u, 8192u) || try_dma(262144u, 65536u, 8192u) || try_dma(65536u, 16384u, 8192u);
     } else {
         dma_ok = try_dma(65536u, 65536u, 0u) || try_dma(16384u, 16384u, 0u);
     }
     if (dma_ok) {
-        if (want_warp) m.base.hw_warp1 = mga_load_warp_fw(ring, &m);
+        if (want_warp) mga_load_warp_fw(ring, &m);
     } else {
-        m.base.hw_warp_info = 1u;
+        m.warp_err = 1u;
     }
 
     mga_init_pipe(m.base);
+    if (chip->flags & kMgaTvp3026) mga_tvp_init(&m);
 
     // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.
     abi::FbBootInfo binfo{};
@@ -695,11 +766,12 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &m.base;
     }
 
+    if (chip->flags & kMgaTvp3026) return mga_first_mode(&m) ? &m.base : nullptr;
     // No VBE/GOP mode active: probe monitor EDID over DDC2B (G200/G400/G450/G550) and natively modeset.
     uint32_t pref_w = 1024u, pref_h = 768u;
-    if (!mga_is_storm(&m)) {
+    if (mga_g_dac(&m)) {
         i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kMgaDdcOps, reinterpret_cast<void*>(m.mmio), "mga DDC");
+        edid_ddc_init(ddc, &kMgaDdcOps, &m, "mga DDC");
         static EdidModeInfo s_mga_edid{};
         s_mga_edid = EdidModeInfo{};
         if (edid_read(ddc.ad, &s_mga_edid)) {

@@ -9,6 +9,8 @@
 #include "core/util/bptc.h"
 #include "core/util/etc2.h"
 
+#include <pthread.h>
+
 namespace gpu::sw {
 namespace {
 
@@ -222,8 +224,14 @@ void cube_texel(int32_t& x, int32_t& y, uint32_t& layer, int32_t n) {
     layer = layer - face + f;
 }
 
+// Texels of a driver layout without rows (pipe::TexelView::texel)
+void fetch_view(const TexUnit& u, const TexLevel& lv, uint32_t x, uint32_t y, uint32_t layer, float o[4]) {
+    const pipe::TexelView& v = u.views[&lv - u.lv];
+    v.texel(v, x, y, layer, o);
+}
+
 // Filters one level in texel space (c already scaled by the level extent).
-template <PipeFmt F>
+template <PipeFmt F, bool kView = false>
 void sample_level(const TexUnit& u, uint32_t level, const float c[3], const int8_t off[3], uint32_t layer, bool linear, float ref,
                   float out[4]) {
     const TexLevel& lv = u.lv[level];
@@ -254,8 +262,9 @@ void sample_level(const TexUnit& u, uint32_t level, const float c[3], const int8
         if (x < 0 || y < 0 || z < 0) {
             for (int k = 0; k < 4; ++k) o[k] = u.samp.border[k];
         } else {
-            fetch_texel<F>(u, lv, static_cast<uint32_t>(x), static_cast<uint32_t>(y),
-                           dims == 3 ? static_cast<uint32_t>(z) : ly, o);
+            const uint32_t tz = dims == 3 ? static_cast<uint32_t>(z) : ly;
+            if constexpr (kView) fetch_view(u, lv, static_cast<uint32_t>(x), static_cast<uint32_t>(y), tz, o);
+            else fetch_texel<F>(u, lv, static_cast<uint32_t>(x), static_cast<uint32_t>(y), tz, o);
         }
         if (u.compare) o[0] = compare(u.samp.compare, ref, o[0]) ? 1.0f : 0.0f, o[1] = o[2] = 0.0f, o[3] = 1.0f;
     };
@@ -385,7 +394,11 @@ void init_unit(TexStage& ts, uint32_t un) {
     const pipe::TexBinding& b = ts.binds[un];
     const pipe::Texture& t = b.tex;
     FmtFns fn;
-    if (!b.bound() || !(t.target == abi::PipeTexTarget::kBuffer ? pipe::fmt_is_texel(t.fmt) : pipe::fmt_is_texture(t.fmt)) || !select_fns(t.fmt, fn) || !t.width || !t.height ||
+    const pipe::TexelView* views = b.views;
+    const bool decode = views && views[0].texel;
+    if (decode) fn = {sample_level<PipeFmt::kR32G32B32A32Float, true>, fetch_view, nullptr, nullptr};
+    if (!b.bound() || !(t.target == abi::PipeTexTarget::kBuffer ? pipe::fmt_is_texel(t.fmt) : pipe::fmt_is_texture(t.fmt)) ||
+        (!decode && !select_fns(views ? views[0].fmt : t.fmt, fn)) || !t.width || !t.height ||
         (t.width > kMaxExtent && t.target != abi::PipeTexTarget::kBuffer) || t.height > kMaxExtent || t.depth > kMaxExtent || t.mem.vram > ts.vram_size)
         return;
     const uint64_t size = t.mem.size < ts.vram_size - t.mem.vram ? t.mem.size : ts.vram_size - t.mem.vram;
@@ -395,9 +408,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     if (is3d && depth > maxdim) maxdim = depth;
     while (maxdim >> possible) ++possible;
     u.base = mem_at(ts.vram, t.mem.vram), u.tex = t, u.samp = b.samp;
-    // The border has the components of the format, as texels do
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
-    for (uint32_t c = fi.kind == pipe::kDepth ? 1 : fi.comps; c < 4; ++c) u.samp.border[c] = c == 3 ? 1.0f : 0.0f;
+    pipe::fmt_border(t.fmt, u.samp.border, u.samp.border);
     u.levels = t.levels ? (t.levels < possible ? t.levels : possible) : 1;
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
@@ -409,7 +421,16 @@ void init_unit(TexStage& ts, uint32_t un) {
             lv.slice = uint64_t{t.pitch} * ((fi.compressed ? (lv.h + 3) / 4 : lv.h) - 1) +
                        (fi.compressed ? (lv.w + 3) / 4 : lv.w) * uint64_t{fi.bytes};
         lv.ok = lv.off <= size && lv.slice * lv.d <= size - lv.off;
+        if (views) {
+            const pipe::TexelView& v = views[l];
+            const pipe::FmtInfo& vi = pipe::fmt_info(views[0].fmt);
+            const uint32_t rows = vi.compressed ? (lv.h + 3) / 4 : lv.h, row = (vi.compressed ? (lv.w + 3) / 4 : lv.w) * vi.bytes;
+            lv.slice = v.slice, lv.pitch = v.pitch, lv.off = v.off + (is3d ? 0 : uint64_t{t.first_layer} * v.slice);
+            const uint64_t extent = lv.slice * (lv.d - 1) + uint64_t{lv.pitch} * (rows - 1) + row;
+            lv.ok = decode || (v.fmt == views[0].fmt && v.pitch >= row && lv.off <= size && extent <= size - lv.off);
+        }
     }
+    u.views = views;
     u.base_level = t.base_level < u.levels ? t.base_level : u.levels - 1;
     u.last_level = t.max_level < u.base_level ? u.base_level : (t.max_level < u.levels ? t.max_level : u.levels - 1);
     switch (t.target) {
@@ -428,10 +449,22 @@ void init_unit(TexStage& ts, uint32_t un) {
     else if (t.stencil && t.fmt == PipeFmt::kZ32FloatS8X24Uint) u.fetch = fetch_stencil<8, 4>, u.fetch_i = fetch_stencil_i<8, 4>;
     else if (t.stencil) return;
     u.ok = true;
-    bool quads = u.dims == 2 && !cube && !u.compare && !t.stencil && t.samples <= 1;
+    bool quads = u.dims == 2 && !cube && !u.compare && !t.stencil && t.samples <= 1 && !decode;
     for (uint32_t l = 0; l < u.levels; ++l) quads = quads && u.lv[l].ok;
     for (int k = 0; k < 2; ++k) quads = quads && u.wrap[k] != PipeWrap::kClamp && u.wrap[k] != PipeWrap::kClampToBorder;
     u.quad = quads ? fn.quad : nullptr;
+    for (int r = 0; r < 2; ++r)
+        for (int l = 0; l < 2; ++l) u.jit_tex[r][l] = nullptr;
+    if (quads) {
+        const bool rect = t.target == abi::PipeTexTarget::kRect;
+        const bool want_lin_mag = b.samp.mag == PipeFilter::kLinear;
+        const bool want_lin_min = b.samp.min == PipeFilter::kLinear;
+        u.jit_tex[rect][want_lin_mag] =
+            reinterpret_cast<void*>(detail::jit_rop::lookup_tex2d(views ? views[0].fmt : t.fmt, want_lin_mag, u.wrap[0], u.wrap[1], rect));
+        if (want_lin_min != want_lin_mag)
+            u.jit_tex[rect][want_lin_min] =
+                reinterpret_cast<void*>(detail::jit_rop::lookup_tex2d(views ? views[0].fmt : t.fmt, want_lin_min, u.wrap[0], u.wrap[1], rect));
+    }
 }
 
 // Cube face (0..5 = +X -X +Y -Y +Z -Z) and its normalized coordinates for direction d.
@@ -474,6 +507,9 @@ float lod_from(const float dx[3], const float dy[3], uint32_t n) {
     for (uint32_t k = 0; k < n; ++k) sx += dx[k] * dx[k], sy += dy[k] * dy[k];
     return 0.5f * fm::log2(sx > sy ? sx : sy);
 }
+
+// Bias of the sampler plus the shader's, clamped to the API's limit (GL 4.6 equation 8.6, Vulkan maxSamplerLodBias)
+float lod_bias(const pipe::Sampler& s, float shader = 0.0f) { return fm::clamp(s.lod_bias + shader, -s.max_lod_bias, s.max_lod_bias); }
 
 // Filter and levels for the LOD lam: l1 is weighted by frac
 struct Levels {
@@ -585,8 +621,9 @@ void tex_quad(const TexUnit& u, bool rect, const TexReq& q) {
     const float sw = extent(b0.w), sh = extent(b0.h);
     const float dx[3] = {(x[1] - x[0]) * sw, (y[1] - y[0]) * sh}, dy[3] = {(x[2] - x[0]) * sw, (y[2] - y[0]) * sh};
     // Magnified lookups do not depend on the exact LOD
-    const bool mag = dx[0] * dx[0] + dx[1] * dx[1] <= 1.0f && dy[0] * dy[0] + dy[1] * dy[1] <= 1.0f && sp.lod_bias <= 0.0f && sp.min_lod <= 0.0f;
-    const float lam = mag ? 0.0f : fm::clamp(lod_from(dx, dy, 2) + sp.lod_bias, sp.min_lod, sp.max_lod);
+    const float bias = lod_bias(sp);
+    const bool mag = dx[0] * dx[0] + dx[1] * dx[1] <= 1.0f && dy[0] * dy[0] + dy[1] * dy[1] <= 1.0f && bias <= 0.0f && sp.min_lod <= 0.0f;
+    const float lam = mag ? 0.0f : fm::clamp(lod_from(dx, dy, 2) + bias, sp.min_lod, sp.max_lod);
     const Levels lev = select_levels(u, rect, lam);
     const auto at = [&](uint32_t l, VF o[4]) { u.quad(u, l, x * extent(u.lv[l].w), y * extent(u.lv[l].h), lev.linear, o); };
     VF v[6];
@@ -678,7 +715,37 @@ void gather_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off
     }
 }
 
+// The raster and compute workers share a stage: the first one to sample a unit sets it up, the others wait for it
+pthread_mutex_t g_unit_mu = PTHREAD_MUTEX_INITIALIZER;
+const TexUnit& unit_of(TexStage& ts, uint32_t un) {
+    const uint32_t bit = 1u << un;
+    if (!(__atomic_load_n(&ts.ready, __ATOMIC_ACQUIRE) & bit)) {
+        pthread_mutex_lock(&g_unit_mu);
+        if (!(ts.ready & bit)) init_unit(ts, un), __atomic_store_n(&ts.ready, ts.ready | bit, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_unit_mu);
+    }
+    return ts.unit[un];
+}
+
 } // namespace
+
+bool texel_unpack(PipeFmt f, const uint8_t* p, float o[4], uint32_t i) {
+    switch (f) {
+#define SW_UNPACK_FMT(x)                                                                                               \
+    case PipeFmt::x: Px<PipeFmt::x>::unpack(p, o); return true;
+        SW_COLOR_FORMATS(SW_UNPACK_FMT)
+#undef SW_UNPACK_FMT
+    default: break;
+    }
+    FmtFns fn;
+    if (!pipe::fmt_info(f).compressed || !select_fns(f, fn)) return false;
+    TexUnit u; // the fetch of a block reads base only
+    u.base = p;
+    TexLevel lv;
+    lv.off = lv.slice = 0, lv.pitch = 0;
+    fn.fetch(u, lv, i & 3u, i >> 2 & 3u, 0, o);
+    return true;
+}
 
 void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const pipe::TexBinding* binds) {
     ts.vram = vram, ts.vram_size = vram_size, ts.binds = binds, ts.ready = 0;
@@ -687,8 +754,7 @@ void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const
 void tex_sample(void* stage, const TexReq& q) {
     TexStage& ts = *static_cast<TexStage*>(stage);
     const uint32_t un = q.unit % pipe::kMaxUnits;
-    if (!(ts.ready >> un & 1)) init_unit(ts, un), ts.ready |= 1u << un;
-    const TexUnit& u = ts.unit[un];
+    const TexUnit& u = unit_of(ts, un);
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
@@ -725,10 +791,12 @@ void tex_sample(void* stage, const TexReq& q) {
                 const float dux = (u4[1] - u4[0]) * sx, dvx = (v4[1] - v4[0]) * sy;
                 const float duy = (u4[2] - u4[0]) * sx, dvy = (v4[2] - v4[0]) * sy;
                 const float r2 = fm::max(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
-                lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
+                lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + lod_bias(u.samp);
             }
-            const bool lin = (lod <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
-            if (detail::jit_rop::Tex2dFn tfn = detail::jit_rop::lookup_tex2d(u.tex.fmt, lin, u.wrap[0], u.wrap[1], rect)) {
+            // magnification or minification by the clamped LOD, as select_levels()
+            const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
+            const bool lin = (cl <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
+            if (auto tfn = reinterpret_cast<detail::jit_rop::Tex2dFn>(u.jit_tex[rect][lin])) {
                 if (u.samp.mip == PipeMipFilter::kNone || u.base_level == u.last_level) {
                     alignas(16) float out4[16];
                     detail::jit_rop::Tex2dArgs ta{u.base + b0.off, b0.w, b0.h, b0.pitch, u4, v4, out4};
@@ -736,10 +804,11 @@ void tex_sample(void* stage, const TexReq& q) {
                     __builtin_memcpy(o.v, out4, 64);
                     return;
                 }
-                const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
                 const float max_d = static_cast<float>(u.last_level - u.base_level);
                 if (u.samp.mip == PipeMipFilter::kNearest) {
-                    const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(fm::floor(cl + 0.5f), 0.0f, max_d));
+                    // the preferred nearest() of GL 4.6 equation 8.14, as select_levels(): lambda = 1.5 selects level 1
+                    const float d = cl <= 0.5f ? 0.0f : fm::ceil(cl + 0.5f) - 1.0f;
+                    const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(d, 0.0f, max_d));
                     if (u.lv[lv_i].ok) {
                         const TexLevel& lv = u.lv[lv_i];
                         alignas(16) float out4[16];
@@ -844,8 +913,8 @@ void tex_sample(void* stage, const TexReq& q) {
         const float lq = lod_from(dx, dy, nd);
         for (uint32_t l = 0; l < kLanes; ++l) lam[l] = lq;
     }
-    if (q.op == Op::kTxb)
-        for (uint32_t l = 0; l < kLanes; ++l) lam[l] += f(q.src[1]->v[0][l]);
+    float bias[kLanes];
+    for (uint32_t l = 0; l < kLanes; ++l) bias[l] = lod_bias(u.samp, q.op == Op::kTxb ? f(q.src[1]->v[0][l]) : 0.0f);
     if (q.op == Op::kTg4) {
         for (uint32_t l = 0; l < kLanes; ++l) {
             if (q.lanes >> l & 1) gather_lane(u, rect, c[l], off, layer[l], ref[l], q.src[1]->v[0][l], q.ret, o, l);
@@ -858,7 +927,7 @@ void tex_sample(void* stage, const TexReq& q) {
         const pipe::Sampler& sp = u.samp;
         const float q_last = static_cast<float>(u.last_level - u.base_level);
         for (uint32_t l = 0; l < kLanes; ++l) {
-            const float lb = lam[l] + sp.lod_bias, lm = fm::clamp(lb, sp.min_lod, sp.max_lod);
+            const float lb = lam[l] + bias[l], lm = fm::clamp(lb, sp.min_lod, sp.max_lod);
             float acc = 0.0f;
             if (!rect && sp.mip == PipeMipFilter::kNearest)
                 acc = lm <= 0.5f ? 0.0f : fm::ceil((lm < 64.0f ? lm : 64.0f) + 0.5f) - 1.0f;
@@ -872,7 +941,7 @@ void tex_sample(void* stage, const TexReq& q) {
 
     for (uint32_t l = 0; l < kLanes; ++l) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const float lm = fm::clamp(lam[l] + u.samp.lod_bias, u.samp.min_lod, u.samp.max_lod);
+        const float lm = fm::clamp(lam[l] + bias[l], u.samp.min_lod, u.samp.max_lod);
         if (u.fetch_i) {
             uint32_t vi[4] = {0, 0, 0, 0};
             if (q.lanes >> l & 1) sample_lane_i(u, rect, c[l], off, layer[l], lm, vi);

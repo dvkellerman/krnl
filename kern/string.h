@@ -8,9 +8,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "abi/fmt.h"
 #include "pmm.h"
 
 namespace kern {
+
+using abi::vformat;
 
 // Freestanding dynamic string with 64-byte Small String Optimization (SSO)
 // and automatic page-backed heap growth via kern::Pmm.
@@ -233,71 +236,12 @@ public:
         append(tmp, n);
     }
 
-    // Minimal printf-style formatter: %s, %c, %u, %d, %x, %lu/%llu, %ld/%lld, %lx/%llx, %p, %%,
-    // with optional width and '0' zero-padding (e.g. %02u, %04x, %08x).
+    // Minimal printf-style formatter delegating to kern::vformat.
     [[gnu::format(printf, 2, 3)]] void fmt(const char* pattern, ...) {
         if (!pattern) return;
         va_list ap;
         va_start(ap, pattern);
-        for (size_t i = 0; pattern[i] != '\0'; ++i) {
-            if (pattern[i] != '%') {
-                push_back(pattern[i]);
-                continue;
-            }
-            ++i;
-            if (pattern[i] == '\0') break;
-            if (pattern[i] == '%') {
-                push_back('%');
-                continue;
-            }
-            char pad = ' ';
-            if (pattern[i] == '0') { pad = '0'; ++i; }
-            size_t width = 0;
-            while (pattern[i] >= '0' && pattern[i] <= '9') {
-                width = width * 10u + static_cast<size_t>(pattern[i] - '0');
-                ++i;
-            }
-            int lcount = 0;
-            while (pattern[i] == 'l') { ++lcount; ++i; }
-            if (pattern[i] == '\0') break;
-            switch (pattern[i]) {
-                case 's': {
-                    const char* s = va_arg(ap, const char*);
-                    append(s ? s : "(null)");
-                    break;
-                }
-                case 'c': {
-                    push_back(static_cast<char>(va_arg(ap, int)));
-                    break;
-                }
-                case 'u': {
-                    if (lcount >= 2) append_uint(va_arg(ap, unsigned long long), width, pad);
-                    else if (lcount == 1) append_uint(va_arg(ap, unsigned long), width, pad);
-                    else append_uint(va_arg(ap, unsigned int), width, pad);
-                    break;
-                }
-                case 'd': {
-                    if (lcount >= 2) append_int(va_arg(ap, long long), width, pad);
-                    else if (lcount == 1) append_int(va_arg(ap, long), width, pad);
-                    else append_int(va_arg(ap, int), width, pad);
-                    break;
-                }
-                case 'x': {
-                    if (lcount >= 2) append_hex(va_arg(ap, unsigned long long), false, width, pad);
-                    else if (lcount == 1) append_hex(va_arg(ap, unsigned long), false, width, pad);
-                    else append_hex(va_arg(ap, unsigned int), false, width, pad);
-                    break;
-                }
-                case 'p': {
-                    append_hex(reinterpret_cast<uintptr_t>(va_arg(ap, const void*)), true, width, pad);
-                    break;
-                }
-                default:
-                    push_back('%');
-                    push_back(pattern[i]);
-                    break;
-            }
-        }
+        vformat([this](const char* s, size_t n) { append(s, n); }, pattern, ap);
         va_end(ap);
     }
 

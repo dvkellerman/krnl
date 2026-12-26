@@ -7,6 +7,7 @@
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/shader/interp.h"
+#include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 #include "core/util/sw_mem.h"
 #include "core/util/sw_pipe.h"
@@ -23,6 +24,7 @@ namespace detail {
 
 namespace fm = gpu::fmath;
 namespace ip = gpu::shader::interp;
+namespace gr = gpu::geom_rules;
 using abi::PipeBlendEq;
 using abi::PipeBlendFactor;
 using abi::PipeCompare;
@@ -34,7 +36,7 @@ using shader::Sem;
 
 // Window coordinates are snapped to 1/256 pixel; the guard band keeps x/y clipping rare and
 // all edge function products below 2^53.
-constexpr int32_t kSubBits = 8, kSub = 1 << kSubBits, kHalf = kSub / 2;
+constexpr int32_t kSubBits = gr::kSubBits, kSub = gr::kSub, kHalf = kSub / 2;
 constexpr float kGuard = 65536.0f, kCoordClamp = 131072.0f, kMaxWide = 4096.0f;
 constexpr float kWMin = 1e-30f;
 constexpr int32_t kMaxDim = 16384;
@@ -84,7 +86,8 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst,
+                 kFsLineAa }; // kFsLineAa: line coverage geometry of a raster batch (prim_aa.h kLineVarying)
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -105,9 +108,14 @@ struct Tri {
     float px, py, psize;
     const Rect32* rect;
     float lx, ly;       // line start (window) and stipple counter there
+    float ldx, ldy;     // line end minus start
     uint32_t lcount;
+    int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
+    bool lmajor = false; // line_t by the major axis coordinate (Raster::line_major)
+    bool lback = false;  // ends a subpixel back, ties by the top-left rule (Raster::line_back)
     bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
+    bool round = false; // multisampled round point: the samples inside its circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
 };
 
@@ -116,6 +124,17 @@ struct Rt;
 using RtFn = void (*)(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
 // Batched writer for n quads (1..4) of a Frags group, hoisting blend/format constants once.
 using RtGroupFn = void (*)(const Rt& rt, const int32_t* xs, const int32_t* ys, const ip::Reg* cols, const ip::Reg* src1s, uint32_t live, uint32_t n);
+// Native JIT 4-lane perspective varying interpolation across n quad groups (1..4).
+struct InterpArgs {
+    const float* b1;       // [n][4]
+    const float* b2;       // [n][4]
+    float* wi;             // [n][4] output 1/w
+    const float* planes;   // [n_varyings * 4 * 3]
+    ip::Reg** dst_regs;    // [n_varyings] pointers to fsm.in(reg)
+    float q0, q1, q2;
+    uint32_t n;
+};
+using InterpFn = void (*)(const InterpArgs* args);
 struct Rt {
     uint8_t *base, *base0; // of the layer drawn to, of the first
     uint64_t layer_stride;
@@ -147,12 +166,14 @@ struct Ds {
     float zmin, zmax;
     pipe::Stencil face[2]; // front, back
     DsFn quad;
+    const pipe::DepthCodec* codec = nullptr; // depth words of a driver's encoding
 };
 
 // Shared fragment / surface helpers (defined in sw_pipe_rast.cc)
 void rt_logic(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
 bool select_rt(PipeFmt fmt, bool blend, RtFn& fn, bool& unorm);
 DsFn select_ds(PipeFmt fmt, bool stencil = true);
+uint32_t ds_codec_quad(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool front);
 bool surface_extent(const pipe::Surface& s, uint64_t vram_size, uint32_t bpp, int32_t& w, int32_t& h);
 
 struct HashEnt {
@@ -167,8 +188,12 @@ struct Frags {
 };
 
 struct Setup {
-    float z0, dz1, dz2, q0, q1, q2;
+    // depth at the pixel (zx0, zy0) and its steps, in double: barycentrics from far vertices cancel in float
+    double z0, zdx, zdy;
+    int32_t zx0, zy0;
+    float q0, q1, q2;
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
+    bool zclamp;              // offset depth, clamped to [0, 1] (GL 4.6 section 14.6.5)
 };
 
 // Viewport transform, guard band planes in NDC and render areas of one viewport index
@@ -181,6 +206,7 @@ struct View {
 struct Ctx {
     RasterBatch* batch = nullptr;
     GeomBatch* geom = nullptr;
+    bool bias_hw = false; // raster batch: the caller's rasterizer applies the fill offset
     void (*progress)() = nullptr;
     uint32_t raster_pixels = 0;
     bool batch_failed = false;
@@ -230,6 +256,12 @@ struct Ctx {
     bool need_w = false, varying = false; // the fragment program reads 1/w; or the primitive has inputs that vary
     bool fs_all = false; // the lanes of a quad run together
     bool fs_pass = false; // the outputs are inputs as they are
+    InterpFn interp_fn = nullptr;
+    uint32_t interp_nv = 0;
+    uint32_t interp_reg[32] = {};
+    bool has_special_fins = false; // kFsFragCoord / kFsHelper / kFsPointCoord present in fins
+    bool ds_clamped_01 = false;    // ds.quad already clamps z to [0, 1]
+    uint64_t draw_gen = 0;         // unique per draw for SMP worker reuse
     // Fragment program output of a shaded quad
     ip::Reg& fs_out(uint32_t o, uint32_t g) { return fs_pass ? *fsm.in(ip::pass_input(fsp, o), 0, g) : *fsm.out(o, g); }
     ip::Reg& fs_out_w(ip::Machine& wf, uint32_t o, uint32_t g) const {
@@ -250,9 +282,14 @@ struct Ctx {
     Vec<int32_t> eslot;
     Vec<HashEnt> hash;
     uint32_t gen = 0;
-    Vec<Vtx*> poly[2];
-    Vec<uint8_t> pflag[2];
+    Vec<Vtx*> poly[2], vpoly[2]; // clipped to the guard band, then to the view volume for polygon modes line and point
+    Vec<uint8_t> pflag[2], vflag[2];
     Vec<int32_t> snap;
+    Vec<float> lcorner; // inputs at the four corners of a line, n_np each
+    Vec<float> pbuf;    // the vertices of the open polygon primitive
+    Vec<Vtx*> pvtx;
+    Vec<uint8_t> pedge;
+    uint32_t pcount = 0;
 
     Rt rt[pipe::kMaxTargets];
     uint32_t nrt = 0;
@@ -275,9 +312,11 @@ struct Ctx {
     View views[abi::kPipeMaxViewports];
     uint32_t cur_view = 0; // of the primitive
     float line_w = 1, line_aw = 1, point_size = 1;
-    bool line_aa = false, point_aa = false;
+    bool line_aa = false, point_aa = false, point_round = false;
+    bool point_grid = false, win_lower = false; // aliased points without sprites (GL 2.1 section 3.4.1), GL y against the rows
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
+    bool split_polys = true; // quads and polygons as their triangles: filled only, a geometry batch or shader
     pipe::CoordRows fc{1.0f, 0.0f};
 
     uint32_t an = 0, instance = 0;
@@ -300,6 +339,8 @@ struct Ctx {
     uint32_t view_of(uint32_t i) const { return i < st->views ? i : 0; }
     float dist(const Vtx* v, uint32_t p) const;
     uint64_t outcode(const Vtx* v) const;
+    float line_dist(const Vtx* v, uint32_t p) const;
+    uint64_t line_code(const Vtx* v) const;
     void to_window(Vtx* v) const;
     void shade(const int32_t* slots, const uint32_t* vids, uint32_t n);
     void store_vertex(ip::Machine& m, uint32_t l, Vtx* v, bool alive);
@@ -323,26 +364,49 @@ struct Ctx {
 
     bool capture(const int32_t* slots, uint32_t n, uint32_t stream = 0);
     void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
+    void quad(int32_t q0, int32_t q1, int32_t q2, int32_t q3, bool strip);
+    void polygon_vertex(int32_t s, bool last);
+    bool poly_room(uint32_t n);
+    void face(Vtx** v, const uint8_t* ef, uint32_t n, const Vtx* prov, uint32_t apex, uint32_t prims);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
     Vtx* new_vtx();
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
+    float on_grid(float w) const;
+    // subpixel bits of the card's grid: the raster batch's, else rs.subpixel_bits
+    uint32_t grid_bits() const { return batch && batch->subpixel_bits ? batch->subpixel_bits : st->rs.subpixel_bits; }
+    int32_t grid_snap(float w, uint32_t bits) const { return st->rs.snap_floor ? gr::snap_floor(w, bits) : gr::snap(w, bits); }
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
+    void line_corner(const Vtx* a, const Vtx* b, float t, float* out, float& z, float& q) const;
+    uint32_t clip_poly(Vtx* const* in, const uint8_t* fin, uint32_t n, Vtx** out, uint8_t* fout, uint32_t p, bool view);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
-    float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
 
+    // Raster batch of converted primitives: a corner at window (x, y) with the values at window parameter t from a to b
+    struct Corner {
+        float x, y;
+        const Vtx *a, *b;
+        float t;
+        float pc[2], aa[4]; // PointCoord, line coverage geometry
+    };
+    void batch_vertex(const Corner& c, float offset, bool front, const float* flat);
+    void batch_quad(Corner* c, float offset, bool front, const float* flat);
+    void batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t* Y, const Tri& t, uint32_t count, bool front,
+                    float offset, const float* flat);
     void raster(Tri& t);
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
+    uint32_t coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float* aa_cov) const;
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
     void quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const;
     uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;
-    void flush(const Tri& t, const Setup& s);
-    void flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const;
-    void output(const Tri& t, uint32_t g, uint32_t mask);
-    void output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags) const;
+    void flush(const Tri& t, const Setup& s) { flush_impl(t, s, fsm, frags, true); }
+    void flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const {
+        const_cast<Ctx*>(this)->flush_impl(t, s, wf, wfrags, false);
+    }
+    void flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags, bool is_main);
+    void output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags, bool is_main);
 };
 
 } // namespace detail

@@ -123,6 +123,9 @@ constexpr FmtMap kMap[] = {
     {kEacSignedR11, kNoFmt, false, true},                   // kEacR11Snorm
     {kEacRg11, kNoFmt, false, true},                        // kEacRg11Unorm
     {kEacSignedRg11, kNoFmt, false, true},                  // kEacRg11Snorm
+    {kNoFmt, kNoFmt, false, false},                         // kB8G8R8Unorm
+    {kNoFmt, kNoFmt, false, false},                         // kB2G3R3Unorm
+    {kNoFmt, kNoFmt, false, false},                         // kX8B8G8R8Unorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -133,12 +136,19 @@ const FmtMap& map(PipeFmt f) { return kMap[f < PipeFmt::kCount ? static_cast<uin
 uint32_t fmt_tex(PipeFmt f) { return map(f).tex; }
 
 // gather4 of 32 bit RG formats cannot select green: the format for ld messages has it in blue (crocus_state.c), and in alpha.
-// Its ones are floats.
+// Its ones are floats. Ivy Bridge surfaces have no channel selects, there the programs ask for blue (CgOptions::kGatherBlue).
 bool gather_surface(HwSurf& s) {
     if (s.format != kR32G32Float && s.format != kR32G32Sint && s.format != kR32G32Uint) return false;
     s.format = kR32G32FloatLd;
     for (uint8_t& c : s.swizzle) c = c == 5 ? 6 : c == 6 ? 0 : c == 7 ? 1 : c;
     return true;
+}
+// Bytes of an element (block) of the SURFACE_FORMATs above, 0 for others
+uint32_t fmt_tex_bytes(uint32_t surface) {
+    if (surface == kR32G32FloatLd) return 8;
+    for (uint32_t f = 0; f < static_cast<uint32_t>(PipeFmt::kCount); ++f)
+        if (kMap[f].tex == surface) return gpu::pipe::fmt_info(static_cast<PipeFmt>(f)).bytes;
+    return 0;
 }
 uint32_t fmt_vtx(PipeFmt f) { return map(f).vtx; }
 bool fmt_render(PipeFmt f) { return map(f).render; }
@@ -150,6 +160,7 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     const gpu::pipe::FmtInfo& i = gpu::pipe::fmt_info(f);
     gpu::sw::ChanLayout l;
     if (!gpu::pipe::fmt_is_texture(f) || !gpu::sw::chan_layout(f, l)) return false;
+    if (gpu::pipe::fmt_texture_by_caps(f) && fmt_tex(f) == kNoFmt) return false; // as fmt_caps() declines them
     a = eu::ImageAccess{};
     a.srgb = i.srgb, a.integer = i.kind == gpu::pipe::kUint || i.kind == gpu::pipe::kSint;
     a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint || f == PipeFmt::kR32Float;
@@ -175,6 +186,24 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     for (uint32_t c = 0; c < 4; ++c) a.off[c] = l.off[c], a.bits[c] = l.bits[c];
     surface = raw ? 0 : fmt_uint_alias(i.bytes);
     return true;
+}
+
+// No SURFACE_FORMAT holds the screen formats kB8G8R8Unorm, kB2G3R3Unorm and kX8B8G8R8Unorm: they get no kFmtCapTexture
+uint32_t fmt_caps(const HwCaps& hw, PipeFmt f) {
+    namespace P = gpu::pipe;
+    if (f == PipeFmt::kS8Uint) return hw.stencil_views ? abi::kFmtCapTexture : 0u;
+    uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
+    if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
+    const P::FmtInfo& i = P::fmt_info(f);
+    const bool bptc = f >= PipeFmt::kBc6hUfloat && f <= PipeFmt::kBc7Srgb;
+    const bool etc2 = f >= PipeFmt::kEtc2Rgb8Unorm && f <= PipeFmt::kEacRg11Snorm;
+    const bool tex = fmt_tex(f) != kNoSurfaceFormat && (!bptc || hw.bptc) && (!etc2 || hw.etc2);
+    const bool zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
+    if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
+    if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
+    if (!zs && !fmt_render(f)) return c;
+    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
+    return c | (zs || integer ? 0u : abi::kFmtCapBlend);
 }
 
 bool image_level(const Device& d, const gpu::pipe::Image& im, ImageLevel& l) {

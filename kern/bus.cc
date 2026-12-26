@@ -4,6 +4,8 @@
 
 #include "internal.h"
 
+#include "hw/amd_fch_pm.h"
+
 namespace kern_int {
 
 
@@ -54,10 +56,17 @@ bool pci_configure_msi(PciDevice& d) {
         return false;
     }
     hal::MsiRoute route{};
-    if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {
+    // The Optane side of the H10 stops completing reads with MSI. Both functions share a PCI ID.
+    const bool h10 = d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelOptaneH10;
+    const bool has_msi = d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u;
+    if (has_msi && !h10) {
         const uint32_t mc = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap) >> 16;
         const bool is64 = (mc & (1u << 7)) != 0u;
         if (!alloc_msi(&route)) return false;
+        if (d.usb_hotplug && !g_irq_lines.reserve(route.irq + 1u)) {
+            g_hal->msi_free(route.irq);
+            return false;
+        }
         if (!is64 && (route.addr >> 32) != 0) {
             g_hal->msi_free(route.irq);
             return false;
@@ -104,13 +113,22 @@ bool pci_configure_msi(PciDevice& d) {
         const uint32_t toff = tbl & ~0x7u;
         const uint64_t bar_pa = (bir < abi::kPciNumBars && (d.bars[bir].flags & abi::kPciBarIo) == 0u)
                               ? d.bars[bir].addr : 0ULL;
-        auto* ent = bar_pa != 0 ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
+        auto* ent = bar_pa != 0 && static_cast<uint64_t>(toff) + 16u <= d.bars[bir].size ? static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + bar_pa + toff, 16)) : nullptr;
         if (ent) {
             if (!alloc_msi(&route)) return false;
+            if (d.usb_hotplug && !g_irq_lines.reserve(route.irq + 1u)) {
+                g_hal->msi_free(route.irq);
+                return false;
+            }
             const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
             const uint32_t new_cmd = (cmd & 0xFFFFu) | abi::kPciCmdMemSpace | (1u << 10);
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, new_cmd);
             d.cmd = static_cast<uint16_t>(new_cmd);
+            if (has_msi) {
+                const uint32_t v = g_hal->pci_read32(d.bus, d.slot, d.func, d.msi_cap);
+                if (v & (1u << 16)) g_hal->pci_write32(d.bus, d.slot, d.func, d.msi_cap, v & ~(1u << 16));
+            }
+            ent[3] = 1u; // mask vector 0 while updating its address and data
             ent[0] = static_cast<uint32_t>(route.addr);
             ent[1] = static_cast<uint32_t>(route.addr >> 32);
             ent[2] = route.data;
@@ -127,29 +145,67 @@ bool pci_configure_msi(PciDevice& d) {
     return false;
 }
 
-void pci_assign_unset_bar0(PciDevice& d) {
-    kern::pci::Bar& b = d.bars[0];
-    if ((b.flags & abi::kPciBarIo) != 0u || b.addr != 0 || b.size == 0 || b.size > 0x01000000u || !g_hal->pci_write32) return;
-    const uint64_t assigned = (g_pci_mmio_next + b.size - 1u) & ~(b.size - 1u);
-    if (assigned + b.size > 0xF0000000ULL) return;
-    g_pci_mmio_next = assigned + b.size;
-    const uint32_t lo = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegBar0);
-    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar0, static_cast<uint32_t>(assigned) | (lo & 0xFu));
-    if (b.flags & abi::kPciBarMem64) g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegBar1, static_cast<uint32_t>(assigned >> 32));
-    d.cmd = static_cast<uint16_t>(d.cmd | abi::kPciCmdMemSpace);
-    g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
-    b.addr = assigned;
+// usb-srv survives unplug. Retire its exclusive claim and any deferred
+// unmask before returning the vector. Never touch a vanished MSI-X table.
+void pci_release_usb_msi(PciDevice& d, Task& owner) {
+    if (!d.msi_enabled || !g_hal->msi_free || d.irq >= g_irq_lines.size()) return;
+    IrqLine& line = g_irq_lines[d.irq];
+    if (!line.msi || line.claims.size() > 1 || (!line.claims.empty() && line.claims[0].slot != owner.slot)) return;
+    if (pci_responds(d)) {
+        const uint16_t reg = line.msi == kMsiX ? d.msix_cap : d.msi_cap;
+        const uint32_t bit = line.msi == kMsiX ? (1u << 31) : (1u << 16);
+        const uint32_t v = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
+        g_hal->pci_write32(d.bus, d.slot, d.func, reg, v & ~bit);
+    }
+    for (size_t i = 0; i < owner.irqs.size(); ++i) {
+        if (owner.irqs[i] == d.irq) { owner.irqs.erase(i); break; }
+    }
+    if (line.held) {
+        for (size_t i = 0; i < g_held_irqs.size(); ++i) {
+            if (g_held_irqs[i] == d.irq) { g_held_irqs.erase(i); break; }
+        }
+    }
+    line.claims.release();
+    line = IrqLine{};
+    g_hal->msi_free(d.irq);
+    d.irq = 0;
+    d.msi_enabled = 0;
 }
 
-void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
+// The R5C832 can route the shared slot to a proprietary MMC controller.
+// Switch to SDHCI before probing siblings, since the remaining functions
+// move down by one when MMC disappears. See Linux drivers/pci/quirks.c,
+// ricoh_mmc_fixup_r5c832.
+static void ricoh_route_sd(uint8_t bus, uint8_t slot) {
+    constexpr uint32_t sd = 0x08221180u;  // R5C822
+    constexpr uint32_t mmc = 0x08431180u; // R5C843
+    if (!g_hal->pci_write8 ||
+        g_hal->pci_read32(bus, slot, 1, abi::kPciRegVendorId) != sd ||
+        g_hal->pci_read32(bus, slot, 2, abi::kPciRegVendorId) != mmc) return;
+
+    constexpr uint8_t write_enable = 0xca, function_disable = 0xcb;
+    constexpr uint8_t disable_mmc = 1u << 1;
+    const uint32_t config = g_hal->pci_read32(bus, slot, 0, 0xc8);
+    const uint8_t disabled = static_cast<uint8_t>(config >> 24);
+    if (disabled & disable_mmc) return;
+    g_hal->pci_write8(bus, slot, 0, write_enable, 0x57);
+    g_hal->pci_write8(bus, slot, 0, function_disable, disabled | disable_mmc);
+    g_hal->pci_write8(bus, slot, 0, write_enable, static_cast<uint8_t>(config >> 16));
+}
+
+void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const kern::pci::Bar* hot_bars = nullptr) {
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32; ++slot) {
+        if (only >= 0 && slot != only) continue;
+        if (g_hal->pci_addr_valid && !g_hal->pci_addr_valid(bus, slot)) continue;
         const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
         const uint8_t hdr0 = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, 0, abi::kPciRegHeaderType) >> 16) & 0xFFu);
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
-        for (uint8_t func = 0; func < max_func; ++func) {
+        if (only < 0 && max_func > 1 && v0 == abi::kPciVendRicoh && (id0 >> 16) == abi::kPciDevRicohR5c832)
+            ricoh_route_sd(bus, slot);
+        for (uint8_t func = 0; func < (only >= 0 ? 1u : max_func); ++func) {
             const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
@@ -194,9 +250,11 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
             d.rev           = static_cast<uint8_t>(cls_reg & 0xFFu);
             d.caps_ptr      = caps_ptr;
             d.hdr_type      = hdr_type;
-            kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
-            hal::PciHostWindow hw{};
-            if (!g_hal->pci_host_window || !g_hal->pci_host_window(0, &hw)) pci_assign_unset_bar0(d);
+            if (only < 0) {
+                kern::pci::probe_bars(*g_hal, kern::pci::Bdf{bus, slot, func}, hdr_type, d.bars);
+            } else if (hot_bars) {
+                for (size_t n = 0; n < abi::kPciNumBars; ++n) d.bars[n] = hot_bars[n];
+            }
             d.owner_pid     = 0;
             d.dma_pid       = 0;
             d.dma_keep      = 0;
@@ -208,6 +266,8 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
 
             // Parse PCI capability list (MSI 0x05, MSI-X 0x11, and VirtIO-PCI Modern 0x09).
             if (caps_ptr != 0) {
+                abi::VirtioPciCaps virtio[abi::kPciNumBars]{};
+                uint32_t types[abi::kPciNumBars]{}, all_types = 0;
                 uint8_t cp = caps_ptr;
                 for (int hops = 0; hops < 24 && cp >= 0x40u; ++hops) {
                     const uint32_t w0 = g_hal->pci_read32(bus, slot, func, cp);
@@ -224,31 +284,31 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
                         const uint32_t w1 = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4));
                         const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
                         const uint32_t off = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 8));
-                        if (cfg_ty == abi::kVirtioPciCapCommonCfg) {
-                            d.virtio.bar_idx = bar;
-                            d.virtio.common_off = off;
-                            d.virtio.valid = 1;
-                        } else if (cfg_ty == abi::kVirtioPciCapNotifyCfg) {
-                            d.virtio.notify_off = off;
-                            d.virtio.notify_mult = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 16));
-                        } else if (cfg_ty == abi::kVirtioPciCapIsrCfg) {
-                            d.virtio.isr_off = off;
-                        } else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) {
-                            d.virtio.dev_off = off;
+                        if (bar < abi::kPciNumBars && cfg_ty >= abi::kVirtioPciCapCommonCfg && cfg_ty <= abi::kVirtioPciCapDeviceCfg) {
+                            abi::VirtioPciCaps& v = virtio[bar];
+                            types[bar] |= 1u << cfg_ty, all_types |= 1u << cfg_ty;
+                            v.bar_idx = bar, v.valid = 1;
+                            if (cfg_ty == abi::kVirtioPciCapCommonCfg) v.common_off = off;
+                            else if (cfg_ty == abi::kVirtioPciCapIsrCfg) v.isr_off = off;
+                            else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) v.dev_off = off;
+                            else v.notify_off = off, v.notify_mult = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 16));
                         }
                     }
                     if (next == 0 || next == cp) break;
                     cp = next;
                 }
+                // The drivers map one BAR with all of them, or use the legacy registers.
+                for (size_t b = abi::kPciNumBars; b-- > 0;)
+                    if (types[b] == all_types && types[b] & 1u << abi::kVirtioPciCapCommonCfg) d.virtio = virtio[b];
             }
-            (void)pci_configure_msi(d);
+            if (only >= 0) d.irq = 0; // Wait for D0 and BAR restoration at mapping time.
 
             if (d.pcie_cap != 0) {
                 d.rebar_cap = kern::pci::find_ext_cap(*g_hal, kern::pci::Bdf{bus, slot, func}, abi::kPciExtCapIdRebar);
             }
 
             // Recurse into PCI-to-PCI / PCIe Root Port bridges (Header Type 1, class 06:04).
-            if (hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
+            if (only < 0 && hdr_type == 1 && d.cls == 0x06u && d.sub == 0x04u) {
                 const uint8_t sec_bus = static_cast<uint8_t>((g_hal->pci_read32(bus, slot, func, abi::kPciRegBridgeBus) >> 8) & 0xFFu);
                 if (sec_bus > bus) {
                     enumerate_pci_bus_num(sec_bus, self);
@@ -303,10 +363,8 @@ void pci_log_links() {
         const PciDevice& d = g_pci_devs[i];
         kern::pci::Link l;
         if (!kern::pci::port_link(*g_hal, kern::pci::Bdf{d.bus, d.slot, d.func}, d.pcie_cap, l)) continue;
-        kern::String out;
-        out.fmt("[kern] pci %02x:%02x.%u link %s GT/s x%u, port maximum %s GT/s x%u\n", d.bus, d.slot, d.func,
-                kern::pci::link_speed_name(l.speed), l.width, kern::pci::link_speed_name(l.max_speed), l.max_width);
-        kwrite(out.c_str());
+        kwrite("[kern] pci %02x:%02x.%u link %s GT/s x%u, port maximum %s GT/s x%u\n", d.bus, d.slot, d.func,
+               kern::pci::link_speed_name(l.speed), l.width, kern::pci::link_speed_name(l.max_speed), l.max_width);
     }
 }
 
@@ -341,7 +399,7 @@ void pci_resize_bars() {
             out += " max=";
             fmt_size(out, r.max_size);
             out.fmt(" %s\n", kWhat[r.status]);
-            kwrite(out.c_str());
+            kwrite_buf(out.data(), out.size());
         }
     }
 }
@@ -369,7 +427,7 @@ void pci_stop_dma(PciDevice& d) {
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
 // The new PMM cannot honour a previous driver's retained DMA allocations.
 // Check under the kernel lock after init has stopped the device servers.
 // The HAL fences bus masters left by firmware before replacing the image.
@@ -381,10 +439,8 @@ bool kexec_dma_ready() {
         const bool mastering = d.dma_pid && pci_responds(d) &&
             (g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & abi::kPciCmdBusMaster);
         if (!d.dma_keep && !d.dma_on && !display && !mastering) continue;
-        kern::String out;
-        out.fmt("[kern] kexec: PCI %02x:%02x.%u still owns DMA or display resources\n",
-                d.bus, d.slot, d.func);
-        kwrite(out.c_str());
+        kwrite("[kern] kexec: PCI %02x:%02x.%u still owns DMA or display resources\n",
+               d.bus, d.slot, d.func);
         return false;
     }
     return true;
@@ -419,10 +475,8 @@ void pci_enable_bridges(const PciDevice& d) {
         if ((cmd & kNeed) == kNeed) continue;
         up.cmd = static_cast<uint16_t>(cmd | kNeed);
         g_hal->pci_write32(up.bus, up.slot, up.func, abi::kPciRegCommand, up.cmd);
-        kern::String out;
-        out.fmt("[kern] pci %02x:%02x.%u bridge enabled, command 0x%04x -> 0x%04x\n", up.bus, up.slot, up.func, cmd,
-                static_cast<uint32_t>(up.cmd));
-        kwrite(out.c_str());
+        kwrite("[kern] pci %02x:%02x.%u bridge enabled, command 0x%04x -> 0x%04x\n", up.bus, up.slot, up.func, cmd,
+               static_cast<uint32_t>(up.cmd));
     }
 }
 
@@ -441,7 +495,7 @@ void pci_log_bridge(const PciDevice& d) {
                      static_cast<unsigned long long>(wins[i].limit));
     }
     out += "\n";
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
 }
 
 void pci_log_write(void*, const kern::pci::CfgChange& c) {
@@ -449,7 +503,7 @@ void pci_log_write(void*, const kern::pci::CfgChange& c) {
     out.fmt("[kern] pci write %02x:%02x.%u +0x%02x 0x%08x -> 0x%08x", c.f.bus, c.f.slot, c.f.func, c.reg, c.old_val, c.val);
     if (c.ok) out += " ok\n";
     else out.fmt(" FAILED, reads 0x%08x\n", c.readback);
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
 }
 
 void pci_log_assign(void*, const kern::pci::AssignResult& r) {
@@ -460,7 +514,18 @@ void pci_log_assign(void*, const kern::pci::AssignResult& r) {
     if (r.status == kern::pci::AssignResult::kAssigned) out.fmt(" assigned 0x%llx\n", static_cast<unsigned long long>(r.addr));
     else out += r.status == kern::pci::AssignResult::kNoSpace ? " not assigned: no free space on the bridge path\n"
                                                               : " not assigned: register write failed, rolled back\n";
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
+}
+
+// Preserve the legacy BAR0 enable step so devmgr can discover the newly assigned device.
+void pci_finish_fallback(void* ctx, const kern::pci::AssignResult& r) {
+    if (r.status == kern::pci::AssignResult::kAssigned) {
+        PciDevice& d = g_pci_devs[r.node];
+        const uint32_t cmd = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
+        g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd | abi::kPciCmdMemSpace);
+        d.cmd = static_cast<uint16_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand));
+    }
+    pci_log_assign(ctx, r);
 }
 
 // Assign memory BARs the firmware left at 0 inside the ranges the host bridge routes to PCI.
@@ -469,18 +534,20 @@ void pci_assign_bars() {
     kern::Vec<kern::pci::Node> nodes;
     hal::PciHostWindow w{};
     bool ok = true;
+    bool fallback = true;
     for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
+        fallback = false;
         if (w.enabled && w.base <= w.limit) ok = host.push_back({w.base, w.limit}) && ok;
     }
+    // With no host description, search the legacy aperture only after all BARs and windows are known.
+    if (fallback) ok = host.push_back({0xE0000000ull, 0xEFFFFFFFull});
     uint64_t base = 0, limit = 0;
     for (uint32_t i = 0; !host.empty() && g_hal->pci_host_reserved && g_hal->pci_host_reserved(i, &base, &limit); ++i) {
         for (const kern::pci::Range& h : host) {
             if (base <= limit && base <= h.limit && h.base <= limit) {
                 ok = reserved.push_back({base, limit}) && ok;
-                kern::String out;
-                out.fmt("[kern] pci host reserved 0x%llx-0x%llx\n", static_cast<unsigned long long>(base),
-                        static_cast<unsigned long long>(limit));
-                kwrite(out.c_str());
+                kwrite("[kern] pci host reserved 0x%llx-0x%llx\n", static_cast<unsigned long long>(base),
+                       static_cast<unsigned long long>(limit));
                 break;
             }
         }
@@ -488,7 +555,8 @@ void pci_assign_bars() {
     for (PciDevice& d : g_pci_devs) ok = nodes.push_back({{d.bus, d.slot, d.func}, d.parent, d.hdr_type, d.bars}) && ok;
     if (ok) {
         kern::pci::assign_unset_bars(*g_hal, {nodes.begin(), nodes.size(), host.begin(), host.size(), reserved.begin(),
-                                              reserved.size(), pci_log_write, pci_log_assign, nullptr});
+                                              reserved.size(), pci_log_write, fallback ? pci_finish_fallback : pci_log_assign,
+                                              nullptr, fallback});
     } else {
         kwrite("[kern] pci: out of memory, unassigned BARs left alone\n");
     }
@@ -500,17 +568,13 @@ void pci_assign_bars() {
 void pci_log_host() {
     hal::PciHostInfo hi{};
     if (g_hal->pci_host_info && g_hal->pci_host_info(&hi)) {
-        kern::String out;
-        out.fmt("[kern] pci host: cpu family=0x%x model=0x%x phys_bits=%u ram_top=0x%llx,0x%llx\n", hi.cpu_family, hi.cpu_model,
-                hi.phys_bits, static_cast<unsigned long long>(hi.ram_top_low), static_cast<unsigned long long>(hi.ram_top_high));
-        kwrite(out.c_str());
+        kwrite("[kern] pci host: cpu family=0x%x model=0x%x phys_bits=%u ram_top=0x%llx,0x%llx\n", hi.cpu_family, hi.cpu_model,
+               hi.phys_bits, static_cast<unsigned long long>(hi.ram_top_low), static_cast<unsigned long long>(hi.ram_top_high));
     }
     hal::PciHostWindow w{};
     for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
-        kern::String out;
-        out.fmt("[kern] pci host window%u 0x%llx-0x%llx %s raw=%08x,%08x,%08x\n", i, static_cast<unsigned long long>(w.base),
-                static_cast<unsigned long long>(w.limit), w.enabled ? "enabled" : "free", w.raw[0], w.raw[1], w.raw[2]);
-        kwrite(out.c_str());
+        kwrite("[kern] pci host window%u 0x%llx-0x%llx %s raw=%08x,%08x,%08x\n", i, static_cast<unsigned long long>(w.base),
+               static_cast<unsigned long long>(w.limit), w.enabled ? "enabled" : "free", w.raw[0], w.raw[1], w.raw[2]);
     }
 }
 
@@ -532,8 +596,86 @@ void pci_log_devices() {
         if (d.pcie_cap) out += " pcie";
         if (d.rebar_cap) out.fmt(" rebar@0x%x", d.rebar_cap);
         out += "\n";
-        kwrite(out.c_str());
+        kwrite_buf(out.data(), out.size());
     }
+}
+
+static int32_t pci_index(kern::pci::Bdf f) {
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& d = g_pci_devs[i];
+        if (d.bus == f.bus && d.slot == f.slot && d.func == f.func) return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+// Called under the kernel lock. Append only, keeping existing device indices,
+// IRQs, mappings and parent chains intact. Never probe BARs on owned devices.
+int32_t pci_scan_usb() {
+    if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
+    bool watch = false;
+    for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+        const PciDevice& root = g_pci_devs[i];
+        if (root.bus || root.hdr_type != 1 || !root.pcie_cap || root.cls != 6 || root.sub != 4) continue;
+        const kern::pci::Bdf port{0, root.slot, root.func};
+        const uint32_t cap = g_hal->pci_read32(0, root.slot, root.func, root.pcie_cap);
+        if (((cap >> 20) & 15u) != 4u) continue;
+        // Some firmware hides the hotplug capability on the internal Thunderbolt port.
+        const bool alpine = root.vendor == 0x8086 && root.device == 0x9d10;
+        if (!alpine && (!(cap & (1u << 24)) ||
+            !(g_hal->pci_read32(0, root.slot, root.func, root.pcie_cap + 0x14u) & (1u << 6)))) continue;
+        watch = true;
+        kern::pci::UsbRoute path{};
+        if (!kern::pci::usb_route(*g_hal, port, path)) continue;
+        const auto f = path.controller;
+        const int32_t known = pci_index(f);
+        const uint32_t id = g_hal->pci_read32(f.bus, 0, 0, 0);
+        if (!(id & 0xffffu) || (id & 0xffffu) == 0xffffu) continue;
+        if (known >= 0) {
+            const PciDevice& d = g_pci_devs[known];
+            const uint32_t addr = g_hal->pci_read32(f.bus, 0, 0, abi::kPciRegBar0) & ~15u;
+            if ((addr && addr != d.bars[0].addr) || d.owner_pid || d.dma_pid || d.dma_keep || d.vendor != (id & 0xffffu) || d.device != id >> 16 ||
+                !path.mem.contains(d.bars[0].addr, d.bars[0].size)) continue;
+        } else {
+            if (!g_pci_devs.reserve(g_pci_devs.size() + 3u)) return abi::kErrNoMem;
+            int32_t parent = static_cast<int32_t>(i);
+            if (path.switched) {
+                for (auto bridge : path.bridges) {
+                    if (pci_index(bridge) < 0) enumerate_pci_bus_num(bridge.bus, parent, bridge.slot);
+                    const int32_t index = pci_index(bridge);
+                    if (index < 0 || g_pci_devs[index].parent != parent) return 0;
+                    parent = index;
+                }
+            }
+            kern::pci::Bar bars[abi::kPciNumBars]{};
+            kern::pci::probe_bars(*g_hal, f, 0, bars);
+            auto& bar = bars[0];
+            if (!bar.size || (bar.flags & abi::kPciBarIo)) continue;
+            // The hotplug path supports single-aperture controllers only.
+            bool extra = false;
+            for (size_t n = 1; n < abi::kPciNumBars; ++n) extra |= bars[n].size != 0;
+            if (extra) continue;
+            const uint64_t addr = bar.addr ? bar.addr : path.mem.base;
+            if ((addr & (bar.size - 1u)) || !path.mem.contains(addr, bar.size)) continue;
+            bool busy = false;
+            for (const auto& d : g_pci_devs) {
+                for (const auto& b : d.bars) {
+                    if (b.addr && b.size && !(b.flags & abi::kPciBarIo) && b.addr < addr + bar.size && addr < b.addr + b.size) busy = true;
+                }
+            }
+            if (busy || g_hal->pci_read32(f.bus, 0, 0, 0) != id) continue;
+            if (!bar.addr) {
+                g_hal->pci_write32(f.bus, 0, 0, abi::kPciRegBar0, static_cast<uint32_t>(addr));
+                if ((g_hal->pci_read32(f.bus, 0, 0, abi::kPciRegBar0) & ~15u) != addr) continue;
+                bar.addr = addr;
+            }
+            enumerate_pci_bus_num(f.bus, parent, 0, bars);
+            if (pci_index(f) < 0) continue;
+            kwrite("[kern] pci hotplug: xHCI %02x:00.0 via 00:%02x.%u\n", f.bus, port.slot, port.func);
+        }
+        g_pci_devs[pci_index(f)].usb_hotplug = true;
+        return static_cast<int32_t>(abi::pci_encode_bdf(f.bus, 0, 0) + 1u);
+    }
+    return watch ? 0 : abi::kErrNoEnt;
 }
 
 void enumerate_pci_bus() {
@@ -547,6 +689,8 @@ void enumerate_pci_bus() {
     pci_log_host();
     pci_assign_bars();
     pci_resize_bars();
+    // MSI-X tables can live in a BAR that was unassigned or relocated during enumeration/resize.
+    for (PciDevice& d : g_pci_devs) (void)pci_configure_msi(d);
     pci_log_links();
     pci_log_devices();
 }
@@ -554,67 +698,286 @@ void enumerate_pci_bus() {
 void enumerate_device_tree() {
     g_dt_bus_devs.clear();
     g_dt_node_count = 0;
-    g_dt_text = nullptr;
-    g_dt_text_len = 0;
 
-    if (!g_boot || g_boot->platform_blob == 0) return;
+    if (!g_boot) return;
 
-    hal::fdt::FdtView fdt;
-    if (!hal::fdt::FdtView::parse(g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt)) {
+    auto copy_cstr = [](char* dst, size_t cap, const char* src, size_t max_len = ~size_t{0}) {
+        size_t k = 0;
+        while (k + 1u < cap && k < max_len && src && src[k] != '\0') {
+            dst[k] = src[k];
+            ++k;
+        }
+        dst[k] = '\0';
+    };
+
+    auto make_unique_name = [&](char* dst, size_t cap, uint64_t addr, const char* base, size_t base_len) {
+        kern::String s;
+        s.fmt("%llx.", static_cast<unsigned long long>(addr));
+        s.append(base, base_len);
+        const size_t prefix_len = s.size();
+        for (uint32_t suffix = 0; ; ++suffix) {
+            if (suffix > 0) {
+                s.set_size(prefix_len);
+                s.fmt(".%u", suffix);
+            }
+            bool dup = false;
+            for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
+                if (str_eq(s.c_str(), s.size(), g_dt_bus_devs[i].name)) { dup = true; break; }
+            }
+            if (!dup) break;
+        }
+        copy_cstr(dst, cap, s.c_str(), s.size());
+    };
+
+    if (g_boot->platform_blob != 0) {
+        hal::fdt::FdtView fdt;
+        if (hal::fdt::FdtView::parse(g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt)) {
+            fdt.walk([&](const hal::fdt::Node& n) {
+                ++g_dt_node_count;
+                const char* compat = n.first_compatible();
+                uint64_t reg_addr = 0, reg_size = 0;
+                const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
+                uint32_t irq = 0;
+                const bool has_irq = n.first_irq(irq);
+
+                // Register enabled platform devices with compatible + reg in /dev/bus/platform.
+                if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
+                    !(n.device_type && (hal::fdt::detail::str_eq(n.device_type, "memory") ||
+                                        hal::fdt::detail::str_eq(n.device_type, "cpu")))) {
+                    DtBusDev d{};
+                    const char* bname = (n.name && n.name[0] != '\0') ? n.name : "dev";
+                    size_t blen = 0;
+                    while (bname[blen] != '\0' && bname[blen] != '@') ++blen;
+                    if (blen == 0) { bname = "dev"; blen = 3; }
+                    make_unique_name(d.name, sizeof(d.name), reg_addr, bname, blen);
+                    copy_cstr(d.compat, sizeof(d.compat), compat);
+                    d.dt_node = n.offset + 1u;
+                    d.reg_addr = reg_addr;
+                    d.reg_size = reg_size;
+                    d.irq      = has_irq ? irq : 0u;
+                    (void)g_dt_bus_devs.push_back(d);
+                }
+            });
+        }
+    }
+
+    // Merge board-static HAL platform_devices[] into the same unified table.
+    for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+        const hal::PlatformDevice& p = g_boot->platform_devices[i];
+        // Functions of the firmware behind the mailbox and sound of a display are devices of their own.
+        const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp || p.kind == abi::kPlatformBcmHdmiAudio;
+        bool merged = false;
+        for (size_t j = 0; !shared && j < g_dt_bus_devs.size(); ++j) {
+            if (g_dt_bus_devs[j].reg_addr == p.phys) {
+                if (g_dt_bus_devs[j].irq == 0 && p.irq != 0) g_dt_bus_devs[j].irq = p.irq;
+                merged = true;
+                break;
+            }
+        }
+        if (merged) continue;
+        const char* compat = p.compat[0] != '\0' ? p.compat
+                           : p.kind == abi::kPlatformSdhci       ? "sdhci"
+                           : p.kind == abi::kPlatformDwc2        ? "usb-dwc2"
+                           : p.kind == abi::kPlatformEhci        ? "usb-ehci"
+                           : p.kind == abi::kPlatformOhci        ? "usb-ohci"
+                           : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                           : p.kind == abi::kPlatformCadenceGem  ? "cadence-gem"
+                           : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
+                           : p.kind == abi::kPlatformBcmAudioDma ? "bcm-audio-dma"
+                           : p.kind == abi::kPlatformBcmHdmiAudio ? "bcm-hdmi-audio"
+                           : p.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
+                           : p.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
+                           : p.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
+                           : p.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
+                           : p.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
+                           : p.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                           : p.kind == abi::kPlatformBcmV3d      ? "bcm-v3d"
+                           : p.kind == abi::kPlatformBcmPm       ? "bcm-pm"
+                           : p.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
+                           : p.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                           : p.kind == abi::kPlatformEspScsi     ? "sunw,esp"
+                           : p.kind == abi::kPlatformDwMmc       ? "dw-mmc"
+                           : p.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
+                           : p.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
+                           : p.kind == abi::kPlatformRkVop       ? "rk-vop"
+                           : p.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
+                           : p.kind == abi::kPlatformJh7110I2c ? "jh7110-i2c"
+                           : p.kind == abi::kPlatformBcmSdhost ? "bcm-sdhost"
+                           : p.kind == abi::kPlatformIngenicMmc ? "ingenic-mmc"
+                           : p.kind == abi::kPlatformDavicomDm9000 ? "davicom-dm9000"
+                           : p.kind == abi::kPlatformIngenicLcdc ? "ingenic-lcdc"
+                           : p.kind == abi::kPlatformPvrSgx ? "pvr-sgx"
+                           : p.kind == abi::kPlatformIngenicNand ? "ingenic-nand"
+                           : p.kind == abi::kPlatformIngenicAic ? "ingenic-aic"
+                                                                 : "platform";
+        const char* bname = compat;
+        for (const char* q = compat; *q; ++q) {
+            if (*q == ',' && q[1] != '\0') bname = q + 1;
+        }
+        size_t blen = 0;
+        while (bname[blen] != '\0') ++blen;
+        DtBusDev d{};
+        make_unique_name(d.name, sizeof(d.name), p.phys, bname, blen);
+        copy_cstr(d.compat, sizeof(d.compat), compat);
+        d.dt_node = 0;
+        d.reg_addr = p.phys;
+        d.reg_size = p.size;
+        d.irq      = p.irq;
+        (void)g_dt_bus_devs.push_back(d);
+    }
+}
+
+bool full_port_io(const Task* t) {
+    return (t->caps & (kCapConsole | kCapBlk | kCapNet | abi::kCapSuper)) != 0;
+}
+
+// Legacy VGA and bochs VBE ports decode on the console card only; its server holds kCapConsole.
+bool legacy_display_ports(uint64_t port, uint64_t len) {
+    constexpr uint64_t kVga = 0x3B0, kVgaEnd = 0x3E0, kVbe = 0x1CE, kVbeEnd = 0x1D0;
+    return (port < kVgaEnd && port + len > kVga) || (port < kVbeEnd && port + len > kVbe);
+}
+
+bool pci_io_bar_grantable(const kern::pci::Bar& b) {
+    return (b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr != 0 && b.addr < 0x10000u &&
+           b.size <= 0x10000u - b.addr && !legacy_display_ports(b.addr, b.size);
+}
+
+bool smbus_class(const PciDevice& d) {
+    return (d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u);
+}
+
+bool has_io_bar(const PciDevice& d) {
+    for (const kern::pci::Bar& b : d.bars)
+        if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0) return true;
+    return false;
+}
+
+// SB800 and later FCH: the PM registers behind 0xCD6/0xCD7, under g_kern_lock like all their users
+uint8_t fch_pm_read(uint8_t reg) {
+    g_hal->io_write8(hw::fch::kPmIndex, reg);
+    return g_hal->io_read8(hw::fch::kPmData);
+}
+
+hw::fch::SmbusPm fch_smbus_pm(const PciDevice& d) {
+    const hw::fch::SmbusPm p = hw::fch::smbus_pm(d.vendor, d.device, d.rev, 0);
+    if (!p.sb800 || !p.ati || !smbus_class(d) || !g_hal->io_read8 || !g_hal->io_write8) return p;
+    return hw::fch::smbus_pm(d.vendor, d.device, d.rev, fch_pm_read(hw::fch::kPmSelSel));
+}
+
+// SMBus base and enable in the PM registers (Linux piix4_setup_sb800_smba)
+uint16_t sb800_smbus_base(const hw::fch::SmbusPm& p, bool aux) {
+    const uint8_t reg = hw::fch::smbus_pm_base_reg(p, aux);
+    const uint8_t lo = fch_pm_read(reg), hi = fch_pm_read(static_cast<uint8_t>(reg + 1u));
+    if (lo == 0xffu && hi == 0xffu) return 0;
+    if (p.new_layout) return (lo & 0x10u) ? static_cast<uint16_t>(hi << 8 | (aux ? 0x20u : 0u)) : 0;
+    return (lo & 0x01u) ? static_cast<uint16_t>((hi << 8 | lo) & 0xffe0u) : 0;
+}
+
+// The ports outside its BARs that the driver of d needs, as the firmware and the kernel left them
+void pci_side_spans(const PciDevice& d, kern::Vec<PciDevice::IoSpan>& out) {
+    const auto add = [&](uint32_t port, uint32_t len) {
+        if (port != 0 && len != 0 && port + len <= 0x10000u) (void)out.push_back({static_cast<uint16_t>(port), static_cast<uint16_t>(len)});
+    };
+    const auto cfg = [&](uint8_t reg) { return g_hal->pci_read32(d.bus, d.slot, d.func, reg); };
+    if (d.cls == abi::kPciClassBridge && d.sub == abi::kPciSubCardBus) {
+        for (uint8_t w = 0; w < 2; ++w) {
+            const uint32_t base = cfg(static_cast<uint8_t>(0x2cu + 8u * w)) & ~3u, limit = cfg(static_cast<uint8_t>(0x30u + 8u * w)) | 3u;
+            if (base != 0 && limit >= base && limit < 0x10000u) add(base, limit - base + 1u);
+        }
         return;
     }
-
-    kern::String out;
-    fdt.walk([&](const hal::fdt::Node& n) {
-        ++g_dt_node_count;
-        const char* compat = n.first_compatible();
-        uint64_t reg_addr = 0, reg_size = 0;
-        const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
-        uint32_t irq = 0;
-        const bool has_irq = n.first_irq(irq);
-
-        if (compat || has_reg || n.depth <= 1) {
-            out.fmt("%s compat=%s", n.path, compat ? compat : "-");
-            if (has_reg) {
-                out.fmt(" reg=0x%llx(+0x%llx)",
-                        static_cast<unsigned long long>(reg_addr),
-                        static_cast<unsigned long long>(reg_size));
-            }
-            if (has_irq) {
-                out.fmt(" irq=%u", irq);
-            }
-            out.fmt(" status=%s\n", n.status_str());
-        }
-
-        // Register enabled platform devices with compatible + reg in /dev/bus.
-        if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
-            !(n.device_type && (hal::fdt::detail::str_eq(n.device_type, "memory") ||
-                                hal::fdt::detail::str_eq(n.device_type, "cpu")))) {
-            DtBusDev d{};
-            size_t k = 0;
-            while (k + 1 < sizeof(d.compat) && compat[k] != '\0') {
-                d.compat[k] = compat[k];
-                ++k;
-            }
-            d.compat[k] = '\0';
-            d.reg_addr = reg_addr;
-            d.reg_size = reg_size;
-            d.irq      = has_irq ? irq : 0u;
-            (void)g_dt_bus_devs.push_back(d);
-        }
-    });
-
-    if (!out.empty()) {
-        const size_t pages = (out.size() + 1u + 4095u) / 4096u;
-        const hal::PhysAddr pa = g_pmm.alloc_contiguous(pages);
-        if (pa != 0) {
-            const uintptr_t direct_base = g_boot->phys_map_base;
-            g_dt_text = reinterpret_cast<char*>(static_cast<uintptr_t>(pa) + direct_base);
-            for (size_t i = 0; i < out.size(); ++i) g_dt_text[i] = out[i];
-            g_dt_text[out.size()] = '\0';
-            g_dt_text_len = out.size();
-        }
+    if (!smbus_class(d)) return;
+    const bool sbx00 = d.vendor == 0x1002u && d.device == 0x4385u;
+    if (const hw::fch::SmbusPm p = fch_smbus_pm(d); p.sb800) {
+        // The PM registers stay with the kernel (kDevMapSmbusPm)
+        if (!g_hal->io_read8 || !g_hal->io_write8) return;
+        add(sb800_smbus_base(p, false), 0x20u);
+        if (p.ati) add(sb800_smbus_base(p, true), 0x20u);
+        // KERNCZ with an active IMC: its mailbox, to keep the IMC off the bus during block transfers
+        if (hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) add(hw::fch::kImcIndex, 2u);
+        return;
     }
+    if (has_io_bar(d)) return; // Intel ICH and later: the host is BAR 4
+    add(cfg(0x90u) & 0xfff0u, 16u); // PIIX4 SMBBA, also ATI SB600/SB700 and ServerWorks
+    if (sbx00 && (cfg(0x58u) & 1u)) add(cfg(0x58u) & 0xfff0u, 16u); // SB700 auxiliary host
+}
+
+// Side ports: not the legacy display ports, nor the I/O BAR of a function bound to another process, nor ISA ports but the IMC's
+bool side_span_ok(const PciDevice& d, const PciDevice::IoSpan& s, uint32_t pid) {
+    if ((s.port < 0x100u && s.port != 0x3eu) || legacy_display_ports(s.port, s.len)) return false;
+    for (const PciDevice& o : g_pci_devs) {
+        if (&o == &d || o.owner_pid == pid) continue;
+        for (const kern::pci::Bar& b : o.bars)
+            if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr < s.port + s.len && s.port < b.addr + b.size) return false;
+    }
+    return true;
+}
+
+// Opens or closes the ports of d in the address space of process pid: its I/O BARs, and for SMBus hosts and CardBus
+// bridges the ports they decode outside BARs, read once per binding
+void pci_io_bars(PciDevice& d, uint32_t pid, bool allow) {
+    if (!g_hal->aspace_io_allow || pid == 0) return;
+    const Task* t = find_task_by_id(pid);
+    if (!t || t->aspace == hal::kInvalidAspace) {
+        if (!allow) d.io_side.release();
+        return;
+    }
+    const auto open = [&](uint32_t port, uint32_t len) {
+        if (!allow) return g_hal->aspace_io_revoke(t->aspace, port, len);
+        if (!g_hal->aspace_io_allow(t->aspace, port, len))
+            kwrite("[kern] pci %02x:%02x.%u: no ports 0x%x+%u for #%u\n", d.bus, d.slot, d.func, port, len, pid);
+    };
+    for (const kern::pci::Bar& b : d.bars)
+        if (pci_io_bar_grantable(b)) open(static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size));
+    if (allow && d.io_side.empty() && g_hal->pci_read32) {
+        pci_side_spans(d, d.io_side);
+        for (size_t i = d.io_side.size(); i-- > 0;)
+            if (!side_span_ok(d, d.io_side[i], pid)) d.io_side.erase(i);
+        if (d.io_side.empty()) d.io_side.release();
+    }
+    for (const PciDevice::IoSpan& s : d.io_side) open(s.port, s.len);
+    if (!allow) d.io_side.release();
+}
+
+// Config registers that place side ports: the driver must not move them onto ports of others
+bool pci_io_side_reg(const PciDevice& d, uint16_t reg) {
+    return smbus_class(d) && (reg == 0x90u || reg == 0x58u);
+}
+
+// kDevMapSmbusPm: masked write of a PM register of an SB800/FCH SMBus host, mask 0 reads; returns the previous value.
+// Its driver may read the base and enable registers and set the port select bits, kCapSuper any register.
+int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint32_t reg, uint8_t value, uint8_t mask) {
+    const bool super = (t.caps & abi::kCapSuper) != 0u;
+    if (!super && d.owner_pid != t.pid) return abi::kErrPerm;
+    if (reg == abi::kSmbusPmQuery) {
+        if (!smbus_class(d)) return abi::kErrInval;
+        const hw::fch::SmbusPm p = hw::fch::smbus_pm(d.vendor, d.device, d.rev, 0);
+        if (!g_hal->pci_read32 || !hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) return 0;
+        bool mailbox = full_port_io(&t);
+        for (const PciDevice::IoSpan& s : d.io_side) mailbox |= s.port == hw::fch::kImcIndex;
+        return static_cast<int32_t>(abi::kSmbusPmImcActive | (mailbox ? abi::kSmbusPmImcMailbox : 0u));
+    }
+    if (reg > 0xffu) return abi::kErrInval;
+    if (!g_hal->io_read8 || !g_hal->io_write8) return abi::kErrNotImpl;
+    const hw::fch::SmbusPm p = fch_smbus_pm(d);
+    if (!p.sb800 || !smbus_class(d)) return abi::kErrInval;
+    uint8_t allowed = 0;
+    if (!super && (!hw::fch::smbus_pm_access(p, static_cast<uint8_t>(reg), &allowed) || (mask & ~allowed) != 0u)) return abi::kErrPerm;
+    const uint8_t cur = fch_pm_read(static_cast<uint8_t>(reg));
+    const uint8_t val = static_cast<uint8_t>((cur & ~mask) | (value & mask));
+    if (val != cur) g_hal->io_write8(hw::fch::kPmData, val);
+    return cur;
+}
+
+// Whether the I/O window pages [port, port + len) hold no ports but those of d and of devices bound to pid.
+bool pci_io_window_private(const PciDevice& d, uint64_t port, uint64_t len, uint32_t pid) {
+    if (legacy_display_ports(port, len)) return false;
+    for (const PciDevice& o : g_pci_devs) {
+        if (&o == &d || o.owner_pid == pid) continue;
+        for (const kern::pci::Bar& b : o.bars)
+            if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr < port + len && port < b.addr + b.size) return false;
+    }
+    return true;
 }
 
 // Map memory BAR n uncached (or write-combining if requested and prefetchable) and describe it in `out`.
@@ -628,6 +991,12 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
+    if (!io && agp_aperture_closed(t->pid, phys, b.size)) return;
+    // Pages of the I/O window are shared: without full port rights they must not reach the ports of others.
+    if (io && !full_port_io(t) && !pci_io_window_private(d, b.addr - sub, (sub + b.size + page_sz - 1u) & ~(page_sz - 1u), t->pid)) {
+        kwrite("[kern] pci %02x:%02x.%u bar%u: I/O page shared with other ports, not mapped\n", d.bus, d.slot, d.func, n);
+        return;
+    }
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
     const bool want_wc = wc && !io;
     const uint32_t attr = hal::kMapDevice | (want_wc ? hal::kMapWriteCombine : 0u);
@@ -643,10 +1012,8 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
         rc = dev_map_alloc(t, pa, bytes, attr, &va);
     }
     if (rc != abi::kErrOk) {
-        kern::String msg;
-        msg.fmt("[kern] pci %02x:%02x.%u bar%u: no device VA for %llu bytes\n", d.bus, d.slot, d.func, n,
-                static_cast<unsigned long long>(b.size));
-        kwrite(msg.c_str());
+        kwrite("[kern] pci %02x:%02x.%u bar%u: no device VA for %llu bytes\n", d.bus, d.slot, d.func, n,
+               static_cast<unsigned long long>(b.size));
         return;
     }
     uint32_t qflags = 0;
@@ -727,10 +1094,35 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 }
 
 uint32_t platform_cap(uint32_t kind) {
-    if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi)
+    if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
+        kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan ||
+        kind == abi::kPlatformDavicomDm9000 || kind == abi::kPlatformCadenceGem)
         return kCapNet;
-    if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc) return kCapBlk;
+    if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
+        kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi || kind == abi::kPlatformMagicst2Dma ||
+        kind == abi::kPlatformMagicst2Fdc || kind == abi::kPlatformIngenicMmc || kind == abi::kPlatformBcmSdhost ||
+        kind == abi::kPlatformIngenicNand)
+        return kCapBlk;
+    if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
+        kind == abi::kPlatformJh7110I2c)
+        return kCapServer;
+    if (kind == abi::kPlatformBcmThermal) return abi::kCapSuper; // the mailbox also sets clocks and voltages
+    if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
+}
+
+// Whether a task with these capabilities may drive the device before it owns it
+bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
+    uint32_t want = 0;
+    if (d.cls == abi::kPciClassStorage) want = kCapBlk;
+    else if (d.cls == abi::kPciClassNetwork) want = kCapNet;
+    else if (d.cls == abi::kPciClassDisplay || d.cls == abi::kPciClassMultimedia) want = kCapConsole;
+    else if (d.cls == 0x08u && d.sub == 0x05u) want = kCapBlk; // SD host
+    else if (d.cls == abi::kPciClassSerial && (d.sub == 0x00u || d.sub == 0x04u)) want = kCapBlk; // FireWire, Fibre Channel
+    else if (d.cls == abi::kPciClassSerial && d.sub == 0x03u) want = kCapConsole | kCapBlk | kCapNet; // USB
+    if (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern) want |= kCapConsole;
+    if (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u)) want |= kCapBlk; // 9P
+    return (caps & (want | abi::kCapSuper)) != 0;
 }
 
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq) {
@@ -755,6 +1147,11 @@ bool va_range_conflict(const Task& m, hal::VirtAddr va, hal::VirtAddr bytes, hal
     }
     if (const kern::ShmRef* r = m.vm.shm_overlap(va, end, page_sz)) {
         *next = kern::VmMap::shm_extent_end(*r, page_sz);
+        // File mappings can place thousands of single-page SHMs side by side.
+        // Skip adjacent mappings in one pass instead of restarting the search
+        // for each page. SHMs are ordered by id, so a gap still needs a retry.
+        for (const auto& adj : m.vm.shms)
+            if (adj.va == *next) *next = kern::VmMap::shm_extent_end(adj, page_sz);
         return true;
     }
     if (dev_va_overlaps(m.aspace, va, bytes, next)) return true;

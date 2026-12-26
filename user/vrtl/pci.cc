@@ -1,0 +1,206 @@
+// vrtl: the PCI bus and its devices
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "pci.h"
+
+#include "abi/pci.h"
+#include "libc/string.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+constexpr uint32_t kCommandBits = abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster | abi::kPciCmdIntxOff;
+constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kBarMem64 = 4u, kPinA = 1u;
+constexpr uint8_t kIrqs[] = {11, 10, 9, 5};
+constexpr uint32_t kHostBridge = 0x12378086, kHostBridgeClass = 0x06000002; // as the 440FX
+constexpr uint32_t kPendingBits = 2048; // from the MSI-X table on
+
+PciDevice::PciDevice(const PciId& id, uint32_t ports, uint32_t memory, uint32_t vectors) : _ports(ports), _memory(memory), _table_at(memory / 2u) {
+    set32(abi::kPciRegVendorId, id.vendor | static_cast<uint32_t>(id.device) << 16);
+    set32(abi::kPciRegCommand, kStatusCaps << 16);
+    set32(abi::kPciRegClassRev, static_cast<uint32_t>(id.cls) << 24 | static_cast<uint32_t>(id.sub) << 16 | id.revision);
+    set32(abi::kPciRegSubsys, id.vendor | static_cast<uint32_t>(id.subsystem) << 16);
+    set32(abi::kPciRegIrq, kPinA << 8);
+    _table.resize(vectors), _pending.resize(vectors);
+    for (MsixEntry& e : _table) e.control = kMsixEntryMasked;
+    const uint32_t msix[] = {kPciCapMsix | (vectors - 1u) << 16, _table_at | 1u, (_table_at + kPendingBits) | 1u};
+    _msix_at = add_capability(msix, kMsixCapBytes);
+}
+
+uint32_t PciDevice::add_capability(const void* bytes, uint32_t n) {
+    const uint32_t at = _next_capability;
+    if (at + n > kConfigBytes) return 0;
+    memcpy(_config + at, bytes, n);
+    _config[at + 1u] = 0;
+    _config[_last_capability ? _last_capability + 1u : abi::kPciRegCapPtr] = static_cast<uint8_t>(at);
+    _last_capability = at;
+    _next_capability = (at + n + 3u) & ~3u;
+    return at;
+}
+
+void PciDevice::assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq) {
+    _sink = &sink;
+    _irq_line = irq;
+    config_write(abi::kPciRegBar0, port, ~0u);
+    config_write(abi::kPciRegBar1, memory, ~0u);
+    config_write(abi::kPciRegIrq, irq, 0xFFu);
+    config_write(abi::kPciRegCommand, abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster, 0xFFFFu);
+}
+
+uint32_t PciDevice::config_read(uint32_t reg) const { return get32(reg) | (reg == abi::kPciRegCommand && irq() ? kStatusIntx << 16 : 0u); }
+
+void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
+    const uint32_t old = get32(reg);
+    v = (old & ~mask) | (v & mask);
+    if (reg == abi::kPciRegCommand) set32(reg, (old & 0xFFFF0000u) | (v & kCommandBits));
+    else if (reg == abi::kPciRegBar0) set32(reg, (v & 0xFFFFu & ~(_ports - 1u)) | kBarIo);
+    else if (reg == abi::kPciRegBar1) set32(reg, (v & ~(_memory - 1u)) | kBarMem64);
+    else if (reg == abi::kPciRegBar1 + 4u) set32(reg, v); // upper 32 bits of 64-bit BAR1
+    else if (reg == abi::kPciRegIrq) set32(reg, (old & ~0xFFu) | (v & 0xFFu));
+    else if (reg == _msix_at) {
+        constexpr uint32_t kWritable = kMsixEnable | kMsixMaskAll;
+        set32(reg, (old & ~(kWritable << 16)) | (v & kWritable << 16));
+        __atomic_store_n(&_msix_control, static_cast<uint16_t>(v >> 16), __ATOMIC_SEQ_CST);
+        send_pending();
+        if (_sink) _sink->lines_changed();
+    }
+    const uint32_t command = get32(abi::kPciRegCommand);
+    __atomic_store_n(&_port_base, command & abi::kPciCmdIoSpace ? get32(abi::kPciRegBar0) & ~kBarIo : 0u, __ATOMIC_RELEASE);
+    const bool mem_on = (command & abi::kPciCmdMemSpace) != 0;
+    __atomic_store_n(&_mem_hi, mem_on ? get32(abi::kPciRegBar1 + 4u) : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&_mem_lo, mem_on ? get32(abi::kPciRegBar1) & ~0xFu : 0u, __ATOMIC_RELEASE);
+}
+
+void PciDevice::set_line(bool on) {
+    if (__atomic_exchange_n(&_line, on, __ATOMIC_SEQ_CST) != on && _sink) _sink->lines_changed();
+}
+
+void PciDevice::message(uint32_t vector) {
+    if (vector >= _table.size()) return;
+    // Lock-free seqlock fast path for unmasked MSI-X delivery (avoids _table_mutex on every VirtIO/NVMe IRQ).
+    for (uint32_t tries = 0; tries < 4u; ++tries) {
+        const uint32_t seq0 = __atomic_load_n(&_table_seq, __ATOMIC_ACQUIRE);
+        if (seq0 & 1u) continue;
+        const uint16_t ctrl = __atomic_load_n(&_msix_control, __ATOMIC_ACQUIRE);
+        const uint32_t e_ctrl = __atomic_load_n(&_table[vector].control, __ATOMIC_RELAXED);
+        const uint32_t lo = __atomic_load_n(&_table[vector].address_low, __ATOMIC_RELAXED);
+        const uint32_t hi = __atomic_load_n(&_table[vector].address_high, __ATOMIC_RELAXED);
+        const uint32_t data = __atomic_load_n(&_table[vector].data, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&_table_seq, __ATOMIC_RELAXED) != seq0) continue;
+        if ((e_ctrl & kMsixEntryMasked) || (ctrl & (kMsixEnable | kMsixMaskAll)) != kMsixEnable) break;
+        _sink->message(static_cast<uint64_t>(hi) << 32 | lo, data);
+        return;
+    }
+    MsixEntry e{};
+    {
+        Guard guard(_table_mutex);
+        e = _table[vector];
+        if ((e.control & kMsixEntryMasked) || (_msix_control & (kMsixEnable | kMsixMaskAll)) != kMsixEnable) {
+            _pending[vector] = 1;
+            return;
+        }
+    }
+    _sink->message(static_cast<uint64_t>(e.address_high) << 32 | e.address_low, e.data);
+}
+
+void PciDevice::send_pending() {
+    for (uint32_t i = 0; i < _table.size(); ++i) {
+        bool send = false;
+        {
+            Guard guard(_table_mutex);
+            send = _pending[i] && !(_table[i].control & kMsixEntryMasked) && (_msix_control & (kMsixEnable | kMsixMaskAll)) == kMsixEnable;
+            if (send) _pending[i] = 0;
+        }
+        if (send) message(i);
+    }
+}
+
+void PciDevice::table_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    if (in) v = 0;
+    if (size != 4 || at % 4u) return;
+    if (at >= kPendingBits) {
+        Guard guard(_table_mutex);
+        for (uint32_t i = 0, first = (at - kPendingBits) * 8u; in && i < 32u && first + i < _pending.size(); ++i) v |= static_cast<uint32_t>(_pending[first + i]) << i;
+        return;
+    }
+    if (at / sizeof(MsixEntry) >= _table.size()) return;
+    {
+        Guard guard(_table_mutex);
+        uint32_t& word = reinterpret_cast<uint32_t*>(&_table[at / sizeof(MsixEntry)])[at % sizeof(MsixEntry) / 4u];
+        if (in) v = word;
+        else {
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&word, v, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&_table_seq, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    if (!in) send_pending();
+}
+
+uint8_t PciBus::irq_of(uint32_t slot) { return kIrqs[(slot - 1u) % sizeof(kIrqs)]; }
+
+bool PciBus::add(PciDevice& device) { return _devices.size() < kLastSlot && _devices.push(&device); }
+
+void PciBus::connect(IrqSink& sink) {
+    for (uint32_t n = 0; n < _devices.size(); ++n) {
+        const uint8_t irq = irq_for(n + 1u);
+        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq);
+        if (!_first_irq) _level_irqs |= static_cast<uint16_t>(1u << irq);
+    }
+}
+
+void PciBus::config(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    const uint32_t reg = _address & 0xFCu, slot = _address >> 11 & 31u, shift = at * 8u;
+    if (!(_address & kPciConfigEnable) || (_address & 0x00FF0700u) != 0 || slot > _devices.size()) return; // bus 0, function 0
+    if (slot == 0) {
+        if (in) v = (reg == abi::kPciRegVendorId ? kHostBridge : reg == abi::kPciRegClassRev ? kHostBridgeClass : 0u) >> shift;
+        return;
+    }
+    PciDevice& d = *_devices[slot - 1u];
+    if (in) v = d.config_read(reg) >> shift;
+    else d.config_write(reg, v << shift, (size == 4 ? ~0u : (1u << size * 8u) - 1u) << shift);
+}
+
+bool PciBus::io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+    if (port >= kPciConfigAddr && port <= kPciConfigEnd) {
+        Guard guard(_mutex);
+        if (port >= kPciConfigData) config(port - kPciConfigData, in, size, v);
+        else if (port == kPciConfigAddr && size == 4) in ? void(v = _address) : void(_address = v);
+        else return false;
+        return true;
+    }
+    for (PciDevice* d : _devices) {
+        const uint32_t base = __atomic_load_n(&d->_port_base, __ATOMIC_ACQUIRE);
+        if (base == 0 || port - base >= d->_ports) continue;
+        d->port_io(port - base, in, size, v);
+        return true;
+    }
+    return false;
+}
+
+void PciBus::ecam(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    Guard guard(_mutex);
+    const uint32_t saved = _address;
+    _address = kPciConfigEnable | (at >> 12 << 8 & 0xFFFF00u) | (at & 0xFCu); // bus, device and function are bits 27..12
+    if (in) v = ~0u; // nothing there, and no extended registers
+    if (!(at & 0xF00u)) config(at & 3u, in, size, v);
+    _address = saved;
+}
+
+bool PciBus::memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v) {
+    for (PciDevice* d : _devices) {
+        const uint64_t lo = __atomic_load_n(&d->_mem_lo, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n(&d->_mem_hi, __ATOMIC_ACQUIRE);
+        const uint64_t base = (hi << 32) | lo;
+        if (base == 0 || gpa < base || gpa - base >= d->_memory) continue;
+        const uint32_t at = static_cast<uint32_t>(gpa - base);
+        at >= d->_table_at ? d->table_io(at - d->_table_at, in, size, v) : d->memory_io(at, in, size, v);
+        return true;
+    }
+    return false;
+}
+
+} // namespace vrtl

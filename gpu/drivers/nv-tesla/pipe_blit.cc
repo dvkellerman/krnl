@@ -71,7 +71,6 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
         c.mem_dirty = true;
         return true;
     }
-    batch_flush(d);
     resolve(d, vram, bytes);     // active copies of the range land first
     csurf_dirty(d, vram, bytes); // clean copies of it are stale afterwards
     if (c.busy3d) {
@@ -129,7 +128,6 @@ bool hw_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
     constexpr uint32_t kRow = 4096, kRows = 8192;
     const uint64_t vram = d.scanout_vram + off;
     if (!bytes || bytes % kRow || vram & 0xff || !in_fb(d, off, bytes)) return false;
-    batch_flush(d);
     csurf_dirty(d, vram, bytes);
     for (uint64_t done = 0; done < bytes;) {
         const auto rows = static_cast<uint32_t>((bytes - done) / kRow < kRows ? (bytes - done) / kRow : kRows);
@@ -246,7 +244,6 @@ bool raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surf
     if (!raw_side(d, dst, dr, ds) || !raw_side(d, src, sr, ss)) return no(d, "raw copy surface");
     const uint32_t bpp = P::fmt_info(src.fmt).bytes, line = dr.w * bpp, lines = dr.h;
     const uint32_t spitch = (line + 63) & ~63u;
-    batch_flush(d);
     // pitch sides: newer pixels in a colour copy come back first, a written range drops its copies
     if (!ss.tiled) resolve(d, ss.key, ss.bytes);
     if (!ds.tiled) resolve(d, ds.key, ds.bytes), csurf_dirty(d, ds.key, ds.bytes);
@@ -294,7 +291,6 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
 
 // Zeta memory drawn as a colour target and back: the GPU finishes the draws in the other mode first (Mesa nv50_blit_3d)
 bool zs_serialize(Device& d) {
-    batch_flush(d);
     Pb pb(d, 2);
     if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0);
@@ -529,7 +525,7 @@ bool shadow_copy(FbDev* self, const P::Surface& dst, const P::Rect& r, const P::
     return blit_draw(self, dst, r, src, c0, abi::PipeFilter::kNearest, 0xf);
 }
 
-bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t mask) {
+bool draw_shadowed(FbDev* self, P::State& st, const P::Draw& dr, uint32_t mask) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     P::State& ss = c.shadow_st;
@@ -576,6 +572,7 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
     const bool drawn = draw_ok(dev(self), ss, dr) && draw_checked(self, ss, dr);
     c.fp_clamp = 0;
     if (!drawn) return false;
+    st.so.vertices[0] = ss.so.vertices[0];
     for (uint32_t m = mask; m; m &= m - 1) {
         const auto i = static_cast<uint32_t>(__builtin_ctz(m));
         if (win[i].w && win[i].h && !shadow_copy(self, st.color[i], win[i], ss.color[i])) return false;
@@ -585,8 +582,8 @@ bool draw_shadowed(FbDev* self, const P::State& st, const P::Draw& dr, uint32_t 
 }
 
 // Resolve (Mesa nv50_blit_3d with a multisampled source): the samples are a rectangle (w << sx) x (h << sy), so the
-// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer formats and
-// multisampled destinations take sample 0 (as Mesa without per-sample shading).
+// bilinear filter at the corner shared by the 2 or 4 samples of a pixel averages them. Integer resolves take
+// sample 0. Multisampled destinations receive each source sample under its own write mask.
 bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 bool mirror_x, bool mirror_y) {
     Device& d = dev(self);
@@ -614,13 +611,20 @@ bool ms_resolve(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::
     const float kx = static_cast<float>(1u << ms.sx), ky = static_cast<float>(1u << ms.sy);
     const float ax = nearest ? 0.5f : 0.0f, ay = nearest && ms.sy ? 0.5f : 0.0f;
     const float fx = static_cast<float>(dr.x), fy = static_cast<float>(dr.y);
-    const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
-                         (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - ax,
-                         (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - ay};
-    st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
-    P::Draw draw;
-    draw.count = 3;
-    return pipe_draw(self, st, draw);
+    const float bx = (mirror_x ? static_cast<float>(sr.x + sr.w) + fx : static_cast<float>(sr.x) - fx) * kx - ax;
+    const float by = (mirror_y ? static_cast<float>(sr.y + sr.h) + fy : static_cast<float>(sr.y) - fy) * ky - ay;
+    // A multisample conversion or mirror must preserve each sample, even when the texture uses nearest filtering.
+    const uint32_t n = dst.samples > 1 ? dst.samples : 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float c0[4] = {mirror_x ? -kx : kx, mirror_y ? -ky : ky,
+                             bx + static_cast<float>(i & ((1u << ms.sx) - 1)), by + static_cast<float>(i >> ms.sx)};
+        st.ms.mask = n > 1 ? 1u << i : ~0u;
+        st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(c0), st.cb[1][0].bytes = sizeof(c0);
+        P::Draw draw;
+        draw.count = 3;
+        if (!pipe_draw(self, st, draw)) return false;
+    }
+    return true;
 }
 
 // Depth resolve to sample 0 (aspects in cmask of the colour view, as pipe_blit_region): the samples are read in their
@@ -693,16 +697,15 @@ bool ms_span(int32_t d0, int32_t d1, int32_t s0, int32_t s1, int64_t lo, int64_t
     return true;
 }
 
-// Multisampled depth copies within one format: M2MF moves the sample rectangle out to the linear staging buffer and
+// Multisampled depth and wide colour copies within one format: M2MF moves the sample rectangle out to the linear staging buffer and
 // back (Mesa nv50_resource_copy_region; the 2D engine traps in ZF32_X24S8 pages)
-bool ms_zs_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
+bool ms_raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                 const MsShape& ms) {
     PipeCtx& c = ctx(d);
     const uint32_t bpp = P::fmt_info(src.fmt).bytes, line = (dr.w << ms.sx) * bpp, lines = dr.h << ms.sy;
     const uint32_t pitch = (line + 63) & ~63u;
     const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
     if (!dva || !sva) return no(d, "multisampled view");
-    batch_flush(d);
     if (!stage_reserve(d, c, uint64_t{pitch} * lines)) return no(d, "blit staging memory");
     const uint64_t stage_va = kVmBase + c.stage.vram;
     auto wb = [&](const P::Surface& s) { return (((s.width << ms.sx) * bpp) + 63) & ~63u; };
@@ -733,11 +736,10 @@ bool ms_copy(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (dst.samples != src.samples || !ms_shape(src.samples, ms) || dv == ~0ull || sv == ~0ull ||
         (zs && (dst.fmt != src.fmt || mx || my)))
         return no(d, "multisampled to multisampled blit dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
-    if (zs) return ms_zs_copy(d, dst, dr, src, sr, ms);
-    if (dst.fmt != src.fmt || !fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
+    if (zs || (!fmt && dst.fmt == src.fmt && !mx && !my)) return ms_raw_copy(d, dst, dr, src, sr, ms);
+    if (dst.fmt != src.fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
     const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
     if (!dva || !sva) return no(d, "multisampled view");
-    batch_flush(d);
     const Surf2d ds{dva, 0, dst.width << ms.sx, dst.height << ms.sy, true, fmt};
     const Surf2d ss{sva, 0, src.width << ms.sx, src.height << ms.sy, true, fmt};
     Pb pb(d, kCopyWords);
@@ -810,7 +812,6 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
         (k == 2 && (!plain || dr.w * k > kMaxDim)))
         return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
-    batch_flush(d);
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
     const uint64_t soff = 0, doff = (uint64_t{spitch} * sr.h + 0xff) & ~uint64_t{0xff};
     Surf2d dv, sv;
@@ -926,7 +927,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     };
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
     if (stage_map(d) && pitch <= Staging::kSlotBytes) {
-        batch_flush(d);
         const uint32_t per = Staging::kSlotBytes / pitch;
         for (uint32_t done = 0; done < h;) {
             const uint32_t n = h - done < per ? h - done : per;
@@ -943,7 +943,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     }
     const uint32_t per = static_cast<uint32_t>(a.vtx.seg_bytes()) / pitch;
     if (!per) return false;
-    batch_flush(d);
     for (uint32_t done = 0; done < h;) {
         const uint32_t n = h - done < per ? h - done : per;
         uint64_t stage;
@@ -989,7 +988,6 @@ bool pipe_tex_copy(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
         !in_fb(d, vram_off, uint64_t{pitch} * (r.h - 1) + row))
         return false;
     const uint64_t mem = d.scanout_vram + vram_off, bytes = uint64_t{pitch} * (r.h - 1) + row;
-    batch_flush(d);
     resolve(d, mem, bytes);
     if (to_mem) csurf_dirty(d, mem, bytes);
     Pb pb(d, 4 + m2mf_tiled_words(r.h));
@@ -1021,11 +1019,19 @@ bool color_layout(FbDev* self, fb::ColorSurf& s) {
     return s.pitch / 64 <= 0x3ff || !shown;
 }
 
+bool color_queue(FbDev* self, const fb::ColorSurf& s) {
+    Device& d = dev(self);
+    if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
+    if (!fence_wait(d, fence_emit(d))) return false;
+    return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, false, true);
+}
+
 bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
     Device& d = dev(self);
     if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
-    batch_flush(d);
-    (void)fence_wait(d, fence_emit(d)); // the display reads it once the queued rendering is done
+    // Retiring the armed surface must not wait for subsequent rendering.
+    const bool armed = d.disp && d.disp->flip_pending && d.disp->surf == d.scanout_vram + s.vram_off && d.disp->blocks == s.pitch / 64;
+    if (!armed && !fence_wait(d, fence_emit(d))) return false;
     return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
 }
 
@@ -1064,7 +1070,6 @@ void color_cpu_end(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool w
     if (!color_slice(d, s, r, o) || c.cpu_rows.size() < size_t{row} * r.h || pitch > Staging::kSlotBytes || !stage_map(d))
         return d.log("color_cpu_end: CPU rows not written back, rows", r.h);
     const Surf2d dst{o.va, 0, s.width, o.rows, true, raw_2d_fmt(4), o.tile};
-    batch_flush(d);
     const uint32_t per = Staging::kSlotBytes / pitch;
     for (uint32_t done = 0; done < r.h;) {
         const uint32_t n = r.h - done < per ? r.h - done : per;

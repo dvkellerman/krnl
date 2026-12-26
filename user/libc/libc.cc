@@ -7,6 +7,7 @@
 #include "libc/sys/wait.h"
 #include "libc/sys/uio.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/time.h"
 #include "libc/sys/socket.h"
 #include "libc/dirent.h"
 #include "libc/string.h"
@@ -25,6 +26,7 @@
 #include "../common/ring_client.h"
 #include "../common/session.h"
 #include "../common/tlsf.h"
+#include "fs/volume.h"
 #include "usr/usr.h"
 #include "fltconv.h"
 #include "internal.h"
@@ -171,6 +173,7 @@ uint32_t to_kern_open_flags(int flags) {
     if (flags & O_APPEND) kf |= abi::kOpenAppend;
     if (flags & O_TRUNC)  kf |= abi::kOpenTrunc;
     if (flags & O_EXCL)   kf |= abi::kOpenExclusive;
+    if (flags & O_NOFOLLOW) kf |= abi::kOpenNoFollow;
     if (flags & O_CLOEXEC) kf |= abi::kOpenCloseOnExec;
     return kf;
 }
@@ -182,7 +185,7 @@ bool ring_batch_3(abi::IoRing& ring, const abi::Sqe& s0, const abi::Sqe& s1, con
     usr::ring_push(ring, s2);
     uint32_t got = 0;
     for (int spins = 0; got < 3 && spins < 4096; ++spins) {
-        abi::sys_ring_enter(&ring, 0);
+        if (usr::ring_enter(ring) < 0) break;
         abi::Cqe cqe;
         while (got < 3 && usr::ring_pop_cqe(ring, cqe)) {
             out_res[got++] = cqe.result;
@@ -263,6 +266,9 @@ ssize_t io_result(int32_t r) {
     case abi::kErrTooBig: errno = E2BIG; break;
     case abi::kErrExists: errno = EEXIST; break;
     case abi::kErrBusy: errno = EBUSY; break;
+    case abi::kErrXDev: errno = EXDEV; break;
+    case abi::kErrNotEmpty: errno = ENOTEMPTY; break;
+    case abi::kErrNotDir: errno = ENOTDIR; break;
     case abi::kErrWouldBlock: errno = EAGAIN; break;
     case abi::kErrBadFd: errno = EBADF; break;
     case abi::kErrPerm: errno = EPERM; break;
@@ -442,7 +448,7 @@ bool grow_heap(size_t n) {
     for (;;) {
         uint64_t va = 0;
         abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(total),
-                                    abi::kProtRead | abi::kProtWrite, 1);
+                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 1);
         mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
         if (usr::ring_call(libc_ring(), mp) == 0 && va != 0) {
             if (!g_heap.add_pool(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), total)) return false;
@@ -606,14 +612,14 @@ uintptr_t make_tls(uintptr_t at) {
     at = (at + kTlsAlign - 1) & ~(kTlsAlign - 1);
     const size_t image = (__tdata_start && __tdata_end) ? static_cast<size_t>(__tdata_end - __tdata_start) : 0u;
     const size_t all = (__tdata_start && __tbss_end) ? static_cast<size_t>(__tbss_end - __tdata_start) : 0u;
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     const uintptr_t data = at, tp = at + ((all + kTlsAlign - 1) & ~(kTlsAlign - 1));
     *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
-#elif defined(__aarch64__) || defined(__arm__) || defined(__ia64__)
+#elif defined(__aarch64__) || defined(__arm__) || defined(__ia64__) || defined(__hppa__)
     const uintptr_t data = at + kTlsAlign, tp = at; // after two words, aligned
-#elif defined(__riscv)
+#elif defined(__riscv) || defined(__alpha__)
     const uintptr_t data = at, tp = at;
-#elif defined(__powerpc__) || defined(__mips__)
+#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
     const uintptr_t data = at, tp = at + 0x7000;
 #else
 #error "thread-local storage layout of this architecture"
@@ -624,6 +630,16 @@ uintptr_t make_tls(uintptr_t at) {
 }
 
 } // namespace krnl_libc
+
+#if defined(__i860__)
+// General dynamic TLS model: { module, offset } in the GOT; ld.so knows the module's block.
+extern "C" void* __tls_get_addr(const uintptr_t* index) {
+    uintptr_t tp;
+    asm("mov %%r30,%0" : "=r"(tp));
+    const intptr_t block = krnl_libc::__krnl_dl_ops ? krnl_libc::__krnl_dl_ops->tls_offset(index[0]) : 0;
+    return reinterpret_cast<void*>(tp + static_cast<uintptr_t>(block) + index[1]);
+}
+#endif
 
 // Programs with a library that uses the heap of libusr have that heap, too. It takes ring and session of the thread from here.
 namespace usr {
@@ -643,6 +659,21 @@ bool krnl_libc::wait_ready(int fd, uint16_t events, uint16_t* now) {
     while (waited && usr::ring_call(libc_ring(), sq) == abi::kErrIntr) {}
     if (now) *now = p.revents;
     return waited;
+}
+
+int32_t krnl_libc::file_control(int fd, const char* path, abi::FileControl op, void* data, size_t bytes) {
+    if (bytes > 4096) return abi::kErrInval;
+    if (!t_page.ensure(4096)) return abi::kErrNoMem;
+    const bool output = op == abi::FileControl::kStat || op == abi::FileControl::kLstat || op == abi::FileControl::kReadlink;
+    if (bytes && !output) memcpy(t_page.data, data, bytes);
+    auto sq = usr::make_sqe(abi::OpCode::kFileControl, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(path),
+                            path ? static_cast<uint32_t>(strlen(path)) : 0, static_cast<uint32_t>(op), 11);
+    sq.aux[0] = t_page.id;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r < 0) return r;
+    if (op == abi::FileControl::kReadlink && static_cast<size_t>(r) < bytes) bytes = r;
+    if (bytes && (output || op == abi::FileControl::kGetLock)) memcpy(data, t_page.data, bytes);
+    return op == abi::FileControl::kReadlink ? static_cast<int32_t>(bytes) : r;
 }
 
 int32_t krnl_libc::file_status(int fd, uint32_t flags) {
@@ -693,19 +724,29 @@ FILE* stderr = &g_stderr_obj;
 [[noreturn]] static void start_with(int (*main_fn)(int, char**),
                                     void (**init_start)(), void (**init_end)());
 
+static krnl_libc::Thread g_main_thread;
+
+// Initialize the main thread's IoRing when libc.so is loaded by ld.so so
+// executables without crt1 (e.g. rivr -lc binaries) can call libc directly.
+[[gnu::constructor]] static void libc_so_init() {
+    if (krnl_libc::g_first) return;
+    usr::ring_init(g_main_thread.ring);
+    krnl_libc::g_first = &g_main_thread;
+    krnl_libc::t_self = &g_main_thread;
+}
+
 // Entry point called by crt1.o (_start) for both static and dynamically linked programs.
 // Thread-local variables work in functions called from here, not in this one.
 [[noreturn]] void __libc_start_main(uintptr_t task_id, int (*main_fn)(int, char**),
                                     void (**init_start)(), void (**init_end)()) {
-    static krnl_libc::Thread first;
     g_pid = static_cast<pid_t>(task_id & 0xFFFFFFu);
-    first.tid = static_cast<uint32_t>(g_pid);
-    usr::ring_init(first.ring);
+    g_main_thread.tid = static_cast<uint32_t>(g_pid);
+    if (!krnl_libc::g_first) usr::ring_init(g_main_thread.ring);
     if (!krnl_libc::__krnl_dl_ops) {
         const uintptr_t tp = krnl_libc::make_tls(reinterpret_cast<uintptr_t>(__builtin_alloca(krnl_libc::tls_room())));
-        usr::ring_call(first.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+        usr::ring_call(g_main_thread.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
     }
-    krnl_libc::g_first = &first;
+    krnl_libc::g_first = &g_main_thread;
     start_with(main_fn, init_start, init_end);
 }
 
@@ -805,9 +846,10 @@ void* memmove(void* dst, const void* src, size_t n) {
 
 int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
-int open(const char* path, int flags, ...) {
+static int open_file(const char* path, int flags, mode_t mode) {
     if (!path) { errno = EINVAL; return -1; }
-    const uint32_t kf = to_kern_open_flags(flags);
+    uint32_t kf = to_kern_open_flags(flags);
+    if (flags & O_CREAT) kf |= abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kOpen, 0,
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)),
@@ -818,15 +860,31 @@ int open(const char* path, int flags, ...) {
         return static_cast<int>(r);
     }
     errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
-            r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : ENOENT;
+            r == abi::kErrNoXio ? ENXIO : r == abi::kErrNoMedium ? ENOMEDIUM : r == abi::kErrIo ? EIO : r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : r == abi::kErrPerm ? EACCES : r == abi::kErrNotDir ? ENOTDIR : ENOENT;
     return -1;
 }
 
+// Only with O_CREAT there is a mode to read.
+#define CREATION_MODE(mode)                              \
+    mode_t mode = 0;                                     \
+    if (flags & O_CREAT) {                               \
+        va_list ap;                                      \
+        va_start(ap, flags);                             \
+        mode = static_cast<mode_t>(va_arg(ap, int));     \
+        va_end(ap);                                      \
+    }
+
+int open(const char* path, int flags, ...) {
+    CREATION_MODE(mode)
+    return open_file(path, flags, mode);
+}
+
 int openat(int dirfd, const char* path, int flags, ...) {
+    CREATION_MODE(mode)
     JoinedPath jp;
     const char* resolved = jp.resolve(dirfd, path);
     if (!resolved) { errno = ENOENT; return -1; }
-    return open(resolved, flags);
+    return open_file(resolved, flags, mode);
 }
 
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags) {
@@ -896,7 +954,7 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
         if (!ring_batch_3(libc_ring(), s_open, s_write, s_close, res)) { errno = EIO; return -1; }
         return io_result(res[0] < 0 ? res[0] : res[1]);
     }
-    const int fd = open(path, oflags);
+    const int fd = open(path, oflags, 0666);
     if (fd < 0) return -1;
     const ssize_t n = write_at(fd, buf, count, 0);
     const int error = errno;
@@ -950,15 +1008,75 @@ int ftruncate(int fd, off_t length) {
     return r < 0 ? static_cast<int>(io_result(r)) : 0;
 }
 
+int fchmod(int fd, mode_t mode) {
+    abi::FileAttributes a{};
+    a.mode = mode;
+    return static_cast<int>(io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChmod, &a, sizeof(a))));
+}
+
+int fchown(int fd, uid_t uid, gid_t gid) {
+    abi::FileAttributes a{};
+    a.uid = uid;
+    a.gid = gid;
+    return static_cast<int>(io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChown, &a, sizeof(a))));
+}
+
+ssize_t readlink(const char* path, char* buf, size_t size) {
+    if (!path || !buf || !size) { errno = EINVAL; return -1; }
+    return io_result(krnl_libc::file_control(-1, path, abi::FileControl::kReadlink, buf, size < 4096 ? size : 4096));
+}
+
+int utimes(const char* path, const struct timeval times[2]) {
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    if (times) {
+        for (int i = 0; i < 2; ++i) {
+            if (times[i].tv_usec < 0 || times[i].tv_usec >= 1000000) { errno = EINVAL; return -1; }
+            if (times[i].tv_sec < 0 || times[i].tv_sec > UINT32_MAX) { errno = EOVERFLOW; return -1; }
+        }
+        a.atime = times[0].tv_sec;
+        a.mtime = times[1].tv_sec;
+    } else a.atime = a.mtime = time(nullptr);
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kSetTimes, &a, sizeof(a))));
+}
+
 static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullptr) {
+    abi::FileAttributes a{};
+    const auto op = sqe.op_flags & abi::kStatNoFollow ? abi::FileControl::kLstat : abi::FileControl::kStat;
+    const int32_t dev = krnl_libc::file_control(sqe.handle, reinterpret_cast<const char*>(sqe.addr), op, &a, sizeof(a));
+    *st = {};
+    if (dev > 0) {
+        st->st_dev = dev;
+        st->st_ino = a.inode;
+        st->st_mode = a.mode;
+        st->st_size = a.size;
+        st->st_blocks = a.blocks;
+        st->st_blksize = a.block_size;
+        st->st_nlink = a.links;
+        st->st_uid = a.uid;
+        st->st_gid = a.gid;
+        st->st_atime = a.atime;
+        st->st_mtime = a.mtime;
+        st->st_ctime = a.ctime;
+        if (kind) *kind = S_ISDIR(a.mode) ? 2 : 1;
+        return 0;
+    }
+    if (dev != abi::kErrNotImpl && dev != abi::kErrNoMem) return static_cast<int>(io_result(dev == 0 ? abi::kErrIo : dev));
     abi::StatInfo ki{};
     abi::Sqe sq = sqe;
+    abi::ClockTime mtime{};
+    sq.op_flags |= abi::kStatMtime;
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&mtime);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r < 0) {
         errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
         return -1;
     }
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
+    st->st_mtim.tv_sec = mtime.sec;
+    st->st_mtim.tv_nsec = mtime.nsec;
     st->st_ino = ki.inode;
     st->st_mode = (ki.kind == 2u) ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
     st->st_size = ki.size;
@@ -982,7 +1100,11 @@ int fstat(int fd, struct stat* st) {
     return 0;
 }
 
-int lstat(const char* path, struct stat* st) { return stat(path, st); }
+int lstat(const char* path, struct stat* st) {
+    if (!path || !st) { errno = EINVAL; return -1; }
+    return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                 static_cast<uint32_t>(strlen(path)), abi::kStatNoFollow, 11), st);
+}
 
 ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
@@ -1092,7 +1214,7 @@ int chdir(const char* path) {
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)), 0, 2));
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    errno = (r == abi::kErrAgain) ? EAGAIN : (r == abi::kErrInval) ? ENOTDIR : (r == abi::kErrPerm) ? EACCES : ENOENT;
     return -1;
 }
 
@@ -1170,30 +1292,42 @@ int mkdir(const char* path, uint32_t mode) {
     return -1;
 }
 
-int unlink(const char* path) {
+static int remove_path(const char* path, uint32_t flags) {
     if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 13);
+    sq.op_flags = flags;
     const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    if (r != abi::kErrAgain && r != abi::kErrPerm) return static_cast<int>(io_result(r));
+    errno = r == abi::kErrAgain ? EAGAIN : EACCES;
     return -1;
+}
+
+int unlink(const char* path) { return remove_path(path, 0); }
+int rmdir(const char* path) { return remove_path(path, abi::kUnlinkDir); }
+
+static int32_t two_paths(abi::OpCode op, const char* oldpath, const char* newpath) {
+    abi::Sqe sq = usr::make_sqe(op, 0, reinterpret_cast<uintptr_t>(oldpath),
+                                static_cast<uint32_t>(strlen(oldpath)), 0, 14);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(newpath);
+    sq.aux[1] = strlen(newpath);
+    return ring_call_retry(libc_ring(), sq);
 }
 
 int rename(const char* oldpath, const char* newpath) {
     if (!oldpath || !newpath) { errno = EINVAL; return -1; }
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(oldpath),
-                                static_cast<uint32_t>(strlen(oldpath)), 0, 14);
-    sq.aux[0] = reinterpret_cast<uintptr_t>(newpath);
-    sq.aux[1] = strlen(newpath);
-    const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
-    return -1;
+    return static_cast<int>(io_result(two_paths(abi::OpCode::kRename, oldpath, newpath)));
+}
+
+int link(const char* oldpath, const char* newpath) {
+    if (!oldpath || !newpath) { errno = EINVAL; return -1; }
+    const int32_t r = two_paths(abi::OpCode::kLink, oldpath, newpath);
+    if (r == abi::kErrNotImpl) { errno = EPERM; return -1; } // a file system without hard links
+    return static_cast<int>(io_result(r));
 }
 
 struct krnl_dir {
-    char buf[4096];
+    char* buf; // the whole listing
     size_t len;
     size_t pos;
     struct dirent ent;
@@ -1202,31 +1336,53 @@ struct krnl_dir {
 DIR* opendir(const char* path) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = ENOTDIR;
+        return nullptr;
+    }
     auto* d = static_cast<krnl_dir*>(calloc(1, sizeof(krnl_dir)));
-    if (!d) { close(fd); return nullptr; }
-    const ssize_t n = read(fd, d->buf, sizeof(d->buf) - 1);
+    ssize_t n = d ? 1 : -1;
+    for (size_t cap = 0; n > 0; d->len += n > 0 ? static_cast<size_t>(n) : 0u) {
+        if (d->len == cap) {
+            cap = cap ? cap * 2 : 4096;
+            char* const grown = static_cast<char*>(realloc(d->buf, cap));
+            if (!grown) {
+                n = -1;
+                break;
+            }
+            d->buf = grown;
+        }
+        n = read(fd, d->buf + d->len, cap - d->len);
+    }
+    const int error = errno;
     close(fd);
-    if (n > 0) {
-        d->len = static_cast<size_t>(n);
-        d->buf[d->len] = '\0';
+    if (n < 0) {
+        (void)closedir(d);
+        errno = error;
+        return nullptr;
     }
     return d;
 }
 
 struct dirent* readdir(DIR* d) {
     if (!d) return nullptr;
-    while (d->pos < d->len && (d->buf[d->pos] == ' ' || d->buf[d->pos] == '\n' || d->buf[d->pos] == '\r')) {
+    while (d->pos < d->len && d->buf[d->pos] == '\0') {
         ++d->pos;
     }
-    if (d->pos >= d->len || d->buf[d->pos] == '\0') return nullptr;
-    size_t k = 0;
-    while (d->pos < d->len && d->buf[d->pos] != ' ' && d->buf[d->pos] != '\n' &&
-           d->buf[d->pos] != '\r' && d->buf[d->pos] != '\0') {
-        if (k + 1 < sizeof(d->ent.d_name)) d->ent.d_name[k++] = d->buf[d->pos];
+    if (d->pos >= d->len) return nullptr;
+    const size_t start = d->pos;
+    while (d->pos < d->len && d->buf[d->pos] != '\0') {
         ++d->pos;
     }
-    d->ent.d_name[k] = '\0';
-    d->ent.d_type = (k > 0 && d->ent.d_name[k - 1] == '/') ? DT_DIR : DT_REG;
+    // The listing encodes directories with a trailing slash.
+    const bool is_dir = d->buf[d->pos - 1] == '/';
+    size_t len = d->pos - start - (is_dir ? 1u : 0u);
+    if (len >= sizeof(d->ent.d_name)) len = sizeof(d->ent.d_name) - 1;
+    memcpy(d->ent.d_name, d->buf + start, len);
+    d->ent.d_name[len] = '\0';
+    d->ent.d_type = is_dir ? DT_DIR : DT_REG;
     return &d->ent;
 }
 
@@ -1236,6 +1392,7 @@ void rewinddir(DIR* d) {
 
 int closedir(DIR* d) {
     if (!d) return -1;
+    free(d->buf);
     free(d);
     return 0;
 }
@@ -1358,8 +1515,22 @@ void* calloc(size_t nmemb, size_t size) {
     if (nmemb > 0x7FFF0000u || size > 0x7FFF0000u) return nullptr;
     if (nmemb > 0x7FFF0000u / size) return nullptr;
     const size_t total = nmemb * size;
-    void* p = malloc(total);
-    if (p) memset(p, 0, total);
+    auto* const p = static_cast<uint8_t*>(malloc(total));
+    if (!p) return nullptr;
+    // Whole pages of large blocks become absent ones, which are zero at their first use.
+    constexpr size_t kLarge = 128u << 10;
+    if (total >= kLarge) {
+        const uintptr_t mask = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE)) - 1u;
+        uint8_t* const lo = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + mask) & ~mask);
+        uint8_t* const hi = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p + total) & ~mask);
+        const abi::Sqe drop = usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(lo), static_cast<uint32_t>(hi - lo), abi::kAdvDontNeed, 1);
+        if (usr::ring_call(libc_ring(), drop) == 0) {
+            memset(p, 0, static_cast<size_t>(lo - p));
+            memset(hi, 0, static_cast<size_t>(p + total - hi));
+            return p;
+        }
+    }
+    memset(p, 0, total);
     return p;
 }
 
@@ -1632,7 +1803,7 @@ FILE* fopen(const char* path, const char* mode) {
     else if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
     else if (mode[0] != 'r') { errno = EINVAL; return nullptr; }
     if (strchr(mode, 'e')) flags |= O_CLOEXEC;
-    const int fd = open(path, flags);
+    const int fd = open(path, flags, 0666);
     if (fd < 0) return nullptr;
     FILE* f = new_stream(fd);
     if (!f) close(fd);
@@ -1929,7 +2100,7 @@ static bool parse_dotted_ipv4(const char* s, uint32_t* be_out) {
 int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     if (!host || !ipv4_be_out || host[0] == '\0') return -1;
     if (parse_dotted_ipv4(host, ipv4_be_out)) return 0;
-    const int fd = open("/net/dns", O_RDWR);
+    const int fd = open("/dev/net/dns", O_RDWR);
     if (fd < 0) return -1;
     char q[80]{};
     const int qn = snprintf(q, sizeof(q), "resolve %s", host);
@@ -1942,55 +2113,95 @@ int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     return parse_dotted_ipv4(resp, ipv4_be_out) ? 0 : -1;
 }
 
-static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
-    const int fd = open(ctl_path, O_WRONLY);
-    if (fd < 0) return -1;
-    const size_t n = strlen(cmd);
-    const ssize_t r = write(fd, cmd, n);
-    close(fd);
-    return (r > 0) ? 0 : -1;
-}
-
 int symlink(const char* target, const char* linkpath) {
-    if (!target || !linkpath) return -1;
-    if (strncmp(linkpath, "/ext2/", 6) == 0) {
-        char cmd[128]{};
-        const char* t = (strncmp(target, "/ext2/", 6) == 0) ? (target + 6) : target;
-        snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 6, t);
-        return write_ctl_cmd("/ext2/.ctl", cmd);
-    }
-    return -1;
+    if (!target || !linkpath) { errno = EINVAL; return -1; }
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, linkpath, abi::FileControl::kSymlink, const_cast<char*>(target), strlen(target) + 1)));
 }
 
 int chmod(const char* path, uint32_t mode) {
-    if (!path) return -1;
-    char oct[8]{};
-    oct[0] = '0';
-    oct[1] = static_cast<char>('0' + ((mode >> 6) & 7u));
-    oct[2] = static_cast<char>('0' + ((mode >> 3) & 7u));
-    oct[3] = static_cast<char>('0' + (mode & 7u));
-    oct[4] = '\0';
-    if (strncmp(path, "/ext2/", 6) == 0) {
-        char cmd[128]{};
-        snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 6);
-        return write_ctl_cmd("/ext2/.ctl", cmd);
-    }
-    return -1;
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    a.mode = mode;
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kChmod, &a, sizeof(a))));
 }
 
-static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl"}; // those that are there
+mode_t umask(mode_t mask) {
+    return static_cast<mode_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUmask, mask & 0777u, 0, 0, 0, 2)));
+}
 
-int fsync(int /*fd*/) {
+int chown(const char* path, uid_t uid, gid_t gid) {
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    a.uid = uid;
+    a.gid = gid;
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kChown, &a, sizeof(a))));
+}
+
+static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
+    const int fd = open(ctl_path, O_WRONLY);
+    if (fd < 0) return -1;
+    const ssize_t r = write(fd, cmd, strlen(cmd));
+    close(fd);
+    return r > 0 ? 0 : -1;
+}
+
+// Every mounted file system with a .ctl file; false if one reports an error
+static bool sync_volumes() {
+    const int fd = open("/proc/mounts", O_RDONLY);
+    if (fd < 0) return errno != EIO;
+    char* text = nullptr;
+    size_t len = 0, room = 0;
+    for (ssize_t n = 1; n > 0; len += static_cast<size_t>(n)) {
+        if (room - len < 512) {
+            char* const more = static_cast<char*>(realloc(text, room + 4096));
+            if (!more) break;
+            text = more, room += 4096;
+        }
+        n = read(fd, text + len, room - len - 1);
+        if (n < 0) n = 0;
+    }
+    close(fd);
     bool ok = true;
-    for (const char* ctl : kSyncCtl)
+    const char* const end = text + len;
+    for (const char *line = text, *next; line < end; line = next) {
+        next = static_cast<const char*>(memchr(line, '\n', static_cast<size_t>(end - line)));
+        next = next ? next + 1 : end;
+        const auto word = [&](const char*& at) {
+            const auto* const stop = static_cast<const char*>(memchr(at, ' ', static_cast<size_t>(next - at)));
+            const char* const from = at;
+            at = stop ? stop + 1 : next;
+            return stop ? static_cast<size_t>(stop - from) : size_t{0};
+        };
+        const char* at = line;
+        (void)word(at);
+        const char* const dir = at;
+        const size_t dir_len = word(at);
+        const char* const type = at;
+        const size_t type_len = word(at);
+        const auto is = [&](const char* name) { return type_len == strlen(name) && !memcmp(type, name, type_len); };
+        if (dir_len == 0 || !(is("ext2") || is("btrfs") || is("vfat") || is("exfat"))) continue;
+        char* const ctl = static_cast<char*>(malloc(dir_len + sizeof("/.ctl")));
+        if (!ctl) { ok = false; break; }
+        memcpy(ctl, dir, dir_len);
+        strcpy(ctl + (dir_len == 1 ? 0 : dir_len), "/.ctl");
         if (write_ctl_cmd(ctl, "sync") != 0 && errno == EIO) ok = false;
-    if (ok) return 0;
+        free(ctl);
+    }
+    free(text);
+    return ok;
+}
+
+int fsync(int fd) {
+    const int32_t r = krnl_libc::file_control(fd, nullptr, abi::FileControl::kSync, nullptr, 0);
+    if (r != abi::kErrNotImpl) return io_result(r);
+    // Legacy filesystems have a mount-wide sync command only.
+    if (sync_volumes()) return 0;
     errno = EIO;
     return -1;
 }
 
 void sync(void) {
-    for (const char* ctl : kSyncCtl) (void)write_ctl_cmd(ctl, "sync");
+    (void)sync_volumes();
 }
 
 char* strchr(const char* s, int c) {
@@ -2094,24 +2305,72 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
-void* mmap(void* /*addr*/, size_t length, int prot, int flags, int /*fd*/, off_t /*offset*/) {
-    if (length == 0) return MAP_FAILED;
-    const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
-    if (aligned < length || aligned > 0xFFFFFFFFu) { // the length of a request has 32 bits
-        errno = ENOMEM;
+void* mmap(void* /*addr*/, size_t length, int prot, int flags, int fd, off_t offset) {
+    const bool file = !(flags & MAP_ANONYMOUS), shared = flags & MAP_SHARED;
+    const size_t page = sysconf(_SC_PAGESIZE);
+    if (!length || shared == !!(flags & MAP_PRIVATE) || (file && (offset < 0 || (offset & (page - 1))))) {
+        errno = EINVAL;
         return MAP_FAILED;
     }
-    uint32_t kprot = 0;
-    if (prot & PROT_READ)  kprot |= abi::kProtRead;
-    if (prot & PROT_WRITE) kprot |= abi::kProtWrite;
-    if (prot & PROT_EXEC)  kprot |= abi::kProtExec;
-    // Private anonymous memory is demand-zero: pages are allocated on first touch.
-    kprot |= (flags & MAP_SHARED) ? abi::kMapShared : abi::kMapLazy;
+    if (file && ((flags & MAP_FIXED) || !(prot & PROT_READ) || (prot & PROT_EXEC))) {
+        errno = ENOTSUP;
+        return MAP_FAILED;
+    }
+    if (length > UINT32_MAX - (page - 1) || (file && static_cast<uint64_t>(offset) + length > (1ull << 32))) {
+        errno = EOVERFLOW;
+        return MAP_FAILED;
+    }
+    const size_t aligned = (length + page - 1) & ~(page - 1);
+    uint32_t kprot = (prot & PROT_READ ? abi::kProtRead : 0u) | (prot & PROT_WRITE ? abi::kProtWrite : 0u) |
+                     (prot & PROT_EXEC ? abi::kProtExec : 0u);
+    if (file && !shared) kprot |= abi::kProtWrite;
+    kprot |= shared ? abi::kMapShared : abi::kMapLazy;
+    if (file && shared) kprot |= abi::kMapFile;
     uint64_t va = 0;
-    abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(aligned), kprot, 250);
+    auto mp = usr::make_sqe(abi::OpCode::kMap, file ? static_cast<uint32_t>(fd) : 0, 0, aligned, kprot, 250);
     mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(libc_ring(), mp) != 0 || va == 0) return MAP_FAILED;
-    return reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+    mp.aux[1] = file ? offset : 0;
+    const int32_t r = ring_call_retry(libc_ring(), mp);
+    if (r || !va) {
+        errno = r == abi::kErrPerm ? EACCES : r == abi::kErrBadFd ? EBADF : r == abi::kErrInval ? EINVAL :
+                r == abi::kErrNotImpl ? ENOTSUP : r == abi::kErrIo ? EIO : ENOMEM;
+        return MAP_FAILED;
+    }
+    auto* result = reinterpret_cast<char*>(static_cast<uintptr_t>(va));
+    // Private file mappings start as a snapshot. pread preserves the file position.
+    if (file && !shared) {
+        size_t done = 0;
+        while (done < length) {
+            const ssize_t n = pread(fd, result + done, length - done, offset + done);
+            if (n <= 0) {
+                if (n < 0 || !done || done <= aligned - page) {
+                    const int e = n < 0 ? errno : EINVAL;
+                    munmap(result, length);
+                    errno = e;
+                    return MAP_FAILED;
+                }
+                break;
+            }
+            done += n;
+        }
+        if (!(prot & PROT_WRITE) && mprotect(result, length, prot)) {
+            const int e = errno;
+            munmap(result, length);
+            errno = e;
+            return MAP_FAILED;
+        }
+    }
+    return result;
+}
+
+int msync(void* addr, size_t length, int flags) {
+    if (!addr || !length || length > UINT32_MAX || (flags != MS_SYNC && flags != MS_ASYNC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    // Both modes can complete synchronously.
+    auto sq = usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(addr), length, abi::kAdvSync, 253);
+    return static_cast<int>(io_result(ring_call_retry(libc_ring(), sq)));
 }
 
 int munmap(void* addr, size_t length) {
@@ -2128,6 +2387,65 @@ int mprotect(void* addr, size_t len, int prot) {
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kProtect, 0, reinterpret_cast<uintptr_t>(addr), static_cast<uint32_t>(len), flags, 252));
     if (r == 0) return 0;
     errno = r == abi::kErrPerm ? EACCES : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    return -1;
+}
+
+int swapon(const char* path, int /*swapflags*/) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
+    const int fd = open(path, O_RDWR | (is_blk ? O_EXCL : 0));
+    if (fd < 0) return -1;
+    uint64_t bytes = 0;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        bytes = static_cast<uint64_t>(st.st_size);
+    }
+    uint8_t* const hdr = static_cast<uint8_t*>(calloc(1, volume::kProbeBytes));
+    if (!hdr) {
+        close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    for (size_t at = 0; at < volume::kProbeBytes;) {
+        const ssize_t got = pread(fd, hdr + at, volume::kProbeBytes - at, static_cast<off_t>(at));
+        if (got <= 0) break;
+        at += static_cast<size_t>(got);
+    }
+    // Linux v1 swap header: version and last page
+    if (volume::has_swap_header(hdr)) {
+        uint32_t version = 0, last_page = 0;
+        memcpy(&version, hdr + 1024, sizeof(version));
+        memcpy(&last_page, hdr + 1028, sizeof(last_page));
+        if (version == 1u && last_page >= 1u) {
+            const uint64_t hdr_bytes = (static_cast<uint64_t>(last_page) + 1u) * 4096u;
+            if (bytes == 0 || hdr_bytes < bytes) bytes = hdr_bytes;
+        }
+    }
+    free(hdr);
+    if (bytes < 8192u) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(fd),
+                                reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)),
+                                abi::kSwapOn, 254);
+    sq.offset = bytes;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    close(fd);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrBusy) ? EBUSY : (r == abi::kErrNoMem) ? ENOMEM : EINVAL;
+    return -1;
+}
+
+int swapoff(const char* /*path*/) {
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, 0, 0, 0, abi::kSwapOff, 255);
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrNoEnt) ? EINVAL : (r == abi::kErrNoMem) ? ENOMEM : (r == abi::kErrBusy) ? EBUSY : EIO;
     return -1;
 }
 

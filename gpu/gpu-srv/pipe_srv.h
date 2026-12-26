@@ -22,6 +22,7 @@ struct BoView {
     fb::ColorSurf color;    // plain colour buffers in the driver's layout
     uint64_t geometry_version = 0;
     bool high = false; // GPU-only VRAM, cpu is null
+    bool keyed = false; // vram is the driver's key of a placed texture (GemBo::keyed), cpu is null
     bool tiled() const { return color.tiling != 0; }
 };
 
@@ -33,7 +34,8 @@ struct FileId {
 
 // Implemented by the server core (BO table owner).
 enum class BoUse { kGeneral, kRasterAttachment, kGeometry, kLinear };
-bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral);
+// keyed: also placed driver-layout textures, for callers that hand them only to the driver's texture hooks
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral, bool keyed = false);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).
@@ -64,6 +66,10 @@ void pipe_bo_invalidated();
 void pipe_invalidate_draw(PipeClient& pc);
 // Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
+// Alignment of a texture in the driver's layout or of driver depth (FbDev::pipe_tex_align, pipe_zs_align): at least 4 KiB,
+// 0 when the driver gave no power of two
+uint64_t layout_align(const fb::FbDev* dev, const gpu::pipe::Texture& t);
+uint64_t zs_layout_align(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
 // Such a depth BO or a texture in the driver's layout: only the driver can reach the texels
@@ -108,8 +114,8 @@ int32_t pipe_resume(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t& slice
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice = nullptr,
                   const uint8_t* payload = nullptr, uint32_t payload_shm_id = 0u, uint64_t payload_shm_off = 0u);
 // pipe_exec for a client whose GPU is gone (lost ring, or a file from before it): objects are freed, queries and fences
-// end lost at once, everything else is kErrReset. Asks the driver for no work.
-int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint32_t words);
+// end lost at once and linear system-memory 2D uploads continue. Other commands return kErrReset.
+int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, const uint8_t* payload);
 // Words before the data of a command whose data is only copied to a BO, never interpreted; 0: any other command
 uint32_t upload_head(abi::GpuCmdOp op);
 
@@ -126,6 +132,17 @@ const char* pipe_take_notice();
 
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused); dispatches likewise
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws, g_pipe_hw_dispatches, g_pipe_sw_dispatches;
+
+// `set fixed_sw 1`: fixed-function state the card would draw in a closest mode (FbDev::fixed_exact) goes to the software
+// pipe. Off by default: early cards draw the closest mode, faster (docs/coding-style.md, "Standards Conformance").
+extern bool g_fixed_exact_sw;
+
+// FbDev::draw_tris of a batch, or the software pipe for state the driver would draw in a closest mode (fixed_exact)
+bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color);
+// The software draw of programs on a vintage card (FbDev::sw_layouts) with targets and textures in the driver's layouts,
+// as a draw gets it (driver tests); colors: the ColorSurf of tiled colour targets. why: the reason of a refusal
+int32_t pipe_sw_layout_draw(fb::FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const fb::ColorSurf* colors, const char*& why);
+int32_t pipe_sw_layout_clear(fb::FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Clear& c, const fb::ColorSurf* colors, const char*& why);
 
 // Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
 // " pipe_fail[...]=<count>" per reason of driver draws that failed

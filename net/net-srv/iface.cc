@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/klog.h"
 #include "net.h"
 
 namespace net {
@@ -10,6 +11,9 @@ namespace net {
 Vec<Iface*> g_ifaces;
 
 namespace {
+
+uint32_t bnx2_retry_at, bnx2_deadline;
+bool bnx2_pending;
 
 constexpr uint16_t kTypeIp4 = 0x0800, kTypeArp = 0x0806, kTypeIp6 = 0x86DD;
 constexpr uint32_t kLinkPoll = 500, kRetry = 1000, kFresh = 60000, kIdle = 600000;
@@ -33,25 +37,41 @@ struct Neigh {
 Vec<Neigh*> g_neighs;
 Packet *g_loop_head = nullptr, *g_loop_tail = nullptr;
 
-Packet* keep(const uint8_t* pkt, size_t len) {
-    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
-    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
-    if (!p) return nullptr;
-    p->next = nullptr;
-    p->len = len;
-    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
-    return p;
-}
-
-void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint16_t type) {
+void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint16_t type, BondFlow flow = {}) {
     __builtin_memcpy(frame, dst, 6);
     __builtin_memcpy(frame + 6, ifc->mac, 6);
     wr_be16(frame + 12, type);
     while (len < kMinFrame) frame[len++] = 0;
+    if (ifc->bridges()) return bridge_output(ifc, frame, len);
+    iface_output(ifc, frame, len, flow);
+}
+
+void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
+                    const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                    const uint8_t* dst, uint16_t type, const TxOffload* offload) {
+    __builtin_memcpy(frame_hdr, dst, 6);
+    __builtin_memcpy(frame_hdr + 6, ifc->mac, 6);
+    wr_be16(frame_hdr + 12, type);
+    size_t total = hdr_len + len1 + len2;
+    if (total < kMinFrame) {
+        if (len1) { copy_bytes(frame_hdr + hdr_len, p1, len1); hdr_len += len1; p1 = nullptr; len1 = 0; }
+        if (len2) { copy_bytes(frame_hdr + hdr_len, p2, len2); hdr_len += len2; p2 = nullptr; len2 = 0; }
+        // Some NICs (including QEMU e1000e) derive the transport length
+        // from the padded frame. Finish the seeded checksum before padding.
+        if (offload && (offload->flags & TxOffload::kCsumL4) &&
+            static_cast<size_t>(offload->csum_start) + offload->csum_offset + 2u <= total) {
+            uint8_t* l4 = frame_hdr + offload->csum_start;
+            uint16_t sum = csum_end(csum_add(0, l4, total - offload->csum_start));
+            if (!sum && (offload->flags & TxOffload::kUdp)) sum = 0xffffu;
+            csum_store(l4 + offload->csum_offset, sum);
+            offload = nullptr;
+        }
+        while (hdr_len < kMinFrame) frame_hdr[hdr_len++] = 0;
+        total = kMinFrame;
+    }
     ++ifc->tx_frames;
-    ifc->tx_bytes += len;
-    if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
-    ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
+    ifc->tx_bytes += total;
+    (void)ifc->nic->tx_frame_iov(ifc->nic, g_ring, frame_hdr, hdr_len, p1, len1, p2, len2, offload);
 }
 
 // A request without `to` is broadcast; `src` may be unspecified.
@@ -124,40 +144,41 @@ void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
     if (op == 1 && ours) send_arp(ifc, 2, target, mac, sender);
 }
 
-void frame_input(Iface* ifc, const uint8_t* f, size_t len) {
-    ++ifc->rx_frames;
-    ifc->rx_bytes += len;
-    if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
+void local_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
     if (len <= kEthHdr || !ifc->online()) return;
     const bool group = f[0] & 1u;
     if (!group && __builtin_memcmp(f, ifc->mac, 6) != 0) return;
     const uint16_t type = rd_be16(f + 12);
     if (type == kTypeArp) arp_input(ifc, f + kEthHdr, len - kEthHdr);
-    else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group);
+    else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group, csum_ok);
+}
+
+void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
+    ++ifc->rx_frames;
+    ifc->rx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
+    if (len <= kEthHdr) return;
+    if (Iface* master = ifc->bond_master) {
+        if (master->bond->lacp && rd_be16(f + 12) == 0x8809) return lacp_input(ifc, f, len);
+        const bool receive = master->bond->lacp ? lacp_collecting(ifc) : master->bond->selected == ifc;
+        if (receive && master->online()) frame_input(master, f, len, csum_ok);
+        return;
+    }
+    Iface* const sw = ifc->master ? ifc->master : ifc;
+    if (rd_be16(f + 12) == 0x8100 && !ifc->master && !ifc->ports) return vlan_input(ifc, f, len);
+    if (sw->bridges() && !bridge_forward(sw, f, len, nullptr, ifc)) return;
+    if (sw != ifc) {
+        ++sw->rx_frames;
+        sw->rx_bytes += len;
+        if (sw->captures) capture_packet(sw, f, len, abi::CaptureDirection::kRx);
+    }
+    local_input(sw, f, len, csum_ok);
 }
 
 void flush_neighs(const Iface* ifc) {
     for (size_t i = g_neighs.size(); i-- > 0;) if (g_neighs[i]->ifc == ifc) forget(i, false);
 }
 
-void link_changed(Iface* ifc) {
-    flush_neighs(ifc);
-    if (!ifc->online()) {
-        iface_drop(ifc, Origin::kRouter);
-        ifc->mtu6 = ifc->mtu;
-        ifc->slaac = false;
-        ifc->rs_left = 0;
-        return;
-    }
-    Ip ll;
-    ll.b[0] = 0xFE, ll.b[1] = 0x80;
-    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
-    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
-    ifc->rs_left = kTries;
-    ifc->rs_at = g_now;
-    if (ifc->use_dhcp) dhcp_start(ifc);
-    wake_at(g_now);
-}
 
 void check_link(Iface* ifc) {
     if (!due(ifc->link_at)) return wake_at(ifc->link_at);
@@ -165,10 +186,13 @@ void check_link(Iface* ifc) {
     wake_at(ifc->link_at);
     if (ifc->restore_filter && ifc->nic->set_promisc(ifc->nic, g_ring, false) == abi::kErrOk)
         ifc->restore_filter = false;
-    const bool link = !ifc->nic->link_up || ifc->nic->link_up(ifc->nic);
+    if (ifc->restore_mac && ifc->nic->set_mac(ifc->nic, ifc->mac) == abi::kErrOk)
+        ifc->restore_mac = false;
+    const bool link = !ifc->restore_mac && (!ifc->nic->link_up || ifc->nic->link_up(ifc->nic));
     if (link == ifc->link) return;
     ifc->link = link;
-    if (ifc->up) link_changed(ifc);
+    if (ifc->bond_master) bond_select(ifc->bond_master);
+    else if (ifc->up) link_changed(ifc);
 }
 
 void neigh_timers() {
@@ -225,13 +249,15 @@ bool poll_nic(Iface* ifc) {
     uint32_t len = 0, token = 0, n = 0;
     nic_mb();
     for (; n < budget && nic->rx_pop(nic, &f, &len, &token); ++n) {
+        const bool csum_ok = nic->rx_csum_ok;
         if (nic->wifi && nic->link_up && !ifc->link && nic->link_up(nic)) {
             ifc->link_at = g_now;
             check_link(ifc);
         }
-        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len);
+        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len, csum_ok);
         nic->rx_repost(nic, token);
     }
+    if (n && nic->rx_kick) nic->rx_kick(nic);
     if (nic->wifi && nic->link_up && nic->link_up(nic) != ifc->link) {
         ifc->link_at = g_now;
         check_link(ifc);
@@ -258,6 +284,90 @@ bool poll_loopback() {
 
 } // namespace
 
+void link_changed(Iface* ifc) {
+    if (ifc->vlans) vlan_link(ifc);
+    flush_neighs(ifc);
+    if (!ifc->online()) {
+        iface_drop(ifc, Origin::kRouter);
+        ifc->mtu6 = ifc->mtu;
+        ifc->slaac = false;
+        ifc->rs_left = 0;
+        return;
+    }
+    Ip ll;
+    ll.b[0] = 0xFE, ll.b[1] = 0x80;
+    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
+    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
+    ifc->rs_left = kTries;
+    ifc->rs_at = g_now;
+    if (ifc->use_dhcp) dhcp_start(ifc);
+    wake_at(g_now);
+}
+
+void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
+
+void iface_output(Iface* ifc, uint8_t* frame, size_t len, BondFlow flow) {
+    if (ifc->parent) {
+        uint8_t* const tagged = vlan_tag(ifc, frame, len);
+        if (!tagged) return;
+        ++ifc->tx_frames;
+        ifc->tx_bytes += len;
+        if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+        frame = tagged;
+        ifc = ifc->parent;
+        len += 4;
+    }
+    ++ifc->tx_frames;
+    ifc->tx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+    if (flow.valid) bond_tx(ifc->bond, frame, len, flow);
+    else ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
+}
+
+// Only the first and last users change the device. A failed reset must
+// never extend the lifetime of a reader or expose extra frames to its peers.
+int32_t iface_promisc(Iface* ifc, bool on) {
+    if (!ifc->nic || !ifc->nic->set_promisc) return abi::kErrNotImpl;
+    if (on ? ifc->promisc_readers == 0 : ifc->promisc_readers == 1) {
+        const int32_t rc = ifc->nic->set_promisc(ifc->nic, g_ring, on);
+        if (on && rc == abi::kErrNotImpl) return rc; // the receive filter did not change
+        ifc->restore_filter = rc != abi::kErrOk;
+        if (on && rc != abi::kErrOk) return rc;
+        ifc->promisc_readers = on;
+        return rc;
+    }
+    ifc->promisc_readers += on ? 1 : -1;
+    return abi::kErrOk;
+}
+
+Packet* keep_packet(const uint8_t* pkt, size_t len, BondFlow flow) {
+    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
+    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
+    if (!p) return nullptr;
+    p->next = nullptr;
+    p->len = len;
+    p->flow = flow;
+    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
+    return p;
+}
+
+void bond_changed(Iface* master, bool carrier) {
+    const bool changed = master->link != carrier;
+    master->link = carrier;
+    if (!master->up) return;
+    if (changed) return link_changed(master);
+    // Move the switch's forwarding entry without restarting DHCP or dropping routes.
+    const auto announce = [](Iface* i) {
+        if (!i->online()) return;
+        for (const IfAddr& a : i->addrs) {
+            if (a.ip.v4()) send_arp(i, 1, a.ip, nullptr, a.ip);
+            else ndp_report(i, a.ip);
+        }
+    };
+    announce(master);
+    for (Iface* i = master->vlans; i; i = i->vlan_next) announce(i);
+}
+
 bool ifaces_init() {
     Iface* lo = make<Iface>();
     if (!lo || !g_ifaces.push(lo)) return false;
@@ -272,15 +382,34 @@ bool ifaces_init() {
            iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
 }
 
-void scan_nics() {
+static void discover(const char* pci_slot, bool retry) {
     Vec<NicDev*> nics;
-    for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
+    for (const Iface* i : g_ifaces) if (i->nic && !i->bond && !nics.push(i->nic)) return;
     const size_t known = nics.size();
-    probe_nics(g_ring, g_pid, nics);
+    const bool pending = retry ? retry_bnx2(g_ring, g_pid, nics) : probe_nics(g_ring, g_pid, nics, pci_slot);
+    if (!pci_slot) {
+        bnx2_pending = pending;
+        if (pending) {
+            if (!retry) bnx2_deadline = g_now + 30000;
+            bnx2_retry_at = g_now + 500;
+            wake_at(bnx2_retry_at);
+        }
+    }
     for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
 }
 
+void scan_nics(const char* pci_slot) {
+    discover(pci_slot, false);
+}
+
 void check_hotplug() {
+    if (bnx2_pending) {
+        if (due(bnx2_deadline)) {
+            bnx2_pending = false;
+            usr::KlogLine(g_ring).s("bnx2: missing /lib/firmware/bnx2 firmware, install and rescan");
+        } else if (due(bnx2_retry_at)) discover(nullptr, true);
+        else wake_at(bnx2_retry_at);
+    }
     for (size_t i = g_ifaces.size(); i-- > 0;) {
         NicDev* nic = g_ifaces[i]->nic;
         if (nic && nic->removed && nic->removed(nic)) (void)iface_remove(g_ifaces[i]);
@@ -291,16 +420,32 @@ void check_hotplug() {
 }
 
 bool iface_remove(Iface* ifc) {
-    if (!ifc->nic) return false;
+    if (ifc->loopback()) return false;
+    if (ifc->bond_master) {
+        ifc->link = false; // The device is gone. Do not send a withdrawal.
+        ifc->was_up = false;
+        (void)bond_port(ifc->bond_master, ifc, false);
+    }
     dhcp_stop(ifc);
+    vlan_detach(ifc);
     dhcp_free(ifc);
     tcp_detach(ifc);
     udp_detach(ifc);
     capture_detach(ifc);
+    port_detach(ifc);
+    bridge_free(ifc);
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);
-    release_nic(g_ring, ifc->nic);
+    wg_detach(ifc);
+    wg_free(ifc);
+    if (ifc->bond) {
+        if (ifc->bond->lacp && ifc->up)
+            for (Iface* port : ifc->bond->ports) lacp_withdraw(port);
+        ifc->up = false;
+        while (!ifc->bond->ports.empty()) (void)bond_port(ifc, ifc->bond->ports[0], false);
+        destroy(ifc->bond);
+    } else if (ifc->nic) release_nic(g_ring, ifc->nic);
     for (size_t i = 0; i < g_ifaces.size(); ++i) {
         if (g_ifaces[i] != ifc) continue;
         for (size_t k = i + 1; k < g_ifaces.size(); ++k) g_ifaces[k - 1] = g_ifaces[k];
@@ -324,7 +469,7 @@ Iface* iface_named(const char* s, size_t n) {
 
 Iface* iface_of(const Ip& ip) {
     if (ip.loopback()) return g_ifaces[0];
-    for (Iface* i : g_ifaces)
+    for (Iface* i : g_ifaces) if (!i->bond_master)
         for (const IfAddr& a : i->addrs) if (a.ip == ip) return i;
     return nullptr;
 }
@@ -333,7 +478,7 @@ Iface* iface_main() {
     Ip via;
     Iface* ifc = nullptr;
     if (route_gateway(true, &via, &ifc) || route_gateway(false, &via, &ifc)) return ifc;
-    for (Iface* i : g_ifaces) if (i->nic && (!ifc || (i->online() && !ifc->online()))) ifc = i;
+    for (Iface* i : g_ifaces) if (i->nic && !i->bond_master && (!ifc || (i->online() && !ifc->online()))) ifc = i;
     return ifc;
 }
 
@@ -358,7 +503,7 @@ bool iface_add_addr(Iface* ifc, const Ip& ip, uint8_t prefix, Origin origin, uin
     }
     if (!ifc->addrs.push(IfAddr{ip, prefix, origin, expires, until, g_now + kRetry})) return false;
     if (prefix < 128 && !route_add(mask_ip(ip, prefix), prefix, Ip{}, ifc, ifc->metric(), origin, expires ? valid_s : kForever)) return false;
-    if (!ifc->nic || !ifc->online()) return true;
+    if (!ifc->ether() || !ifc->online()) return true;
     if (ip.v4()) {
         send_arp(ifc, 1, ip, nullptr, ip);
     } else {
@@ -389,15 +534,20 @@ void iface_drop(Iface* ifc, Origin origin) {
 }
 
 void iface_set_up(Iface* ifc, bool up) {
-    if (!ifc->nic || ifc->up == up) return;
-    if (!up) dhcp_stop(ifc);
+    if (!ifc->ether() || ifc->up == up) return;
+    if (!up) {
+        dhcp_stop(ifc);
+        if (ifc->bond && ifc->bond->lacp)
+            for (Iface* port : ifc->bond->ports) lacp_withdraw(port);
+    }
     ifc->up = up;
+    if (ifc->bond && ifc->bond->lacp) lacp_update(ifc);
     link_changed(ifc);
 }
 
 bool iface_configuring() {
     for (const Iface* i : g_ifaces) {
-        if (!i->nic || !i->up || !i->use_dhcp || iface_addr4(i)) continue;
+        if (!i->ether() || !i->up || !i->use_dhcp || iface_addr4(i)) continue;
         if (i->link ? dhcp_waiting(i) : g_now - i->created < 3000u) return true;
     }
     return false;
@@ -406,13 +556,15 @@ bool iface_configuring() {
 void ifaces_timers() {
     check_hotplug();
     for (Iface* i : g_ifaces) {
-        if (!i->nic) continue;
-        if (i->nic->wifi && i->nic->wifi->tick) {
+        if (!i->ether()) continue;
+        if (i->nic && i->nic->wifi && i->nic->wifi->tick) {
             const uint32_t next = i->nic->wifi->tick(i->nic, g_ring, g_now);
             if (next) wake_at(g_now + next);
             if (i->nic->link_up && i->nic->link_up(i->nic) != i->link) i->link_at = g_now;
+            if (!i->link) __builtin_memcpy(i->mac, i->nic->mac, 6); // firmware that starts later tells its address then
         }
-        check_link(i);
+        if (i->nic && !i->bond) check_link(i);
+        else if (i->bond && i->bond->lacp) lacp_update(i);
         addr_timers(i);
         if (!i->online()) continue;
         if (i->rs_left) {
@@ -430,8 +582,13 @@ void ifaces_timers() {
 
 bool poll_all() {
     bool more = false;
-    for (Iface* i : g_ifaces) if (i->nic) more |= poll_nic(i);
+    for (Iface* i : g_ifaces) if (i->nic && !i->bond) more |= poll_nic(i);
     return poll_loopback() || more;
+}
+
+void tx_kick_all() {
+    for (Iface* i : g_ifaces)
+        if (i->nic && i->nic->tx_kick) i->nic->tx_kick(i->nic);
 }
 
 bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
@@ -440,7 +597,7 @@ bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
     uint32_t seen = 0;
     for (const Iface* i : g_ifaces) {
         NicDev* nic = i->nic;
-        if (!nic) continue;
+        if (!nic || i->bond) continue;
         if (nic->tx_poll) nic->tx_poll(nic);
         // Acknowledge before looking, so a frame that lands afterwards raises a new interrupt.
         if (nic->irq_id && nic->ack_irq) nic->ack_irq(nic);
@@ -497,10 +654,11 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
     return false;
 }
 
-bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
+bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len, BondFlow flow) {
+    if (ifc->tunnel) return wg_output(ifc, pkt, len);
     const bool v4 = (pkt[0] >> 4) == 4;
-    if (!ifc->nic) {
-        Packet* p = keep(pkt, len);
+    if (!ifc->ether()) {
+        Packet* p = keep_packet(pkt, len, flow);
         if (!p) return false;
         ++ifc->tx_frames;
         ifc->tx_bytes += len;
@@ -513,31 +671,58 @@ bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
     uint8_t* frame = pkt - kEthHdr;
     const uint16_t type = v4 ? kTypeIp4 : kTypeIp6;
     if (link_broadcast(ifc, next)) {
-        send_frame(ifc, frame, kEthHdr + len, kBroadcastMac, type);
+        send_frame(ifc, frame, kEthHdr + len, kBroadcastMac, type, flow);
         return true;
     }
     if (next.multicast()) {
         const uint8_t* g = next.b + 12;
         const uint8_t m4[6] = {0x01, 0x00, 0x5E, static_cast<uint8_t>(g[1] & 0x7Fu), g[2], g[3]};
         const uint8_t m6[6] = {0x33, 0x33, g[0], g[1], g[2], g[3]};
-        send_frame(ifc, frame, kEthHdr + len, v4 ? m4 : m6, type);
+        send_frame(ifc, frame, kEthHdr + len, v4 ? m4 : m6, type, flow);
         return true;
     }
     Neigh* n = find(ifc, next);
     if (!n && !(n = add(ifc, next))) return false;
     n->used = g_now;
     if (n->resolved) {
-        send_frame(ifc, frame, kEthHdr + len, n->mac, type);
+        send_frame(ifc, frame, kEthHdr + len, n->mac, type, flow);
         if (!n->tries && g_now - n->confirmed > kFresh) solicit(n);
         return true;
     }
     if (n->queued + len > kMaxQueued) return false;
-    Packet* p = keep(pkt, len);
+    Packet* p = keep_packet(pkt, len, flow);
     if (!p) return false;
     (n->tail ? n->tail->next : n->head) = p;
     n->tail = p;
     n->queued += len;
     if (!n->tries) solicit(n);
+    return true;
+}
+
+bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
+                     const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                     const TxOffload* offload) {
+    if (!ifc->nic || !ifc->online() || !ifc->nic->tx_frame_iov) return false;
+    const bool v4 = (pkt_hdr[0] >> 4) == 4;
+    if (!v4) ++ifc->tx6;
+    uint8_t* frame_hdr = pkt_hdr - kEthHdr;
+    const uint16_t type = v4 ? kTypeIp4 : kTypeIp6;
+    if (link_broadcast(ifc, next)) {
+        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, kBroadcastMac, type, offload);
+        return true;
+    }
+    if (next.multicast()) {
+        const uint8_t* g = next.b + 12;
+        const uint8_t m4[6] = {0x01, 0x00, 0x5E, static_cast<uint8_t>(g[1] & 0x7Fu), g[2], g[3]};
+        const uint8_t m6[6] = {0x33, 0x33, g[0], g[1], g[2], g[3]};
+        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, v4 ? m4 : m6, type, offload);
+        return true;
+    }
+    Neigh* n = find(ifc, next);
+    if (!n || !n->resolved) return false;
+    n->used = g_now;
+    send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, n->mac, type, offload);
+    if (!n->tries && g_now - n->confirmed > kFresh) solicit(n);
     return true;
 }
 
@@ -553,7 +738,7 @@ void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited,
     n->queued = 0;
     while (p) {
         Packet* next = p->next;
-        send_frame(ifc, p->frame, kEthHdr + p->len, mac, (p->frame[kEthHdr] >> 4) == 4 ? kTypeIp4 : kTypeIp6);
+        send_frame(ifc, p->frame, kEthHdr + p->len, mac, (p->frame[kEthHdr] >> 4) == 4 ? kTypeIp4 : kTypeIp6, p->flow);
         usr::free(p);
         p = next;
     }

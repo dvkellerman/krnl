@@ -1,10 +1,13 @@
-// Framebuffer terminal emulator with PSF font rendering and VT100 escapes
+// Framebuffer terminal emulator for UTF-8 text with PSF font rendering and VT100 escapes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/input.h"
+#include "abi/tty.h"
+#include "common/gpu_card.h"
+#include "common/psf_font.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
 #include "usr/usr.h"
@@ -40,9 +43,11 @@ struct TermState {
     uint32_t cur_param = 0;
     bool has_param = false;
     bool private_csi = false;
+    utf8::Decoder text;
+    uint32_t last = 0, last_row = 0, last_col = 0; // the character that a combining mark belongs to, 0: none
 };
 
-// DRM/GEM/KMS state + RAM character-cell grid + PSF1 font loaded from filesystem.
+// DRM/GEM/KMS state + RAM character-cell grid + font loaded from the file system.
 int32_t  g_drm_fd = -1;
 uint32_t g_scanout_handle = abi::kDrmHandleScanout;
 uint32_t g_font_atlas = 0; // 1 bpp surface, kAtlasCols glyphs per row
@@ -50,54 +55,15 @@ uint32_t g_grid_cols = 0;
 uint32_t g_grid_rows = 0;
 
 constexpr uint32_t kFontW = 8u;
-constexpr uint32_t kMaxFontH = 16u;
 uint32_t g_font_h = 16u;
-uint8_t  g_font_glyphs[128u * kMaxFontH];
-constexpr uint32_t kAtlasCols = 16u, kAtlasRows = 8u;
-constexpr uint32_t kBlankCell = 0xffffu; // past the atlas: background only
+constinit usr::PsfFont g_font;
+constexpr uint32_t kAtlasCols = 16u;
+constexpr uint16_t kBlankCell = 0xffffu; // past the atlas: background only
 
-bool load_psf1_font(abi::IoRing& ring) {
-    static constexpr const char* kPaths[] = {
-        "/ext2/etc/font8x16.psf",
-        "/boot/font8x16.psf",
-    };
-    static uint8_t fbuf[4100];
-    for (const char* path : kPaths) {
-        int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
-        while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, abi::kOpenRead);
-        if (fd < 0) continue;
-        size_t total = 0;
-        while (total < sizeof(fbuf)) {
-            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                                        reinterpret_cast<uintptr_t>(fbuf + total),
-                                        static_cast<uint32_t>(sizeof(fbuf) - total), 0, 38);
-            rd.aux[1] = total;
-            int32_t n = usr::ring_call(ring, rd);
-            while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
-            if (n <= 0) break;
-            total += static_cast<size_t>(n);
-        }
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 39));
-        // PSF1 magic: 0x36, 0x04; byte 3 = charsize (8..16).
-        if (total >= 4u + 128u * 8u && fbuf[0] == 0x36u && fbuf[1] == 0x04u) {
-            const uint32_t ch_h = fbuf[3];
-            if (ch_h >= 8u && ch_h <= kMaxFontH && total >= 4u + 128u * ch_h) {
-                g_font_h = ch_h;
-                for (size_t i = 0; i < 128u * ch_h; ++i) g_font_glyphs[i] = fbuf[4u + i];
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-uint32_t glyph_cell(char c) {
-    const uint8_t uc = static_cast<uint8_t>(c);
-    return uc == ' ' ? kBlankCell : uc < 128u ? uc : static_cast<uint32_t>('?');
-}
+uint16_t glyph_cell(uint32_t c) { return c == ' ' ? kBlankCell : static_cast<uint16_t>(g_font.glyph(c)); }
 
 struct TermCell {
-    char     ch;
+    uint16_t glyph;
     uint8_t  fg_idx; // 0..7 = kAnsiColors, 8 = kDefaultFg
     uint8_t  bg_idx; // 0..7 = kAnsiColors, 8 = kDefaultBg
 };
@@ -137,7 +103,7 @@ uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
 void grid_clear_all() {
     for (uint32_t r = 0; r < g_grid_rows; ++r) {
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            cell(r, c) = TermCell{' ', 8u, 8u};
+            cell(r, c) = TermCell{kBlankCell, 8u, 8u};
         }
         g_row_drawn[r] = 0;
         g_row_dirty[r] = 0;
@@ -235,8 +201,8 @@ bool drm_submit_cs(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const uint
 }
 
 // Opens the status of the display server, which tells when it ends.
-int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* text) {
-    const int32_t fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead);
+int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* text, const char* ctl) {
+    const int32_t fd = usr::p9_open(ring, ctl, abi::kOpenRead);
     if (fd < 0) return -1;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 1024u, 0, 38);
     rd.flags = abi::kSqeFlagShm;
@@ -259,23 +225,30 @@ int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* tex
 
 // Creates the glyph atlas of the loaded font.
 bool font_upload(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
+    const uint32_t rows = (g_font.count() + kAtlasCols - 1u) / kAtlasCols, row_bytes = kAtlasCols * g_font_h;
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.flags = abi::kGemFlag2d;
     gc.width = kAtlasCols * kFontW;
-    gc.height = kAtlasRows * g_font_h;
+    gc.height = rows * g_font_h;
     gc.fmt = static_cast<uint32_t>(abi::Fmt2d::kA1);
     abi::DrmResp gr{};
-    if (!drm_call(ring, shm_id, shm_buf, gc, &gr) || gr.handle == 0) return false;
+    if (rows == 0 || !drm_call(ring, shm_id, shm_buf, gc, &gr) || gr.handle == 0) return false;
     auto* cs = reinterpret_cast<uint8_t*>(shm_buf) + sizeof(abi::DrmReq);
-    const uint32_t bytes = kAtlasCols * gc.height, words = 8u + bytes / 4u;
-    const uint32_t hdr[8] = {abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexWrite, static_cast<uint16_t>(words)), gr.handle,
-                             0, 0, 0, 0, gc.width, gc.height};
-    for (uint32_t i = 0; i < 8u; ++i) abi::wr_le32(cs + i * 4u, hdr[i]);
-    for (uint32_t y = 0; y < gc.height; ++y)
-        for (uint32_t c = 0; c < kAtlasCols; ++c)
-            cs[32u + y * kAtlasCols + c] = g_font_glyphs[(y / g_font_h * kAtlasCols + c) * g_font_h + y % g_font_h];
-    if (!drm_submit(ring, shm_id, shm_buf, words * 4u)) return false;
+    constexpr uint32_t kHeader = 8u * 4u;
+    const uint32_t most = static_cast<uint32_t>(abi::kDrmShmMaxBytes - sizeof(abi::DrmReq) - kHeader) / row_bytes; // rows in a command
+    for (uint32_t row = 0; row < rows; row += most) {
+        const uint32_t n = rows - row < most ? rows - row : most, words = (kHeader + n * row_bytes) / 4u;
+        const uint32_t hdr[8] = {abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexWrite, static_cast<uint16_t>(words)), gr.handle,
+                                 0, 0, 0, row * g_font_h, gc.width, n * g_font_h};
+        for (uint32_t i = 0; i < 8u; ++i) abi::wr_le32(cs + i * 4u, hdr[i]);
+        for (uint32_t i = 0; i < n * kAtlasCols; ++i) {
+            const uint32_t glyph = row * kAtlasCols + i;
+            for (uint32_t y = 0; y < g_font_h; ++y)
+                cs[kHeader + (i / kAtlasCols * g_font_h + y) * kAtlasCols + i % kAtlasCols] = glyph < g_font.count() ? g_font.rows(glyph)[y] : 0;
+        }
+        if (!drm_submit(ring, shm_id, shm_buf, words * 4u)) return false;
+    }
     g_font_atlas = gr.handle;
     return true;
 }
@@ -352,7 +325,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         // Find last non-default cell on this row (including active text cursor cell).
         uint32_t last = 0;
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            if (cell(r, c).ch != ' ' || cell(r, c).bg_idx != 8u) {
+            if (cell(r, c).glyph != kBlankCell || cell(r, c).bg_idx != 8u) {
                 last = c + 1u;
             }
         }
@@ -362,7 +335,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
             const TermCell& e = cell(r, c);
             const uint32_t fg = idx_to_rgb(e.fg_idx, true), bg = idx_to_rgb(e.bg_idx, false);
             const bool inverse = row_has_cur && c == g_cur_col;
-            text.add(c, r, glyph_cell(e.ch), inverse ? bg : fg, inverse ? fg : bg);
+            text.add(c, r, e.glyph, inverse ? bg : fg, inverse ? fg : bg);
         }
         // Clear any trailing cells left over from a previously longer line (zero VRAM reads).
         for (uint32_t c = last; c < g_row_drawn[r]; ++c) text.add(c, r, kBlankCell, kDefaultFg, kDefaultBg);
@@ -371,12 +344,11 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     text.flush();
 }
 
-void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
-               uint32_t /*pitch*/, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
+void erase_char(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, uint32_t x, uint32_t y, uint32_t fg, uint32_t bg) {
     const uint32_t col = x / kFontW;
     const uint32_t row = y / g_font_h;
     if (row < g_grid_rows && col < g_grid_cols) {
-        cell(row, col) = TermCell{c, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
+        cell(row, col) = TermCell{kBlankCell, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
         g_row_dirty[row] = 1;
         term_flush(ring, shm_id, shm_buf);
     }
@@ -406,7 +378,7 @@ void grid_scroll_line() {
         bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             const TermCell& nc = cell(r + 1u, c);
-            if (cell(r, c).ch != nc.ch || cell(r, c).fg_idx != nc.fg_idx ||
+            if (cell(r, c).glyph != nc.glyph || cell(r, c).fg_idx != nc.fg_idx ||
                 cell(r, c).bg_idx != nc.bg_idx) {
                 cell(r, c) = nc;
                 changed = true;
@@ -416,7 +388,7 @@ void grid_scroll_line() {
     }
     const uint32_t bot = g_grid_rows - 1u;
     for (uint32_t c = 0; c < g_grid_cols; ++c) {
-        cell(bot, c) = TermCell{' ', 8u, 8u};
+        cell(bot, c) = TermCell{kBlankCell, 8u, 8u};
     }
     if (g_row_drawn[bot] > 0) g_row_dirty[bot] = 1;
 }
@@ -430,8 +402,32 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             ts.cy = (height >= g_font_h) ? (height - g_font_h) : 0u;
         }
     };
+    auto put = [&](uint32_t c) {
+        if (utf8::is_control(c)) return;
+        const uint32_t cells = utf8::width(c);
+        if (cells == 0) {
+            const uint32_t glyph = ts.last ? g_font.find(ts.last, c) : usr::PsfFont::kNoGlyph;
+            if (glyph != usr::PsfFont::kNoGlyph) cell(ts.last_row, ts.last_col).glyph = static_cast<uint16_t>(glyph), g_row_dirty[ts.last_row] = 1;
+            return;
+        }
+        if (ts.cx + cells * kFontW > width) {
+            ts.cx = 0;
+            ts.cy += g_font_h;
+            wrap_if_bottom();
+        }
+        const uint32_t col = ts.cx / kFontW, row = ts.cy / g_font_h;
+        ts.cx += cells * kFontW;
+        ts.last = 0;
+        if (row >= g_grid_rows || col + cells > g_grid_cols) return;
+        cell(row, col) = TermCell{glyph_cell(c), rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
+        if (cells == 2) cell(row, col + 1u) = TermCell{kBlankCell, cell(row, col).fg_idx, cell(row, col).bg_idx};
+        g_row_dirty[row] = 1;
+        ts.last = c, ts.last_row = row, ts.last_col = col;
+    };
     for (size_t i = 0; s[i] != '\0'; ++i) {
         const char ch = s[i];
+        if (!utf8::is_tail(ch)) ts.text.flush(put);
+        if (static_cast<uint8_t>(ch) < ' ') ts.last = 0;
         if (ts.esc == TermState::EscState::kEsc) {
             if (ch == '[') {
                 ts.esc = TermState::EscState::kCsi;
@@ -510,7 +506,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                 const uint32_t row = ts.cy / g_font_h;
                 if (row < g_grid_rows) {
                     for (uint32_t col = ts.cx / kFontW; col < g_grid_cols; ++col) {
-                        cell(row, col) = TermCell{' ', 8u, 8u};
+                        cell(row, col) = TermCell{kBlankCell, 8u, 8u};
                     }
                     g_row_dirty[row] = 1;
                 }
@@ -535,20 +531,12 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             wrap_if_bottom();
             continue;
         }
-        if (ts.cx + kFontW > width) {
-            ts.cx = 0;
-            ts.cy += g_font_h;
-            wrap_if_bottom();
+        if (ch == '\t') {
+            ts.cx = (ts.cx / kFontW / 8u + 1u) * 8u * kFontW;
+            if (ts.cx + kFontW > width) ts.cx = (width >= kFontW) ? (width - kFontW) : 0u;
+            continue;
         }
-        {
-            const uint32_t col = ts.cx / kFontW;
-            const uint32_t row = ts.cy / g_font_h;
-            if (row < g_grid_rows && col < g_grid_cols) {
-                cell(row, col) = TermCell{ch, rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
-                g_row_dirty[row] = 1;
-            }
-        }
-        ts.cx += kFontW;
+        ts.text.feed(ch, put);
     }
     g_cur_col = ts.cx / kFontW;
     g_cur_row = ts.cy / g_font_h;
@@ -581,7 +569,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Read /proc/args to detect "--once" (self-test mode) vs interactive GUI loop.
-    bool once_mode = false;
+    bool once_mode = false, login = false; // --login: asks who it is instead of starting a shell of its own user
     {
         const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
         if (afd >= 0) {
@@ -590,6 +578,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             close_fd(ring, afd);
             if (an > 0) {
                 abuf[an] = '\0';
+                for (int32_t i = 0; i + 6 < an; ++i) login |= __builtin_memcmp(abuf + i, "--login", 7) == 0;
                 for (int32_t i = 0; i + 5 < an; ++i) {
                     if (abuf[i] == '-' && abuf[i + 1] == '-' && abuf[i + 2] == 'o' &&
                         abuf[i + 3] == 'n' && abuf[i + 4] == 'c' && abuf[i + 5] == 'e') {
@@ -613,17 +602,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         return fd;
     };
 
-    const int32_t cfd = open_wait("/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite, 200);
-    const int32_t dfd = open_wait("/dev/fb0/data", abi::kOpenRead | abi::kOpenWrite, 200);
-    g_drm_fd = open_wait("/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite, 200);
+    const usr::GpuPaths card(usr::gpu_card(ring));
+    char fb_ctl[40], fb_data[40];
+    const int32_t cfd = open_wait(card.fb_node(fb_ctl, "ctl"), abi::kOpenRead | abi::kOpenWrite, 200);
+    const int32_t dfd = open_wait(card.fb_node(fb_data, "data"), abi::kOpenRead | abi::kOpenWrite, 200);
+    g_drm_fd = open_wait(card.drm, abi::kOpenRead | abi::kOpenWrite, 200);
     if (cfd < 0 || dfd < 0 || g_drm_fd < 0) {
         usr::queue_exit(ring, 2);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
 
-    // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
-    uint32_t width = 320, height = 200, pitch = 1280;
+    // Query display resources & bind primary scanout GEM BO via the DRM device.
+    uint32_t width = 320, height = 200, pitch = 1280, depth = 32, screen_fmt = 0;
     bool drm_ok = false;
     bool watch_modes = false;
     uint64_t mode_at = 0;
@@ -638,7 +629,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             watch_modes = (r.caps & abi::kDrmCapModeset) != 0u;
             width = r.width;
             height = r.height;
-            pitch = (r.pitch >= width * 4u) ? r.pitch : (width * 4u);
+            screen_fmt = r.shm_id;
+            depth = r.shm_id == static_cast<uint32_t>(abi::Fmt2d::kXrgb1555) ? 15u : r.bpp >= 8u ? r.bpp : 32u;
+            const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u; // bytes of a screen pixel
+            pitch = (r.pitch >= width * px) ? r.pitch : (width * px);
             // On small fixed displays, use the implicit scanout for text.
             // Leave the front BO available for a fullscreen GL page flip.
             if (!watch_modes && (r.caps & abi::kDrmCapHwScanout) &&
@@ -652,6 +646,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             gc.width = width;
             gc.height = height;
             gc.bpp = 32;
+            if (r.shm_id != static_cast<uint32_t>(abi::Fmt2d::kXrgb8888)) gc.fmt = r.shm_id; // the screen's format, to be shown
             abi::DrmResp gr{};
             if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, gc, &gr) && gr.handle != 0) {
                 g_scanout_handle = gr.handle;
@@ -666,8 +661,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
     show_surface();
-    const bool font_loaded = load_psf1_font(ring);
     usr::init_heap(&ring);
+    const bool font_loaded = g_font.load(ring);
+    if (font_loaded) g_font_h = g_font.height();
     if (!grid_alloc(width / kFontW, height / g_font_h)) {
         usr::queue_exit(ring, 4);
         abi::sys_ring_enter(&ring, 0);
@@ -686,14 +682,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto update_bar = [&] {
         size_t old = usr::cstr_len(bar);
         if (old > g_grid_cols) old = g_grid_cols;
-        size_t bp = usr::append_str(bar, 0, " krnl term | ");
-        bp = usr::append_uint(bar, bp, width);
-        bar[bp++] = 'x';
-        bp = usr::append_uint(bar, bp, height);
-        bp = usr::append_str(bar, bp, "x32 | ANSI/VT100 ");
-        bar[bp] = '\0';
-        for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
-        for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
+        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux%u | ANSI/VT100 ", width, height, depth);
+        for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{glyph_cell(static_cast<uint8_t>(bar[i])), 0u, 6u};
+        for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{kBlankCell, 8u, 8u};
         g_row_dirty[0] = 1;
     };
     if (!once_mode) {
@@ -710,23 +701,63 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
     int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
-    const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_m   = open_wait("/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_s   = once_mode ? open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100) : -1;
+    // A pseudo-terminal of its own: another term gets its own shell, and the shell a hangup when term ends
+    const int32_t pty_ctl = open_wait("/dev/pts/ptmx", abi::kOpenRead | abi::kOpenWrite, 100);
+    uint32_t pty_idx = ~0u;
     if (pty_ctl >= 0) {
-        static constexpr char kRst[] = "reset";
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
-                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_ctl), 0, 32, 0, 19);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint32_t>(shm_id);
+        rd.offset = 512;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 4 && usr::starts_with(shm_buf + 512, "pty=")) {
+            pty_idx = 0;
+            for (int32_t i = 4; i < n && shm_buf[512 + i] >= '0' && shm_buf[512 + i] <= '9'; ++i)
+                pty_idx = pty_idx * 10u + static_cast<uint32_t>(shm_buf[512 + i] - '0');
+        }
     }
+    auto open_pty = [&](const char* leaf) -> int32_t {
+        if (pty_idx == ~0u) return abi::kErrNoEnt;
+        char path[40];
+        (void)usr::fmt_buf(path, "/dev/pts/%u/%s", pty_idx, leaf);
+        return open_wait(path, abi::kOpenRead | abi::kOpenWrite, 100);
+    };
+    const int32_t pty_m = open_pty("master");
+    const int32_t pty_s = once_mode ? open_pty("slave") : -1;
+    auto publish_size = [&] {
+        if (pty_m < 0) return;
+        const abi::TtyWindow window{static_cast<uint16_t>(g_grid_rows), static_cast<uint16_t>(g_grid_cols),
+                                    static_cast<uint16_t>(width), static_cast<uint16_t>(height)};
+        __builtin_memcpy(shm_buf, &window, sizeof(window));
+        auto sq = usr::make_sqe(abi::OpCode::kTtyControl, static_cast<uint32_t>(pty_m), 0, sizeof(window),
+                                static_cast<uint32_t>(abi::TtyControl::kSetWindow), 20);
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.aux[0] = static_cast<uint32_t>(shm_id);
+        (void)usr::call_service(ring, sq);
+    };
+    if (!once_mode) publish_size();
     int32_t sh_pid = -1;
     if (!once_mode && pty_m >= 0) {
-        static constexpr char kShMod[]  = "sh";
-        static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
-                                    sizeof(kShMod) - 1, 2u, 27);
-        sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
-        sp.aux[1] = sizeof(kShArgs) - 1;
-        sh_pid = usr::ring_call(ring, sp);
+        static constexpr char kLoginArgs[] = "login -l";
+        const char* const shell = login ? "login" : "sh";
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(shell),
+                                    static_cast<uint32_t>(usr::cstr_len(shell)), 2u, 27);
+        if (login) sp.aux[0] = reinterpret_cast<uintptr_t>(kLoginArgs), sp.aux[1] = sizeof(kLoginArgs) - 1;
+        const int32_t slave = open_pty("slave");
+        if (slave >= 0) {
+            sp.op_flags |= abi::kSpawnTty;
+            sp.offset = slave;
+#ifdef KRNL_POSIX_SHELL
+            sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
+#else
+            char sh_args[48];
+            sp.aux[0] = reinterpret_cast<uintptr_t>(sh_args);
+            sp.aux[1] = usr::fmt_buf(sh_args, "sh --pty /dev/pts/%u/slave", pty_idx);
+#endif
+            sh_pid = usr::ring_call(ring, sp);
+            close_fd(ring, slave);
+        }
     }
 
     int32_t mx = static_cast<int32_t>(width / 2);
@@ -765,7 +796,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const char* read_path = nullptr;
         if (str_eq(cmd, "free")) read_path = "/proc/meminfo";
         else if (str_eq(cmd, "lspci")) read_path = "/dev/pci";
-        else if (cmd[0] == 'c' && cmd[1] == 'a' && cmd[2] == 't' && cmd[3] == ' ' && cmd[4] != '\0') {
+        else if (usr::starts_with(cmd, "cat ") && cmd[4] != '\0') {
             read_path = cmd + 4;
         }
         if (read_path) {
@@ -816,16 +847,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                  reinterpret_cast<uintptr_t>(bytes), len, 0, 25)) == static_cast<int32_t>(len);
     };
     auto write_key = [&](const abi::InputEvent& key) {
-        if (key.ascii == 0) {
-            const char* seq = usr::terminal_key_sequence(key.code);
-            return seq && write_pty_key(seq, usr::cstr_len(seq));
-        }
+        if (const char* seq = usr::terminal_key_sequence(key))
+            return write_pty_key(seq, usr::cstr_len(seq));
+        if (!key.ascii) return false;
         const char ch = usr::terminal_ascii(key);
         if (once_mode) {
             if (ch == '\b' || ch == 127) {
                 if (ts.cx >= kFontW) {
                     ts.cx -= kFontW;
-                    draw_char(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, pitch, ts.cx, ts.cy, ' ', ts.fg, ts.bg);
+                    erase_char(ring, static_cast<uint32_t>(shm_id), shm_buf, ts.cx, ts.cy, ts.fg, ts.bg);
                 }
             } else {
                 const char text[] = {ch, '\0'};
@@ -888,20 +918,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         if (!once_mode && sh_pid > 0 && pty_m >= 0) {
-            shm_buf[512] = '\0';
-            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, 240, 0, 28);
+            // Consume one bounded batch per input poll. A full-screen update can be
+            // tens of KiB. Each term_write repaints all the rows it touched.
+            constexpr uint32_t capacity = abi::kDrmShmMaxBytes;
+            abi::Sqe mrd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_m), 0, capacity, 0, 28);
             mrd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // idle: 0, so the cursor keeps blinking
             mrd.aux[0] = static_cast<uint32_t>(shm_id);
-            mrd.offset = 512;
             int32_t pn = abi::kErrAgain;
             while (pn == abi::kErrAgain) pn = usr::ring_call(ring, mrd);
-            if (pn > 0) {
-                if (pn > 240) pn = 240;
-                char pty_out[244];
-                for (int32_t k = 0; k < pn; ++k) pty_out[k] = shm_buf[512 + k];
-                pty_out[pn] = '\0';
-                term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
-                           width, height, pitch, ts, pty_out);
+            if (pn > 0 && static_cast<uint32_t>(pn) <= capacity) {
+                // CSI 2J and text submissions reuse shm_buf. Keep unread input
+                // off the stack and ignore NUL padding inside a batch.
+                static char pty_out[capacity + 1];
+                size_t used = 0;
+                for (int32_t k = 0; k < pn; ++k)
+                    if (shm_buf[k]) pty_out[used++] = shm_buf[k];
+                pty_out[used] = '\0';
+                if (used)
+                    term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf,
+                               width, height, pitch, ts, pty_out);
             }
         }
         if (pty_s >= 0) {
@@ -973,7 +1008,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     if (once_mode) {
-        // Self-test: feed "uname\n" through /dev/pts/0/master -> slave -> framebuffer render.
+        // Self-test: feed "uname\n" through the PTY master -> slave -> framebuffer render.
         bool pty_ok = true;
         if (pty_m >= 0 && pty_s >= 0) {
             static constexpr char kTestCmd[] = "uname\n";
@@ -986,6 +1021,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Self-test ANSI/VT100 cursor positioning + SGR green color at row 3, col 1 (y=2*g_font_h, x=0).
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts,
                    "\x1b[3;1H\x1b[32mA\x1b[0m");
+        // 0x00RRGGBB of a 32 bpp pixel read from the screen
+        auto screen_rgb = [&](uint32_t px) -> uint32_t {
+            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kXbgr8888)) return (px & 0xff00u) | (px >> 16 & 0xffu) | (px & 0xffu) << 16;
+            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kRgbx8888)) return px >> 8;
+            return px & 0xffffffu;
+        };
         auto cell_has_color = [&](uint32_t y_base, uint32_t want_rgb) -> bool {
             for (uint32_t r = 0; r < g_font_h; ++r) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 32, 0, 22);
@@ -996,7 +1037,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
                 if (n >= 32) {
                     for (int i = 0; i < 8; ++i) {
-                        if ((abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4)) & 0xffffffu) == want_rgb) {
+                        if (screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4))) == want_rgb) {
                             return true;
                         }
                     }
@@ -1050,7 +1091,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     int32_t bn = abi::kErrAgain;
                     while (bn == abi::kErrAgain) bn = usr::ring_call(ring, brd);
                     if (flip_ok && bn >= 4 &&
-                        (abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf)) & 0xffffffu) == 0x00AABBCCu) {
+                        screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf))) == 0x00AABBCCu) {
                         gem_blit_ok = true;
                     }
                     usr::shm_unmap(ring, gr.shm_id);
@@ -1098,30 +1139,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
-    int32_t gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+    int32_t gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf, fb_ctl);
     bool gpu_gone = false;
     // The successor of a display server knows neither surface nor font: creates both and draws the cells again.
     auto reconnect = [&] {
         close_fd(ring, g_drm_fd);
-        g_drm_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead | abi::kOpenWrite);
+        g_drm_fd = usr::p9_open(ring, card.drm, abi::kOpenRead | abi::kOpenWrite);
         if (g_drm_fd < 0) return;
         gpu_gone = false;
-        gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
+        gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf, fb_ctl);
         show_surface();
         // Refresh the banner only if the first row still contains it and survives the resize.
         const uint32_t rows = height / g_font_h;
         bool have_bar = g_cur_row < rows;
         for (size_t i = 0; have_bar && i < g_grid_cols && bar[i]; ++i) {
             const auto& c = cell(0, i);
-            have_bar = c.ch == bar[i] && c.fg_idx == 0u && c.bg_idx == 6u;
+            have_bar = c.glyph == glyph_cell(static_cast<uint8_t>(bar[i])) && c.fg_idx == 0u && c.bg_idx == 6u;
         }
         if (!grid_resize(width / kFontW, rows)) {
             running = false;
             return;
         }
+        publish_size();
         if (have_bar) update_bar();
         cursor_drawn = false;
         ts.cy = g_cur_row * g_font_h;
+        ts.last = 0;
         if (ts.cx + kFontW > width) ts.cx = 0;
         g_cur_col = ts.cx / kFontW;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);
@@ -1133,9 +1176,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t sh_status = -1;
     if (sh_pid > 0) {
         char path[32];
-        size_t n = usr::append_str(path, 0, "/proc/");
-        n = usr::append_uint(path, n, static_cast<uint32_t>(sh_pid));
-        path[usr::append_str(path, n, "/status")] = '\0';
+        (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(sh_pid));
         sh_status = usr::p9_open(ring, path, abi::kOpenRead);
     }
     while (running) {
@@ -1167,8 +1208,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         abi::DrmResp r{};
                         if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
                             r.handle == abi::kDrmHandleScanout && r.width && r.height) {
-                            const uint32_t eff_pitch = (r.pitch >= r.width * 4u) ? r.pitch : (r.width * 4u);
-                            if (width != r.width || height != r.height || pitch != eff_pitch) {
+                            const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u;
+                            const uint32_t eff_pitch = (r.pitch >= r.width * px) ? r.pitch : (r.width * px);
+                            if (width != r.width || height != r.height || pitch != eff_pitch || screen_fmt != r.shm_id) {
                                 close_fd(ring, gpu_status);
                                 gpu_status = -1;
                                 gpu_gone = true;

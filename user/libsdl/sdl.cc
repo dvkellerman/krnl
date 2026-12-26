@@ -6,6 +6,7 @@
 #include "GL/gl.h"
 #include "abi/input.h"
 #include "abi/wm.h"
+#include "common/pcm_stream.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -36,11 +37,10 @@ int             g_swap_interval = 0;
 SDL_bool        g_rel_mouse = SDL_FALSE;
 int             g_kbd_fd = -1;
 int             g_mouse_fd = -1;
-int             g_snd_fd = -1;
+alignas(4096) abi::IoRing g_audio_ring;
+usr::PcmStream  g_audio;
 bool            g_audio_paused = true;
 SDL_AudioSpec   g_audio_spec{};
-uint8_t         g_audio_buf[4096]{};
-uint32_t        g_audio_last_ms = 0;
 bool            g_sent_focus = false;
 
 constexpr size_t kInputBatchCap = 16;
@@ -170,10 +170,18 @@ SDL_Keycode translate_krnl_key(const abi::InputEvent& ev) {
     }
 }
 
-// Of the current mode; /dev/fb0/ctl begins with <width>x<height>
+// /dev/fb<GPU_CARD>/ctl, of the card libGL draws on
+const char* fb_ctl() {
+    static char path[40];
+    const char* card = getenv("GPU_CARD");
+    snprintf(path, sizeof(path), "/dev/fb%u/ctl", card ? static_cast<unsigned>(atoi(card)) : 0u);
+    return path;
+}
+
+// Of the current mode; the framebuffer's ctl begins with <width>x<height>
 Size screen_size() {
     char text[32]{};
-    const int fd = open("/dev/fb0/ctl", O_RDONLY);
+    const int fd = open(fb_ctl(), O_RDONLY);
     const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
     if (fd >= 0) close(fd);
     char* end = text;
@@ -187,7 +195,7 @@ bool set_screen_mode(int w, int h) {
     char cmd[32]{};
     const int len = snprintf(cmd, sizeof(cmd), "mode %d %d", w, h);
     if (len <= 0) return false;
-    const int fd = open("/dev/fb0/ctl", O_WRONLY);
+    const int fd = open(fb_ctl(), O_WRONLY);
     if (fd < 0) return false;
     const ssize_t wr = write(fd, cmd, static_cast<size_t>(len));
     close(fd);
@@ -207,19 +215,17 @@ void open_input() {
 }
 
 void pump_audio_slice() {
-    if (g_snd_fd < 0 || g_audio_paused || !g_audio_spec.callback) return;
-    const uint32_t now_ms = sdl_get_ticks_ms();
-    uint32_t delta_ms = (g_audio_last_ms != 0u) ? (now_ms - g_audio_last_ms) : 16u;
-    g_audio_last_ms = now_ms;
-    if (delta_ms == 0u) return;
-    if (delta_ms > 100u) delta_ms = 100u;
-    uint32_t bytes = ((delta_ms * 44100u) / 1000u) * 4u;
-    bytes &= ~31u; // Align to channels * samplebits (2 * 16 = 32 B) for TyrQuake snd_sdl.c
-    if (bytes < 512u) bytes = 512u;
-    if (bytes > 4096u) bytes = 4096u;
-    memset(g_audio_buf, g_audio_spec.silence, bytes);
-    g_audio_spec.callback(g_audio_spec.userdata, g_audio_buf, static_cast<int>(bytes));
-    (void)write(g_snd_fd, g_audio_buf, bytes);
+    constexpr uint32_t kAhead = 44100u * 4u / 1000u * 80u; // more than a frame of the slower games
+    if (!g_audio || g_audio_paused || !g_audio_spec.callback) return;
+    while (g_audio.queued() < kAhead) {
+        uint32_t bytes = g_audio_spec.size;
+        uint8_t* const to = g_audio.room(bytes);
+        bytes &= ~31u; // Align to channels * samplebits (2 * 16 = 32 B) for TyrQuake snd_sdl.c
+        if (!bytes) return;
+        memset(to, g_audio_spec.silence, bytes);
+        g_audio_spec.callback(g_audio_spec.userdata, to, static_cast<int>(bytes));
+        if (!g_audio.commit(g_audio_ring, bytes)) return;
+    }
 }
 
 } // namespace
@@ -376,7 +382,7 @@ void dump_backbuffer_ppm(const char* path) {
     const int dw = (w >= 512) ? (w / 2) : w;
     const int dh = (h >= 384) ? (h / 2) : h;
     const int step = (w >= 512) ? 2 : 1;
-    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
         char hdr[64]{};
         int p = 0;
@@ -627,28 +633,20 @@ int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     g_audio_spec.silence = 0;
     g_audio_spec.size = 2048;
     if (obtained) *obtained = g_audio_spec;
-    g_audio_last_ms = 0u;
-    constexpr const char* kFormat[] = {"rate 44100", "channels 2", "bits 16"};
-    for (const char* set : kFormat) {
-        const int fd = open("/dev/snd/controlC0", O_WRONLY);
-        if (fd < 0) break;
-        (void)write(fd, set, strlen(set));
-        close(fd);
-    }
-    g_snd_fd = open("/dev/snd/pcmC0D0p", O_WRONLY);
+    SDL_CloseAudio();
+    usr::ring_init(g_audio_ring);
+    (void)g_audio.open(g_audio_ring, "/dev/snd/pcmC0D0p", {44100, 2, 16});
     return 0;
 }
 
 void SDL_PauseAudio(int pause_on) {
     g_audio_paused = (pause_on != 0);
-    g_audio_last_ms = 0u;
 }
 void SDL_LockAudio(void) {}
 void SDL_UnlockAudio(void) {}
 void SDL_CloseAudio(void) {
     g_audio_paused = true;
-    g_audio_last_ms = 0u;
-    if (g_snd_fd >= 0) { close(g_snd_fd); g_snd_fd = -1; }
+    if (g_audio) g_audio.close(g_audio_ring);
 }
 
 } // extern "C"

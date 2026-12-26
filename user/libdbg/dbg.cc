@@ -112,7 +112,7 @@ void Session::restore(Process& in) {
 int32_t Session::set_break(uint64_t addr) {
     if (has_break(addr)) return abi::kErrExists;
     if (addr % kInsnAlign != 0) return abi::kErrInval;
-#if defined(__mips__)
+#if defined(__mips__) || defined(__i860__)
     // In a delay slot the CPU reports the branch, and cannot continue in between.
     uint8_t before[4];
     constexpr uint64_t kNoRegs[32]{};
@@ -205,15 +205,23 @@ bool Session::program_break(uint64_t pc) {
 // its store-conditional would cancel the reservation again and again, so these count as one.
 bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
     uint64_t numbers[32]{};
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__)
     usr::Vec<abi::DebugReg> r;
     if (regs(tid, r) < 0) return false;
 #if defined(__riscv)
     static constexpr const char* kNames[] = {"", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
                                              "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"};
+#elif defined(__mips__) && !defined(__mips64)
+    static constexpr const char* kNames[] = {"", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                             "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra"};
 #elif defined(__mips__)
     static constexpr const char* kNames[] = {"", "at", "v0", "v1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
                                              "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra"};
+#elif defined(__i860__)
+    static constexpr const char* kNames[] = {"", "r1", "sp", "fp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                                             "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31"};
+#elif defined(__arm__)
+    static constexpr const char* kNames[] = {"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "fp", "r12", "sp", "lr", "pc", "cpsr"};
 #else
     static constexpr const char* kNames[] = {"npc"};
 #endif
@@ -225,9 +233,33 @@ bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
     auto flow = [&](uint64_t at) {
         uint8_t code[4]{};
         (void)memory(at, code, sizeof(code));
-        return decode(at, code, numbers);
+        Flow f = decode(at, code, numbers);
+        uint32_t word = 0;
+        if (f.target_at && memory(f.target_at, &word, sizeof(word)) == sizeof(word)) f.target = word & ~1u;
+        return f;
     };
     const Flow f = flow(pc);
+#if defined(__i860__)
+    // A trap inside a lock sequence restarts it: stop behind every unlock that the paths from here reach.
+    if (f.locks) {
+        constexpr int kLockLimit = 32;
+        usr::Vec<uint64_t> paths;
+        if (!paths.push(f.next)) return false;
+        for (size_t p = 0; p < paths.size() && p < kLockLimit; ++p) {
+            uint64_t at = paths[p];
+            for (int i = 0; i < kLockLimit && at != 0; ++i) {
+                const Flow g = flow(at);
+                if (g.stores) {
+                    if (!stops.push(g.next)) return false;
+                    break;
+                }
+                if (g.target != 0 && !paths.push(g.target)) return false;
+                at = g.next;
+            }
+        }
+        return !stops.empty();
+    }
+#endif
     if (f.locks) {
         uint64_t end = f.next;
         Flow g{};

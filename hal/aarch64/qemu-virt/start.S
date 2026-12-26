@@ -2,34 +2,70 @@
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include "../../common/arm_el2.h"
+
 .section .text.boot, "ax"
 .global _start
 
-/* QEMU can enter the boot CPU and PSCI secondaries at EL2. Use no stack
- * until both paths reach EL1h, preserving the caller's argument in x0. */
+/* Firmware can enter the boot CPU and the secondaries at EL2. Use no stack
+ * until both paths reach EL1h, preserving the caller's argument in x0.
+ * x19 = 1 where EL2 keeps the stub that runs guests (trap.S), else 0. */
 .macro enter_el1
     msr daifset, #0xf
+    mov x19, #0
     mrs x1, CurrentEL
     cmp x1, #8
     b.ne .Lel1\@
 
-    mov x1, #(1 << 31)              /* HCR.RW: AArch64 EL1, IRQs to EL1 */
+    mov x1, #KRNL_HCR_RW            /* AArch64 EL1, IRQs to EL1 */
     msr hcr_el2, x1
     isb
-    mov x1, #3                      /* EL1 physical counter and timer */
+    mov x1, #KRNL_CNTHCTL_HOST
     msr cnthctl_el2, x1
     msr cntvoff_el2, xzr
-    mov x1, #0x33ff                 /* CPTR RES1 bits, no FP/SIMD trap */
+    mov x1, #KRNL_CPTR_EL2
     msr cptr_el2, x1
     mrs x1, midr_el1
     msr vpidr_el2, x1
     mrs x1, mpidr_el1
     msr vmpidr_el2, x1
+#ifndef KRNL_APPLE_SILICON
+    msr vttbr_el2, xzr              /* VMID 0 */
+    msr hstr_el2, xzr
+    mrs x1, id_aa64dfr0_el1
+    ubfx x1, x1, #8, #4             /* PMUVer: none, or one that is not PMUv3 */
+    cmp x1, #0xf
+    csel x1, xzr, x1, eq
+    cbz x1, .Lpmu\@
+    mrs x1, pmcr_el0
+    ubfx x1, x1, #11, #5            /* N: EL1 has all event counters */
+.Lpmu\@:
+    msr mdcr_el2, x1
+    mrs x1, id_aa64pfr0_el1
+    ubfx x1, x1, #24, #4            /* GIC: EL1 uses the system registers of a GICv3 */
+    cbz x1, .Lgic\@
+    mrs x1, KRNL_ICC_SRE_EL2
+    orr x1, x1, #1                  /* SRE */
+    orr x1, x1, #8                  /* Enable: EL1 may use ICC_SRE_EL1 */
+    msr KRNL_ICC_SRE_EL2, x1
+    isb
+    mrs x1, KRNL_ICC_SRE_EL2        /* SRE stays 0 where the firmware forbids it */
+    tbz x1, #0, .Lgic\@
+    msr KRNL_ICH_HCR_EL2, xzr
+.Lgic\@:
+    mov x1, #(KRNL_SCTLR_EL2 & 0xffff)
+    movk x1, #(KRNL_SCTLR_EL2 >> 16), lsl #16
+    msr sctlr_el2, x1
+    adrp x1, hal_el2_vectors
+    add x1, x1, :lo12:hal_el2_vectors
+    msr vbar_el2, x1
+    mov x19, #1
+#endif
 
-    mov  x1, #0x0800                /* SCTLR_EL1 RES1, MMU and caches off */
-    movk x1, #0x30d0, lsl #16
+    mov  x1, #(KRNL_SCTLR_EL1 & 0xffff)
+    movk x1, #(KRNL_SCTLR_EL1 >> 16), lsl #16
     msr sctlr_el1, x1
-    mov x1, #0x3c5                  /* EL1h, DAIF masked */
+    mov x1, #KRNL_SPSR_EL1H
     msr spsr_el2, x1
     adr x1, .Lel1\@
     msr elr_el2, x1
@@ -43,7 +79,7 @@ _start:
     /* ARM64 Image header for firmware and direct handoff. */
     b    .Lboot
     nop
-#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+#if defined(KRNL_RASPI) || defined(KRNL_RK3326_R36S)
     .quad 0x80000                   /* Load offset from 0x00000000 */
 #else
     .quad 0x200000                  /* Load offset from 0x40000000 */
@@ -59,14 +95,45 @@ _start:
     .long 0, 0                      /* File size and Adler-32, filled after objcopy */
 #ifdef KRNL_PINE_A64_PLUS
     .ascii "PINE"
-#elif defined(KRNL_RASPI4B)
-    .ascii "RPI4"
+#elif defined(KRNL_RASPI)
+    .ascii "RASP"
 #elif defined(KRNL_RK3326_R36S)
     .ascii "R36S"
 #else
     .ascii "VIRT"
 #endif
 .Lboot:
+#ifdef KRNL_RASPI
+    /* The firmware may load the image elsewhere than it is linked, only higher up. This first page moves
+     * before the rest, so that the loop is not overwritten while it runs. MMU and data cache are off. */
+    adr  x1, _start
+    ldr  x2, =_start
+    cmp  x1, x2
+    b.eq .Lplaced
+    ldr  x3, =_data_end_phys
+    add  x4, x2, #4096
+1:  ldp  x6, x7, [x1], #16
+    stp  x6, x7, [x2], #16
+    cmp  x2, x4
+    b.lo 1b
+    dsb  sy
+    ic   iallu
+    dsb  sy
+    isb
+    ldr  x6, =.Lmove
+    br   x6
+.Lmove:
+    cmp  x2, x3
+    b.hs 2f
+    ldp  x6, x7, [x1], #16
+    stp  x6, x7, [x2], #16
+    b    .Lmove
+2:  dsb  sy
+    ic   iallu
+    dsb  sy
+    isb
+.Lplaced:
+#endif
     enter_el1
 
     /* Build early TTBR0/TTBR1 tables (PC-relative physical addresses) mapping
@@ -78,24 +145,37 @@ _start:
     orr  x3, x2, #3                 /* Valid | Table */
     str  x3, [x1]
 
-#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+#ifdef KRNL_RASPI
+    /* Only the 128 MiB at 0x00000000 that have the kernel: the devices of the BCM2837 are in the same GiB. */
+    adrp x4, boot_l2
+    add  x4, x4, :lo12:boot_l2
+    orr  x3, x4, #3
+    str  x3, [x2]
+    mov  x3, #0x0705                /* Normal WB (AttrIdx=1), ISH (3<<8), AF=1, Valid|Block */
+    add  x5, x4, #(64 * 8)
+3:  str  x3, [x4], #8
+    add  x3, x3, #0x200000
+    cmp  x4, x5
+    b.lo 3b
+#elif defined(KRNL_RK3326_R36S)
     /* RAM starts at 0x00000000, SoC peripherals at top of [3..4 GiB) in L1[3]. */
-    mov  x3, #0x0701                /* Normal WB (AttrIdx=0), ISH (3<<8), AF=1, Valid|Block */
+    mov  x3, #0x0705                /* Normal WB (AttrIdx=1), ISH (3<<8), AF=1, Valid|Block */
     str  x3, [x2]                   /* [0..1 GiB) RAM */
-    mov  x3, #0x0405                /* Device nGnRE (AttrIdx=1), AF=1, Valid|Block */
+    mov  x3, #0x0401                /* Device nGnRnE (AttrIdx=0), AF=1, Valid|Block */
     movk x3, #0x0060, lsl #48       /* PXN | UXN */
     orr  x3, x3, #0xc0000000        /* PA = 0xC0000000 ([3..4 GiB) MMIO) */
     str  x3, [x2, #24]              /* L1[3] */
 #else
-    mov  x3, #0x0405                /* Device nGnRE (AttrIdx=1), AF=1, Valid|Block */
+    mov  x3, #0x0401                /* Device nGnRnE (AttrIdx=0), AF=1, Valid|Block */
     movk x3, #0x0060, lsl #48       /* PXN | UXN */
     str  x3, [x2]                   /* [0..1 GiB) MMIO */
-    mov  x3, #0x0701                /* Normal WB (AttrIdx=0), ISH (3<<8), AF=1, Valid|Block */
+    mov  x3, #0x0705                /* Normal WB (AttrIdx=1), ISH (3<<8), AF=1, Valid|Block */
     orr  x3, x3, #0x40000000        /* PA = 0x40000000 */
     str  x3, [x2, #8]               /* [1..2 GiB) RAM */
 #endif
 
-    mov  x3, #0x04ff                /* MAIR: idx0=0xFF (WB), idx1=0x04 (nGnRE) */
+    mov  x3, #0xff00                /* MAIR: kMair in hal.cc, for CPUs that start with its tables */
+    movk x3, #0x0044, lsl #16
     msr  mair_el1, x3
     /* TCR: T0SZ=25 (39-bit TTBR0), T1SZ=16 (48-bit TTBR1), 4K granules, ISH WBWA, IPS=40-bit */
     mov  x3, #0x3519                /* T0SZ=25 | IRGN0=1 | ORGN0=1 | SH0=3 */
@@ -115,13 +195,13 @@ _start:
     ldr  x1, =_start_hi
     br   x1
 
-#ifdef KRNL_RASPI4B
-.global hal_raspi4_spin_entry
-hal_raspi4_spin_entry:
+#ifdef KRNL_RASPI
+.global hal_raspi_spin_entry
+hal_raspi_spin_entry:
     mrs  x1, mpidr_el1
-    and  x1, x1, #3                  /* BCM2711 core id 1..3 */
-    adrp x2, hal_raspi4_cpu_pa
-    add  x2, x2, :lo12:hal_raspi4_cpu_pa
+    and  x1, x1, #3                  /* core id 1..3 */
+    adrp x2, hal_raspi_cpu_pa
+    add  x2, x2, :lo12:hal_raspi_cpu_pa
     ldr  x0, [x2, x1, lsl #3]        /* physical Cpu* for this core */
     b    hal_secondary_start
 #endif
@@ -132,10 +212,14 @@ boot_l0:
     .space 4096
 boot_l1:
     .space 4096
-#ifdef KRNL_RASPI4B
+#ifdef KRNL_RASPI
+boot_l2:
+    .space 4096
+#endif
+#ifdef KRNL_RASPI
 .align 3
-.global hal_raspi4_cpu_pa
-hal_raspi4_cpu_pa:
+.global hal_raspi_cpu_pa
+hal_raspi_cpu_pa:
     .quad 0, 0, 0, 0
 #endif
 
@@ -154,6 +238,7 @@ _start_hi:
     str  xzr, [x1], #8
     b    1b
 2:
+    mov  x1, x19
     bl   hal_main
 
 3:
@@ -172,7 +257,8 @@ hal_secondary_start:
     add  x1, x1, :lo12:boot_l0
     adrp x2, boot_l1
     add  x2, x2, :lo12:boot_l1
-    mov  x3, #0x04ff
+    mov  x3, #0xff00
+    movk x3, #0x0044, lsl #16
     msr  mair_el1, x3
     mov  x3, #0x3519
     movk x3, #0xb510, lsl #16
@@ -195,13 +281,16 @@ hal_secondary_start:
 .global hal_secondary_start_pa
 hal_secondary_start_pa:
     .quad hal_secondary_start
-#ifdef KRNL_RASPI4B
-.global hal_raspi4_spin_entry_pa
-hal_raspi4_spin_entry_pa:
-    .quad hal_raspi4_spin_entry
-.global hal_raspi4_cpu_pa_addr
-hal_raspi4_cpu_pa_addr:
-    .quad hal_raspi4_cpu_pa
+#ifdef KRNL_RASPI
+.global hal_raspi_spin_entry_pa
+hal_raspi_spin_entry_pa:
+    .quad hal_raspi_spin_entry
+.global hal_raspi_cpu_pa_addr
+hal_raspi_cpu_pa_addr:
+    .quad hal_raspi_cpu_pa
+.global hal_boot_l0_pa
+hal_boot_l0_pa:
+    .quad boot_l0
 #endif
 
 .section .text, "ax"
@@ -210,6 +299,7 @@ _secondary_hi:
     orr  x0, x0, x1                 /* physical Cpu* -> higher-half Cpu* */
     ldr  x1, [x0]
     mov  sp, x1
+    mov  x1, x19
     bl   hal_secondary_main
 4:
     wfe
@@ -302,12 +392,17 @@ hal_cpu_resume:
 /* Copied to an identity-mapped scratch page. No stack or references back
  * into the old image once cache maintenance begins.
  * x0 = DTB, x1 = staged image, x2 = file size, x3 = destination,
- * x4 = end of destination including BSS, x5 = end of DTB. */
+ * x4 = end of destination including BSS, x5 = end of DTB,
+ * x6 = 1: go on in EL2 while its stub is there, so that the new kernel starts there as this one did. */
 .section .text, "ax"
 .balign 16
 .global hal_reboot_start, hal_reboot_end
 hal_reboot_start:
     msr daifset, #0xf
+    cbz x6, 0f
+    mov x16, #KRNL_EL2_STAY
+    hvc #0
+0:
     msr cntp_ctl_el0, xzr
     mrs x6, ctr_el0
     ubfx x6, x6, #16, #4

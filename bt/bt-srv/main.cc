@@ -1,18 +1,28 @@
-// Freestanding Bluetooth userspace service (/bt/hci0/{ctl,scan,status,devices,audio})
+// Freestanding Bluetooth userspace service (/dev/bt/hci0/{ctl,scan,status,devices,audio,gamepad})
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
 #include "bt/core/hci.h"
 #include "bt/core/l2cap.h"
 #include "bt/core/sdp.h"
 #include "bt/core/smp.h"
+#include "bt/core/bond_store.h"
+#include "common/file_position.h"
 #include "bt/drivers/usb_hci.h"
 #include "bt/drivers/uart_hci.h"
+
+KRNL_MOD_NAME("bt-srv");
+KRNL_MOD_ROLE("bt");
+KRNL_MATCH_USB_CLASS("e0:01:01");
+KRNL_MATCH_DT("brcm,bcm43438-bt");
+KRNL_MATCH_DT("bcm-bt-uart");
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/hid.h"
 #include "common/klog.h"
+#include "common/random.h"
 #include "common/ring_client.h"
 
 // Satisfy freestanding vtable deleting-destructor reference and placement-new
@@ -44,20 +54,6 @@ bool eq_str(const char* s, size_t len, const char* lit) {
         ++i;
     }
     return i == len;
-}
-
-size_t append_signed(char* out, size_t pos, int32_t v) {
-    if (v < 0) {
-        out[pos++] = '-';
-        return usr::append_uint(out, pos, static_cast<uint32_t>(-v));
-    }
-    return usr::append_uint(out, pos, static_cast<uint32_t>(v));
-}
-
-void append_hex2(char* out, size_t& pos, uint8_t v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    out[pos++] = kHex[v >> 4];
-    out[pos++] = kHex[v & 0xFu];
 }
 
 // Minimal USB HID Usage Page 0x07 -> PS/2 Set-1 scancode mapping for /dev/hidctl injection
@@ -176,6 +172,8 @@ struct BtService {
     uint16_t hid_intr_cid = 0;
     bool     hid_is_le = false;
     bool     hid_active = false;
+    bool     xbox = false;
+    bt::XboxPad pad{};
     uint32_t hid_events = 0;
 
     // BLE HOGP discovery state
@@ -209,15 +207,33 @@ struct BtService {
         hci.set_transport(&transport);
         l2cap.attach(&hci);
         smp.attach(&hci, &l2cap);
+        smp.set_random([](void* ctx, uint8_t* out, size_t len) {
+            abi::IoRing& io = *static_cast<BtService*>(ctx)->ring;
+            const bool ok = usr::wait_random(io, out, len);
+            if (!ok) usr::KlogLine(io).s("[bt] no random numbers for pairing yet");
+            return ok;
+        }, this);
         sdp.attach(&l2cap);
         gatt.attach(&l2cap);
 
         bt::Hci::Callbacks hci_cb{};
         hci_cb.ctx = this;
+        hci_cb.allow_incoming = [](void* ctx, const bt::BdAddr& addr) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (!s->reconnect.allow(s->smp, addr)) return false;
+            s->incoming = true;
+            return true;
+        };
+        hci_cb.on_encrypted = [](void* ctx) {
+            // Install HID listeners before HCI drains the first ACL packets.
+            static_cast<BtService*>(ctx)->restore_profile();
+        };
         hci_cb.on_ready = [](void* ctx) {
             auto* s = static_cast<BtService*>(ctx);
             char addr_str[18]{};
             bt::format_bdaddr(s->hci.local_addr(), addr_str);
+            s->transport.start_acl_rx();
+            s->restore_bonds(addr_str);
             usr::KlogLine(*s->ring).s("bt-srv: hci0 ready addr=").s(addr_str)
                 .s(" acl_mtu=").u(s->hci.acl_mtu())
                 .s(" le=").u(s->hci.le_supported() ? 1u : 0u);
@@ -276,11 +292,158 @@ struct BtService {
         a2dp.set_callbacks(a2dp_cb);
     }
 
+    using Store = bt::BondStore;
+    bt::ClassicReconnect reconnect{};
+    bool incoming = false, accept_hid = false;
+    char path[48]{}, tmp[48]{};
+    unsigned saved = 0;
+    bool writable = false;
+    usr::FileReader reader{};
+
+    int32_t attributes_id = 0;
+    const abi::FileAttributes* attributes = nullptr;
+
+    // kFileControl provides ownership and full modes on both tmpfs and ext2.
+    int32_t private_file(const char* name) {
+        if (!attributes) {
+            if (attributes_id <= 0)
+                attributes_id = usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 316));
+            if (attributes_id <= 0) return abi::kErrNoMem;
+            attributes = reinterpret_cast<const abi::FileAttributes*>(usr::shm_map(*ring, attributes_id, 4096));
+            if (!attributes) return abi::kErrNoMem;
+        }
+        auto q = usr::make_sqe(abi::OpCode::kFileControl, 0, reinterpret_cast<uintptr_t>(name),
+                               usr::cstr_len(name), static_cast<uint32_t>(abi::FileControl::kLstat), 317);
+        q.aux[0] = attributes_id;
+        int32_t rc = usr::call_service(*ring, q);
+        if (rc < 0) return rc;
+        if (!rc || attributes->uid || attributes->mode != 0100600 || attributes->links != 1)
+            return abi::kErrPerm;
+        return 0;
+    }
+
+    int32_t file_op(abi::OpCode op, const char* name) {
+        auto q = usr::make_sqe(op, 0, reinterpret_cast<uintptr_t>(name), usr::cstr_len(name), 0, 314);
+        if (op == abi::OpCode::kRename) {
+            q.aux[0] = reinterpret_cast<uintptr_t>(path);
+            q.aux[1] = usr::cstr_len(path);
+        }
+        return usr::call_service(*ring, q);
+    }
+
+    bool close_file(int32_t fd) {
+        return usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, fd, 0, 0, 0, 315)) == 0;
+    }
+
+    bool load() {
+        Store store{};
+        int32_t rc = private_file(path);
+        if (rc == abi::kErrNoEnt) return true;
+        if (rc || attributes->size > sizeof(store.bytes)) return false;
+        const size_t size = attributes->size;
+        int32_t fd = usr::p9_open(*ring, path, abi::kOpenRead);
+        if (fd < 0) return false;
+        size_t pos = 0;
+        while (pos < size) {
+            int32_t n = reader.read(*ring, fd, reinterpret_cast<char*>(store.bytes + pos), size - pos);
+            if (n <= 0) break;
+            pos += n;
+        }
+        return close_file(fd) && pos == size &&
+               store.decode(pos, smp, hci.local_addr(), reconnect.peer, reconnect.profile);
+    }
+
+    bool sync_file(int32_t fd) {
+        auto q = usr::make_sqe(abi::OpCode::kFileControl, fd, 0, 0,
+                               static_cast<uint32_t>(abi::FileControl::kSync), 318);
+        q.aux[0] = attributes_id;
+        return usr::call_service(*ring, q) == 0;
+    }
+
+    bool save() {
+        if (!writable) return false;
+        Store store{};
+        size_t len = store.encode(smp, hci.local_addr(), reconnect.peer, reconnect.profile);
+        file_op(abi::OpCode::kUnlink, tmp);
+        int32_t fd = usr::p9_open(*ring, tmp, abi::kOpenWrite | abi::kOpenCreate |
+            abi::kOpenExclusive | abi::kCreateMode | (0600u << abi::kCreateModeShift));
+        if (fd < 0) return false;
+        // Flush data before replacing the previous file. Flush the rename
+        // too, since ext2 can defer metadata writes past a service restart.
+        bool renamed = private_file(tmp) == 0 &&
+                       usr::write_all(*ring, fd, reinterpret_cast<char*>(store.bytes), len) &&
+                       sync_file(fd) && file_op(abi::OpCode::kRename, tmp) == 0;
+        bool ok = renamed && sync_file(fd);
+        if (!close_file(fd)) ok = false;
+        if (!renamed) file_op(abi::OpCode::kUnlink, tmp);
+        return ok;
+    }
+
+    void restore_bonds(const char* addr) {
+        smp.clear_bonds();
+        reconnect = {};
+        incoming = accept_hid = false;
+        usr::fmt_buf(path, "/etc/bt-%s.bonds", addr);
+        usr::fmt_buf(tmp, "/etc/bt-%s.new", addr);
+        writable = !hci.local_addr().is_zero() && load();
+        if (!writable) usr::KlogLine(*ring).s("bt-srv: cannot load private bond file");
+        saved = smp.revision();
+        reconnect.listen(hci, smp);
+    }
+
+    bool flush_bonds() {
+        saved = smp.revision();
+        reconnect.listen(hci, smp);
+        if (save()) return true;
+        usr::KlogLine(*ring).s("bt-srv: bond update not persisted");
+        return false;
+    }
+
+    void maintain_bonds() {
+        if (saved != smp.revision()) flush_bonds();
+        restore_profile();
+    }
+
+    void restore_profile() {
+        if (!reconnect.ready(hci, smp)) return;
+        accept_hid = incoming && reconnect.profile != Store::Audio;
+        if (accept_hid) usr::KlogLine(*ring).s("bt-srv: encrypted reconnect, waiting for HID channels");
+        incoming = false;
+        char addr[18]{}, cmd[32]{};
+        bt::format_bdaddr(reconnect.peer, addr);
+        size_t len = usr::fmt_buf(cmd, "%s %s", reconnect.profile == Store::Hid ? "hid" :
+                                  reconnect.profile == Store::Xbox ? "xbox" : "a2dp", addr);
+        if (!handle_ctl_cmd(cmd, len)) usr::KlogLine(*ring).s("bt-srv: profile restore failed");
+    }
+
+    bool control(const char* raw, size_t len) {
+        if (!handle_ctl_cmd(raw, len, true)) return false;
+        Store::Profile p = starts_with(raw, len, "hid ") ? Store::Hid :
+                           starts_with(raw, len, "xbox ") ? Store::Xbox :
+                           starts_with(raw, len, "a2dp ") ? Store::Audio : Store::None;
+        size_t off = p == Store::Hid ? 4 : 5;
+        bt::BdAddr addr{};
+        if (p != Store::None && len >= off + 17 && bt::parse_bdaddr(raw + off, addr)) {
+            reconnect.peer = addr;
+            reconnect.profile = p;
+            reconnect.pending = bt::ClassicReconnect::idle;
+            if (smp.find_bond(addr, false)) flush_bonds();
+        }
+        return true;
+    }
+
     void reset_profiles() {
+        smp.clear_bonds();
+        saved = smp.revision();
+        writable = false;
+        reconnect = {};
+        incoming = accept_hid = false;
         hid_conn_handle = 0;
         hid_ctrl_cid = 0;
         hid_intr_cid = 0;
         hid_is_le = false;
+        xbox = false;
+        pad = {};
         hid_active = false;
         hogp_svc_start = 0;
         hogp_svc_end = 0;
@@ -299,6 +462,10 @@ struct BtService {
     }
 
     void on_hci_connected(const bt::Hci::Connection& conn) {
+        if (reconnect.connected(hci, smp, conn)) {
+            pending_profile = PendingProfile::kNone;
+            return;
+        }
         if (pending_profile != PendingProfile::kNone && conn.peer == pending_addr) {
             const PendingProfile prof = pending_profile;
             pending_profile = PendingProfile::kNone;
@@ -311,13 +478,17 @@ struct BtService {
     }
 
     void on_hci_disconnected(uint16_t handle) {
+        if (reconnect.pending == handle) reconnect.pending = bt::ClassicReconnect::idle;
         gatt.on_disconnect(handle);
         if (hid_conn_handle == handle) {
+            accept_hid = false;
             hid_conn_handle = 0;
             hid_ctrl_cid = 0;
             hid_intr_cid = 0;
             hid_active = false;
             hid_is_le = false;
+            xbox = false;
+            pad = {};
             hid.reset();
             hid.clear_gatt_handles();
         }
@@ -351,14 +522,10 @@ struct BtService {
             bool ext = false;
             const uint8_t sc = hid_to_ps2_set1(ev.keycode, &ext);
             if (sc == 0) return;
-            char cmd[32]{};
-            size_t p = usr::append_str(cmd, 0, "sc ");
-            if (ext) {
-                append_hex2(cmd, p, 0xE0u);
-                cmd[p++] = ' ';
-            }
-            append_hex2(cmd, p, ev.pressed ? sc : static_cast<uint8_t>(sc | 0x80u));
-            cmd[p++] = '\n';
+            char cmd[32];
+            const uint8_t code = ev.pressed ? sc : static_cast<uint8_t>(sc | 0x80u);
+            const size_t p = ext ? usr::fmt_buf(cmd, "sc e0 %02x\n", static_cast<unsigned>(code))
+                                 : usr::fmt_buf(cmd, "sc %02x\n", static_cast<unsigned>(code));
             inject_hidctl(cmd, p);
         } else if (ev.kind == bt::HidEventKind::kMouse) {
             // Convert relative dx, dy (HID: +Y is down; PS/2: +Y is up) into 3-byte PS/2 mouse packet
@@ -369,21 +536,50 @@ struct BtService {
             if (dy < 0) b0 |= 0x20u;
             const uint8_t b1 = static_cast<uint8_t>(dx & 0xFF);
             const uint8_t b2 = static_cast<uint8_t>(dy & 0xFF);
-            char cmd[32]{};
-            size_t p = usr::append_str(cmd, 0, "ms ");
-            append_hex2(cmd, p, b0);
-            cmd[p++] = ' ';
-            append_hex2(cmd, p, b1);
-            cmd[p++] = ' ';
-            append_hex2(cmd, p, b2);
-            cmd[p++] = '\n';
+            char cmd[32];
+            const size_t p = usr::fmt_buf(cmd, "ms %02x %02x %02x\n",
+                                          static_cast<unsigned>(b0), static_cast<unsigned>(b1), static_cast<unsigned>(b2));
             inject_hidctl(cmd, p);
         }
     }
 
     // --- HID Profile Attachment (Classic L2CAP & BLE HOGP) ---
 
-    bool start_hid_on_conn(const bt::Hci::Connection& conn) {
+    bt::L2capCallbacks hid_interrupt_callbacks() {
+        bt::L2capCallbacks cb{};
+        cb.ctx = this;
+        cb.on_open = [](void* ctx, uint16_t cid, uint16_t, uint16_t, uint16_t) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hid_intr_cid = cid;
+            const auto* ctrl = s->l2cap.find_channel(s->hid_ctrl_cid);
+            s->hid_active = ctrl && ctrl->state == bt::L2cap::ChannelState::kOpen;
+        };
+        cb.on_data = [](void* ctx, uint16_t cid, const uint8_t* data, size_t len) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (cid != s->hid_intr_cid || !s->hid_active) return;
+            if (s->xbox) {
+                if (s->pad.receive(data, len)) ++s->hid_events;
+                return;
+            }
+            s->hid.on_l2cap_intr(data, len);
+        };
+        cb.on_close = [](void* ctx, uint16_t) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->hid_intr_cid = 0;
+            s->hid_active = false;
+            if (!s->accept_hid && s->hid_ctrl_cid) s->l2cap.disconnect(s->hid_ctrl_cid);
+        };
+        return cb;
+    }
+
+    bool start_hid_on_conn(const bt::Hci::Connection& conn, bool as_xbox = false) {
+        if (as_xbox && conn.link_type != bt::LinkType::kBrEdr) return false;
+        // The service owns a single HID profile. Do not redirect live channels
+        // to another device or switch a gamepad into the boot input decoder.
+        if ((xbox || as_xbox) && (hid_active || hid_ctrl_cid || hid_intr_cid))
+            return xbox == as_xbox && hid_conn_handle == conn.handle && hid_active;
+        xbox = as_xbox;
+        pad = {};
         hid.reset();
         hid.clear_gatt_handles();
         hid_conn_handle = conn.handle;
@@ -393,14 +589,23 @@ struct BtService {
         if (!hid_is_le) {
             bt::L2capCallbacks ctrl_cb{};
             ctrl_cb.ctx = this;
-            ctrl_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+            ctrl_cb.on_open = [](void* ctx, uint16_t cid, uint16_t handle, uint16_t, uint16_t) {
                 auto* s = static_cast<BtService*>(ctx);
                 s->hid_ctrl_cid = cid;
-                s->hid.set_protocol(bt::HidProtocol::kBoot);
-                if (s->hid_intr_cid != 0) s->hid_active = true;
+                if (!s->xbox) s->hid.set_protocol(bt::HidProtocol::kBoot);
+                if (!s->accept_hid) {
+                    // Finish configuring control before opening interrupt (HID 1.1.2 §5.2.2).
+                    s->hid_intr_cid = s->l2cap.connect(handle, bt::kPsmHidIntr, bt::L2cap::kDefaultMtu,
+                                                       s->hid_interrupt_callbacks());
+                    if (!s->hid_intr_cid) s->l2cap.disconnect(cid);
+                } else {
+                    const auto* intr = s->l2cap.find_channel(s->hid_intr_cid);
+                    s->hid_active = intr && intr->state == bt::L2cap::ChannelState::kOpen;
+                }
             };
             ctrl_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
-                static_cast<BtService*>(ctx)->hid.on_l2cap_ctrl(data, len);
+                auto* s = static_cast<BtService*>(ctx);
+                if (!s->xbox) s->hid.on_l2cap_ctrl(data, len);
             };
             ctrl_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
                 auto* s = static_cast<BtService*>(ctx);
@@ -408,25 +613,21 @@ struct BtService {
                 s->hid_active = false;
             };
 
-            bt::L2capCallbacks intr_cb{};
-            intr_cb.ctx = this;
-            intr_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
-                auto* s = static_cast<BtService*>(ctx);
-                s->hid_intr_cid = cid;
-                s->hid_active = true;
-            };
-            intr_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
-                static_cast<BtService*>(ctx)->hid.on_l2cap_intr(data, len);
-            };
-            intr_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
-                auto* s = static_cast<BtService*>(ctx);
-                s->hid_intr_cid = 0;
-                s->hid_active = false;
-            };
-
+            if (accept_hid) {
+                // A reconnecting HID device opens its own control and interrupt
+                // channels. Simultaneous outgoing requests can collide with them.
+                auto intr_cb = hid_interrupt_callbacks();
+                ctrl_cb.accept = intr_cb.accept = [](void* ctx, uint16_t h, uint16_t) {
+                    auto* s = static_cast<BtService*>(ctx);
+                    auto* c = s->hci.find_connection(h);
+                    return s->accept_hid && h == s->hid_conn_handle && c && c->encrypted &&
+                           c->link_type == bt::LinkType::kBrEdr && s->reconnect.allow(s->smp, c->peer);
+                };
+                return l2cap.register_psm(bt::kPsmHidCtrl, ctrl_cb) &&
+                       l2cap.register_psm(bt::kPsmHidIntr, intr_cb);
+            }
             hid_ctrl_cid = l2cap.connect(conn.handle, bt::kPsmHidCtrl, bt::L2cap::kDefaultMtu, ctrl_cb);
-            hid_intr_cid = l2cap.connect(conn.handle, bt::kPsmHidIntr, bt::L2cap::kDefaultMtu, intr_cb);
-            return hid_ctrl_cid != 0 && hid_intr_cid != 0;
+            return hid_ctrl_cid != 0;
         }
 
         // BLE HOGP: discover primary services -> HID Service 0x1812 -> characteristics -> CCCDs
@@ -539,45 +740,30 @@ struct BtService {
 
     // --- VFS Handlers ---
 
+    size_t format_gamepad(char* out, size_t cap) const {
+        if (!xbox || !hid_active) return usr::fmt_buf(out, cap, "state=idle\n");
+        if (!pad.reports) return usr::fmt_buf(out, cap, "state=waiting\n");
+        return usr::fmt_buf(out, cap,
+            "state=active drv=xbox reports=%u btn=0x%x x1=%u y1=%u x2=%u y2=%u lt=%u rt=%u hat=%u\n",
+            pad.reports, pad.buttons, unsigned(pad.x1), unsigned(pad.y1),
+            unsigned(pad.x2), unsigned(pad.y2), unsigned(pad.lt), unsigned(pad.rt), unsigned(pad.hat));
+    }
+
     size_t format_status(char* out, size_t cap) const {
-        (void)cap;
-        size_t p = 0;
-        p = usr::append_str(out, p, "adapter=hci0 driver=");
-        p = usr::append_str(out, p, transport.driver_name());
-        p = usr::append_str(out, p, " state=");
-        if (!transport.is_up()) {
-            p = usr::append_str(out, p, "no_device");
-        } else if (hci.is_ready()) {
-            p = usr::append_str(out, p, "ready");
-        } else {
-            p = usr::append_str(out, p, "init");
-        }
+        const char* state = !transport.is_up() ? "no_device" : hci.is_ready() ? "ready" : "init";
         char addr_str[18]{};
         bt::format_bdaddr(hci.local_addr(), addr_str);
-        p = usr::append_str(out, p, " addr=");
-        p = usr::append_str(out, p, addr_str);
-        p = usr::append_str(out, p, " acl_mtu=");
-        p = usr::append_uint(out, p, hci.acl_mtu());
-        p = usr::append_str(out, p, " le=");
-        p = usr::append_uint(out, p, hci.le_supported() ? 1u : 0u);
-        p = usr::append_str(out, p, " bonds=");
-        p = usr::append_uint(out, p, static_cast<uint32_t>(smp.bond_count()));
         uint32_t active_conns = 0;
         for (size_t i = 0; i < bt::Hci::kMaxConns; ++i) {
             if (hci.connections()[i].active) ++active_conns;
         }
-        p = usr::append_str(out, p, " conns=");
-        p = usr::append_uint(out, p, active_conns);
-        p = usr::append_str(out, p, " a2dp=");
-        p = usr::append_str(out, p, a2dp_state_name(a2dp.state()));
-        p = usr::append_str(out, p, " a2dp_codec=");
-        p = usr::append_str(out, p, bt::codec_name(a2dp.active_codec()));
-        p = usr::append_str(out, p, " hid=");
-        p = usr::append_str(out, p, hid_active ? "active" : "idle");
-        p = usr::append_str(out, p, " hid_events=");
-        p = usr::append_uint(out, p, hid_events);
-        out[p++] = '\n';
-        return p;
+        return usr::fmt_buf(
+            out, cap,
+            "adapter=hci0 driver=%s state=%s addr=%s acl_mtu=%u le=%u bonds=%u conns=%u a2dp=%s a2dp_codec=%s hid=%s hid_events=%u\n",
+            transport.driver_name(), state, addr_str, static_cast<unsigned>(hci.acl_mtu()),
+            hci.le_supported() ? 1u : 0u, static_cast<unsigned>(smp.bond_count()),
+            active_conns, a2dp_state_name(a2dp.state()), bt::codec_name(a2dp.active_codec()),
+            hid_active ? "active" : "idle", hid_events);
     }
 
     size_t format_scan(char* out, size_t cap) const {
@@ -588,19 +774,10 @@ struct BtService {
             if (p + 160u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(devs[i].addr, addr_str);
-            p = usr::append_str(out, p, "addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, devs[i].link_type == bt::LinkType::kLe ? "le" : "classic");
-            p = usr::append_str(out, p, " rssi=");
-            p = append_signed(out, p, devs[i].rssi);
-            p = usr::append_str(out, p, " hid=");
-            p = usr::append_uint(out, p, devs[i].has_hid ? 1u : 0u);
-            p = usr::append_str(out, p, " a2dp=");
-            p = usr::append_uint(out, p, devs[i].has_a2dp_sink ? 1u : 0u);
-            p = usr::append_str(out, p, " name=");
-            p = usr::append_str(out, p, devs[i].name[0] ? devs[i].name : "-");
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "addr=%s type=%s rssi=%d hid=%u a2dp=%u name=%s\n",
+                                addr_str, devs[i].link_type == bt::LinkType::kLe ? "le" : "classic",
+                                static_cast<int>(devs[i].rssi), devs[i].has_hid ? 1u : 0u,
+                                devs[i].has_a2dp_sink ? 1u : 0u, devs[i].name[0] ? devs[i].name : "-");
         }
         return p;
     }
@@ -613,15 +790,10 @@ struct BtService {
             if (p + 128u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(conns[i].peer, addr_str);
-            p = usr::append_str(out, p, "conn handle=");
-            p = usr::append_uint(out, p, conns[i].handle);
-            p = usr::append_str(out, p, " addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, conns[i].link_type == bt::LinkType::kLe ? "le" : "classic");
-            p = usr::append_str(out, p, " enc=");
-            p = usr::append_uint(out, p, conns[i].encrypted ? 1u : 0u);
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "conn handle=%u addr=%s type=%s enc=%u\n",
+                                static_cast<unsigned>(conns[i].handle), addr_str,
+                                conns[i].link_type == bt::LinkType::kLe ? "le" : "classic",
+                                conns[i].encrypted ? 1u : 0u);
         }
         const bt::SmpManager::Bond* bonds = smp.bonds();
         for (size_t i = 0; i < bt::SmpManager::kMaxBonds; ++i) {
@@ -629,16 +801,13 @@ struct BtService {
             if (p + 96u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(bonds[i].addr, addr_str);
-            p = usr::append_str(out, p, "bond addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, bonds[i].is_le ? "le" : "classic");
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "bond addr=%s type=%s\n",
+                                addr_str, bonds[i].is_le ? "le" : "classic");
         }
         return p;
     }
 
-    bool handle_ctl_cmd(const char* raw, size_t raw_len) {
+    bool handle_ctl_cmd(const char* raw, size_t raw_len, bool manual = false) {
         // Trim trailing whitespace/newlines
         size_t len = raw_len;
         while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) {
@@ -662,7 +831,13 @@ struct BtService {
         if (starts_with(s, len, "unpair ")) {
             bt::BdAddr addr{};
             if (len < 7u + 17u || !bt::parse_bdaddr(s + 7, addr)) return false;
-            return smp.remove_bond(addr);
+            if (!smp.remove_bond(addr)) return false;
+            if (addr == reconnect.peer) {
+                incoming = accept_hid = false;
+                reconnect.profile = Store::None;
+                reconnect.pending = bt::ClassicReconnect::idle;
+            }
+            return flush_bonds();
         }
 
         if (!transport.is_up() || !hci.is_ready()) return false;
@@ -717,13 +892,30 @@ struct BtService {
                 }
                 return smp.pair_le(c->handle, hci.local_addr(), addr, c->peer_addr_type);
             }
-            return hci.send_set_conn_encryption(c->handle, true);
+            return hci.pair_classic(c->handle);
+        }
+        if (starts_with(s, len, "xbox ")) {
+            bt::BdAddr addr{};
+            if (len != 22 || !bt::parse_bdaddr(s + 5, addr)) return false;
+            const auto* c = hci.find_connection_by_addr(addr);
+            if (!c || !c->encrypted) return false;
+            const bool listening = accept_hid;
+            if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
+            if (start_hid_on_conn(*c, true)) return true;
+            accept_hid = listening;
+            return false;
         }
         if (starts_with(s, len, "hid ")) {
             bt::BdAddr addr{};
             if (len < 4u + 17u || !bt::parse_bdaddr(s + 4, addr)) return false;
             const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
-            if (c) return start_hid_on_conn(*c);
+            if (c) {
+                const bool listening = accept_hid;
+                if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
+                if (start_hid_on_conn(*c)) return true;
+                accept_hid = listening;
+                return false;
+            }
             pending_profile = PendingProfile::kHid;
             pending_addr = addr;
             const bt::DeviceInfo* d = hci.find_device(addr);
@@ -838,6 +1030,7 @@ enum BtVfsNode : uint32_t {
     kNodeStatus  = 5, // /bt/hci0/status
     kNodeDevices = 6, // /bt/hci0/devices
     kNodeAudio   = 7, // /bt/hci0/audio
+    kNodeGamepad = 8, // /bt/hci0/gamepad
 };
 
 BtVfsNode lookup_bt_node(const char* p, size_t n) {
@@ -849,6 +1042,7 @@ BtVfsNode lookup_bt_node(const char* p, size_t n) {
     if (eq_str(p, n, "hci0/scan")) return kNodeScan;
     if (eq_str(p, n, "hci0/status")) return kNodeStatus;
     if (eq_str(p, n, "hci0/devices")) return kNodeDevices;
+    if (eq_str(p, n, "hci0/gamepad")) return kNodeGamepad;
     if (eq_str(p, n, "hci0/audio")) return kNodeAudio;
     return kNodeNone;
 }
@@ -867,14 +1061,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (g_bt.uart_transport.probe(ring)) {
         g_bt.using_uart = true;
         g_bt.hci.set_transport(&g_bt.uart_transport);
-        usr::KlogLine(ring).s("bt-srv: onboard BCM43455 UART HCI attached");
+        usr::KlogLine(ring).s("bt-srv: Bluetooth at the UART attached");
         (void)g_bt.hci.init(now_ms(ring));
     } else {
         (void)g_bt.transport.attach_usb_service(ring, 0);
     }
 
     // Prefix VFS tree: /bt -> hci0/{ctl,scan,status,devices,audio}
-    static constexpr char kRootPath[] = "/bt";
+    static constexpr char kRootPath[] = "/dev/bt";
     (void)usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kRootPath), sizeof(kRootPath) - 1,
         abi::kServePrefix, 200));
@@ -887,7 +1081,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const uint32_t ms = now_ms(ring);
 
         if (g_bt.using_uart) {
-            if (g_bt.uart_transport.is_up()) g_bt.hci.poll(ms);
+            if (g_bt.uart_transport.retry_firmware(ms)) (void)g_bt.hci.init(ms);
+            if (g_bt.uart_transport.is_up()) {
+                do g_bt.hci.poll(ms);
+                while (g_bt.uart_transport.pending());
+            }
         } else {
             if (!g_bt.transport.usb_service_attached()) {
                 (void)g_bt.transport.attach_usb_service(ring, 0);
@@ -921,12 +1119,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
+        g_bt.maintain_bonds();
         abi::Sqe recv = usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 210);
         recv.op_flags |= abi::kIpcRecvTimeout;
         recv.aux[1] = (g_bt.using_uart ? g_bt.uart_transport.is_up() : g_bt.transport.is_up()) ? 20u : 500u;
 
+        if (g_bt.using_uart && g_bt.uart_transport.is_up() && g_bt.uart_transport.irq()) {
+            recv.op_flags |= abi::kIpcRecvWakeIrq;
+            recv.aux[0] = g_bt.uart_transport.irq();
+        }
         if (g_bt.transport.usb_service_attached()) {
             if (const uint32_t* ev = usb::client_event()) {
                 recv.op_flags |= abi::kIpcRecvWakeFutex;
@@ -985,13 +1188,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !shm || !buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeRootDir) {
-                static constexpr char kRootList[] = "hci0/\n";
+                static constexpr char kRootList[] = "hci0/";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kRootList, sizeof(kRootList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeHciDir) {
-                static constexpr char kHciList[] = "audio\nctl\ndevices\nscan\nstatus\n";
+                static constexpr char kHciList[] = "audio\0ctl\0devices\0gamepad\0scan\0status";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kHciList, sizeof(kHciList) - 1, msg.file_offset, buf, msg.len));
+            } else if (node == kNodeGamepad) {
+                const size_t n = g_bt.format_gamepad(g_bt.text_buf, sizeof(g_bt.text_buf));
+                reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
             } else if (node == kNodeStatus) {
                 const size_t n = g_bt.format_status(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
@@ -1004,7 +1210,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (node == kNodeCtl) {
                 static constexpr char kUsage[] =
                     "cmds: scan [classic|ble|stop], connect [le] <addr>, disconnect <addr>, "
-                    "pair <addr>, pin <pin>, unpair <addr>, hid <addr>, "
+                    "pair <addr>, pin <pin>, unpair <addr>, hid <addr>, xbox <addr>, "
                     "a2dp <addr> [auto|aptxhd|aptx|sbc]|start|suspend|stop\n";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kUsage, sizeof(kUsage) - 1, msg.file_offset, buf, msg.len));
@@ -1015,7 +1221,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeCtl) {
-                reply_code = g_bt.handle_ctl_cmd(buf, msg.len)
+                reply_code = !abi::client_root(msg) ? abi::kErrPerm : g_bt.control(buf, msg.len)
                                  ? static_cast<int32_t>(msg.len)
                                  : abi::kErrInval;
             } else if (node == kNodeAudio) {

@@ -61,6 +61,7 @@ uint64_t irq_release_held() {
 bool irq_consume(uint32_t irq, uint32_t slot) {
     IrqClaim* c = irq_claim(irq, slot);
     if (!c || !c->pending) return false;
+    trace(TraceEvent::IrqConsume, g_tasks[slot].id, 0, irq);
     c->pending = c->woken = false;
     irq_unmask_if_serviced(irq);
     return true;
@@ -96,17 +97,15 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         const uint32_t cap = platform_cap(dev.kind);
         irq_allowed = dev.irq && dev.irq == irq && (t->caps & cap);
     }
+    for (uint32_t i = 0; !irq_allowed && (t->caps & kCapBlk) != 0 && i < g_isa_dev_count; ++i) { // floppy controller
+        const abi::IsaDevice& d = g_isa_devs[i];
+        irq_allowed = d.irq == irq && __builtin_memcmp(d.pnp_id, "PNP0700", 8) == 0;
+    }
     if (!irq_allowed) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.irq != irq) continue;
-            if ((d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & kCapConsole) != 0) ||
-                (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                 (t->caps & kCapConsole) != 0)) {
+            if (pci_class_allowed(d, t->caps)) {
                 irq_allowed = true;
                 break;
             }
@@ -172,6 +171,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ++g_perf_syscalls;
+    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
     if (t) ++t->syscalls;
     // A deadline left by a sleep or timed wait the caller did not repeat must not end a later one.
     if (t && t->sleep_until != 0 && t->sleep_call != TimedCall::of(sqe)) t->sleep_until = 0;
@@ -179,6 +179,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->poll_until = 0;
         if (!t->in_signal) t->poll_interrupted = false;
     }
+    if (sqe.len > (abi::long_length(static_cast<abi::OpCode>(sqe.opcode)) ? SIZE_MAX : UINT32_MAX)) return abi::kErrInval;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
@@ -192,6 +193,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kUnlink:
             return handle_unlink(t, sqe, should_resched);
         case abi::OpCode::kRename:
+        case abi::OpCode::kLink:
             return handle_rename(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);
@@ -209,7 +211,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_unserve(t, sqe);
         case abi::OpCode::kIpcRecv: {
             int32_t res = handle_ipc_recv(t, sqe);
-            if (res == abi::kErrAgain) {
+            if (res == abi::kErrAgain && (sqe.op_flags & abi::kIpcRecvNoWait) == 0) {
                 *should_resched = true;
             }
             return res;
@@ -238,6 +240,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_irq_poll(t, sqe);
         case abi::OpCode::kIrqWait:
             return handle_irq_wait(t, sqe, should_resched);
+        case abi::OpCode::kDropLocks:
+            return abi::kErrInval;
+        case abi::OpCode::kSwap:
+            return handle_swap(t, sqe, should_resched);
+        case abi::OpCode::kFileControl:
+            return handle_prefix_meta_op(t, sqe, abi::OpCode::kFileControl, should_resched);
         case abi::OpCode::kStat:
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kStat, should_resched);
         case abi::OpCode::kMkdir:
@@ -253,13 +261,13 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kWait:
             return handle_wait(t, sqe, should_resched);
         case abi::OpCode::kMap:
-            return handle_map(t, sqe);
+            return handle_map(t, sqe, should_resched);
         case abi::OpCode::kUnmap:
             return handle_unmap(t, sqe);
         case abi::OpCode::kRemap:
             return handle_remap(t, sqe);
         case abi::OpCode::kAdvise:
-            return handle_advise(t, sqe);
+            return handle_advise(t, sqe, should_resched);
         case abi::OpCode::kPipe:
             return handle_pipe(t, sqe);
         case abi::OpCode::kSocketPair:
@@ -283,18 +291,24 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSetSched: {
             Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
             if (!target) return abi::kErrNoEnt;
-            if (sqe.op_flags == 0x7FFFFFFFu) {
-                return static_cast<int32_t>(target->rt_prio);
+            if constexpr (!kRtClass) {
+                if (sqe.op_flags == 0x7FFFFFFFu) return static_cast<int32_t>(target->rt_prio);
+                if (sqe.op_flags == 0) return abi::kErrOk;
+                return abi::kErrNotImpl;
+            } else {
+                if (sqe.op_flags == 0x7FFFFFFFu) {
+                    return static_cast<int32_t>(target->rt_prio);
+                }
+                if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+                if (sqe.op_flags > static_cast<uint32_t>(kRtPriLevels)) return abi::kErrInval;
+                target->set_rt_prio(static_cast<uint8_t>(sqe.op_flags));
+                target->time_slice = slice_for(*target);
+                if (target->runnable() && target->running_on_cpu < 0) {
+                    g_to_place.set(target->slot);
+                    g_place_due = true;
+                }
+                return abi::kErrOk;
             }
-            if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
-            if (sqe.op_flags > static_cast<uint32_t>(kRtPriLevels)) return abi::kErrInval;
-            target->set_rt_prio(static_cast<uint8_t>(sqe.op_flags));
-            target->time_slice = slice_for(*target);
-            if (target->runnable() && target->running_on_cpu < 0) {
-                g_to_place.set(target->slot);
-                g_place_due = true;
-            }
-            return abi::kErrOk;
         }
         case abi::OpCode::kUnshare:
             return handle_unshare(t);
@@ -328,7 +342,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
         case abi::OpCode::kKexec:
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
             return handle_kexec(t, sqe);
 #else
             return abi::kErrNotImpl;
@@ -336,10 +350,11 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kCap:
             return handle_cap(t, sqe);
         case abi::OpCode::kVm:
-            return handle_vm(t, sqe);
+            return handle_vm(t, sqe, should_resched);
         case abi::OpCode::kClock: {
             if (sqe.op_flags == abi::kClockScaleBegin) {
                 if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;
+                trace(TraceEvent::ClockBegin, t->id);
                 if (g_hal->clock_rescale) g_hal->clock_rescale(0u, 0u);
                 return abi::kErrOk;
             }
@@ -349,7 +364,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const uint32_t nom_mhz = static_cast<uint32_t>(sqe.aux[1]);
                 if (new_mhz == 0u || nom_mhz == 0u) return abi::kErrInval;
                 if (g_hal->clock_rescale) g_hal->clock_rescale(new_mhz, nom_mhz);
+                trace(TraceEvent::ClockEnd, t->id, nom_mhz, new_mhz);
                 return abi::kErrOk;
+            }
+            if (sqe.op_flags == abi::kClockRealtime) {
+                const abi::ClockTime ct = realtime();
+                return sqe.addr && copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct)) ? abi::kErrOk : abi::kErrInval;
             }
             if (sqe.op_flags != abi::kClockRead || sqe.addr == 0u) return abi::kErrInval;
             abi::ClockTime ct{};
@@ -367,22 +387,15 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_mount(t, sqe);
         case abi::OpCode::kUnmount:
             return handle_unmount(t, sqe);
-        case abi::OpCode::kSetUid: {
-            if (sqe.handle == 0xFFFFFFFFu) {
-                return static_cast<int32_t>((static_cast<uint32_t>(t->gid) << 16) | t->uid);
-            }
-            if (t->uid != 0 && (t->caps & kCapSuper) == 0) {
-                return abi::kErrPerm;
-            }
-            {
-                auto set_ids = [&](Task& th) {
-                    th.uid = static_cast<uint16_t>(sqe.handle & 0xFFFFu);
-                    th.gid = static_cast<uint16_t>(sqe.op_flags & 0xFFFFu);
-                };
-                set_ids(process_of(t));
-                for_threads(process_of(t), set_ids);
-            }
-            return abi::kErrOk;
+        case abi::OpCode::kSetUid:
+            return handle_set_uid(t, sqe);
+        case abi::OpCode::kGroups:
+            return handle_groups(t, sqe);
+        case abi::OpCode::kUmask: {
+            Task& p = process_of(t);
+            const uint16_t old = p.umask;
+            if (sqe.handle != 0xFFFFFFFFu) p.umask = static_cast<uint16_t>(sqe.handle & 0777u);
+            return old;
         }
         case abi::OpCode::kAlarm: {
             if (sqe.op_flags == 0) {
@@ -438,19 +451,15 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 KlogBuf log;
                 if (g_timer_ticks / 100u != second) {
                     if (exits > kExitLinesPerSecond) {
-                        log.puts("[kern] ");
-                        log.put_uint(exits - kExitLinesPerSecond);
-                        log.puts(" more tasks exited\n");
+                        log.fmt("[kern] %u more tasks exited\n",
+                                static_cast<unsigned>(exits - kExitLinesPerSecond));
                     }
                     second = g_timer_ticks / 100u;
                     exits = 0;
                 }
                 if (++exits <= kExitLinesPerSecond) {
-                    log.puts("[kern] task #");
-                    log.put_uint(p.id);
-                    log.puts(" exited (code=");
-                    log.put_uint(p.exit_code);
-                    log.puts(")\n");
+                    log.fmt("[kern] task #%u exited (code=%u)\n",
+                            static_cast<unsigned>(p.id), static_cast<unsigned>(p.exit_code));
                 }
                 klog_emit_unlocked_kern(log);
             }
@@ -472,9 +481,7 @@ void irq_look_for_stray(uint32_t irq, IrqLine& line) {
     line.stray = 0;
     if (g_timer_ticks - line.stray_tick > kIrqStrayTicks) return;
     line.limited = true;
-    kern::String out;
-    out.fmt("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
-    kwrite(out.c_str());
+    kwrite("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
 }
 
 // An MSI source that keeps firing while no claimant looks is masked and held like a shared line (kern lock held)
@@ -503,10 +510,8 @@ void msi_log_storm(uint32_t irq, IrqLine& line) {
     if (!line.msi_storm || line.msi_logged) return;
     for (const IrqClaim& c : line.claims) if (!c.pending) return;
     line.msi_logged = true;
-    kern::String out;
-    out.fmt("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
-            line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
-    kwrite(out.c_str());
+    kwrite("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
+           line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
 }
 
 // Marks the interrupt pending for every claimant and wakes those waiting for it; true when one should preempt
@@ -515,8 +520,9 @@ bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
     const bool has_cur = cur < g_task_count;
     bool preempt = false;
     for (IrqClaim& c : g_irq_lines[irq].claims) {
-        c.pending = true;
         Task& t = g_tasks[c.slot];
+        trace(TraceEvent::IrqPending, t.id, 0, irq, c.pending);
+        c.pending = true;
         if (t.state != TaskState::kBlocked || (t.blocked_irq != static_cast<int32_t>(irq) && t.blocked_irq != kBlockedAnyIrq)) continue;
         t.set_state(TaskState::kRunnable);
         c.woken = true;
@@ -536,6 +542,7 @@ bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
 }
 
 void on_irq(hal::IrqId irq) {
+    random_event(irq);
     KernLockGuard guard;
     if (irq >= g_irq_lines.size()) return;
     IrqLine& line = g_irq_lines[irq];

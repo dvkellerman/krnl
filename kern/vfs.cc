@@ -2,7 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "crypto/wipe.h"
 #include "internal.h"
+#include "hal/fdt.h"
+#include "task_pmu.h"
 
 namespace kern_int {
 
@@ -110,7 +113,21 @@ void release_task_strings(Task& t) {
     drop_ns(t);
     t.args.release();
     t.env.release();
+    t.groups.release();
     t.cwd.release();
+    t.links.release();
+}
+
+// Environment, groups, umask and directory of a new process; without a parent the defaults of the first one
+bool inherit_settings(Task& t, const Task* parent) {
+    if (!parent) {
+        t.umask = 022;
+        return t.cwd.assign("/", 1);
+    }
+    const Task& p = process_of(parent);
+    t.umask = p.umask;
+    return (p.env.empty() || t.env.assign(p.env)) && t.groups.assign(p.groups) &&
+           (p.cwd.empty() ? t.cwd.assign("/", 1) : t.cwd.assign(p.cwd));
 }
 
 // RLIMIT_STACK-style user stack reservation: Linux's 8 MiB default where the
@@ -202,21 +219,37 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
         {"/srv/ext2",  "/ext2",     true},
-        {"/srv/net",   "/net",      true},
+        {"/srv/ext2",  "/",         true},
+        {"/srv/net",   "/dev/net",  true},
         {"/srv/tmpfs", "/tmp/note", false},
+        {"/srv/tmpfs", "/tmp",      true},
+        {"/srv/tmpfs", "/",         true},
         {"/srv/svc",   "/proc/svc", false},
     };
     for (const auto& d : kBuiltins) {
-        if (str_eq(srv_path, srv_len, d.name)) {
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (g_services[i].active && g_services[i].is_prefix == d.is_prefix &&
-                    str_eq(g_services[i].path.data(), g_services[i].path.size(), d.svc_path)) {
-                    *target_out = g_services[i].path.data();
-                    *target_len_out = g_services[i].path.size();
-                    return true;
-                }
+        if (!str_eq(srv_path, srv_len, d.name)) continue;
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            if (!g_services[i].active || g_services[i].is_prefix != d.is_prefix) continue;
+            if (!str_eq(g_services[i].path.data(), g_services[i].path.size(), d.svc_path)) continue;
+            if (str_eq(d.svc_path, 1, "/")) {
+                if (str_eq(d.name, 9, "/srv/ext2") && !str_eq("ext2", 4, g_services[i].fs_type)) continue;
+                if (str_eq(d.name, 10, "/srv/tmpfs") && !str_eq("tmpfs", 5, g_services[i].fs_type)) continue;
             }
-            return false;
+            *target_out = g_services[i].path.data();
+            *target_len_out = g_services[i].path.size();
+            return true;
+        }
+    }
+    // Dynamic match: "/srv/<fstype>" matches any active service registered with that fs_type string.
+    if (srv_len > 5 && str_eq(srv_path, 5, "/srv/")) {
+        const char* want = srv_path + 5;
+        const size_t wlen = srv_len - 5;
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            if (!g_services[i].active || !g_services[i].fs_type[0]) continue;
+            if (!str_eq(want, wlen, g_services[i].fs_type)) continue;
+            *target_out = g_services[i].path.data();
+            *target_len_out = g_services[i].path.size();
+            return true;
         }
     }
     return false;
@@ -271,10 +304,35 @@ int32_t handle_unshare(Task* t) {
 
 bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len) {
     if (path_len <= prefix_len) return false;
+    if (prefix_len == 1 && prefix[0] == '/') return path[0] == '/';
     for (size_t i = 0; i < prefix_len; ++i) {
         if (path[i] != prefix[i]) return false;
     }
     return path[prefix_len] == '/';
+}
+
+// Kernel-owned virtual mounts (/proc, /dev, /boot, /srv) sit above any "/" root filesystem mount.
+bool is_kernel_mount_path(const char* p, size_t len) {
+    size_t n = len;
+    if (n > 1 && p[n - 1] == '/') --n;
+    auto eq_or_under = [&](const char* m, size_t ml) {
+        return str_eq(p, n, m) || prefix_matches(p, len, m, ml);
+    };
+    return eq_or_under("/proc", 5) || eq_or_under("/dev", 4) ||
+           eq_or_under("/boot", 5) || eq_or_under("/srv", 4);
+}
+
+void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len) {
+    if (plen == best_len) {
+        sub = ".";
+        sub_len = 1u;
+    } else if (best_len == 1u) {
+        sub = path + 1u;
+        sub_len = plen - 1u;
+    } else {
+        sub = path + best_len + 1u;
+        sub_len = plen - best_len - 1u;
+    }
 }
 
 int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out) {
@@ -284,7 +342,7 @@ int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out) {
     if (!out.reserve(ulen)) {
         return abi::kErrNoMem;
     }
-    if (!g_hal->copy_from_user(out.data(), uaddr, ulen)) {
+    if (!copy_from_user(out.data(), uaddr, ulen)) {
         return abi::kErrPerm;
     }
     out.set_size(ulen);
@@ -374,9 +432,8 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
         if (clen == 2 && tdata[start] == '.' && tdata[start + 1] == '.') {
             size_t olen = out.size();
             if (olen > 1) {
-                --olen;
                 while (olen > 1 && out[olen - 1] != '/') --olen;
-                out.set_size(olen);
+                out.set_size(olen > 1 ? olen - 1 : 1);
             }
             continue;
         }
@@ -391,9 +448,8 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
     return true;
 }
 
-bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out) {
-    // H3: always normalize both relative and absolute paths (collapses '.' and '..').
-    if (!resolve_cwd_path(t, raw, raw_len, out)) return false;
+// Replaces a normalized path by what the namespace of the task binds there; false if it is hidden.
+bool apply_binds(Task* t, kern::String& out) {
     if (g_namespaces.size() == 0) return true; // nothing bound yet
     const Namespace& ns = g_namespaces[process_of(t).ns];
     for (const PathBind& b : ns.binds) {
@@ -428,25 +484,106 @@ bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& o
     return true;
 }
 
+static bool same_text(const kern::String& a, const kern::ByteBuf& b) {
+    return a.size() == b.size() && __builtin_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+// A path of a call, normalized, or where symbolic links have led it. The binds come after that.
+int32_t call_path(Task* t, uint64_t addr, uint64_t len, kern::String& out, uint32_t which) {
+    if (len >= abi::kPathMax) return abi::kErrInval;
+    kern::String raw;
+    const int32_t status = copy_user_path(static_cast<hal::VirtAddr>(addr), static_cast<uint32_t>(len), raw);
+    if (status != abi::kErrOk) return status;
+    if (!resolve_cwd_path(t, raw.c_str(), raw.size(), out)) return abi::kErrNoEnt;
+    const PathLinks& l = t->links;
+    if (l.count != 0 && same_text(out, l.from[which]) && !out.assign(l.to[which].data(), l.to[which].size())) return abi::kErrNoMem;
+    return abi::kErrOk;
+}
+
+bool takes_path(uint8_t op) {
+    using Op = abi::OpCode;
+    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kLink, Op::kFileControl};
+    for (const Op o : kWithPath)
+        if (op == static_cast<uint8_t>(o)) return true;
+    return false;
+}
+
+// Keeps the target of the symbolic link that a server found in the path of a request.
+bool take_link(Task& t, uint8_t op, const abi::Sqe* reply) {
+    if (!takes_path(op) || !reply || reply->aux[0] != abi::kReplyLink || reply->len == 0 || reply->len >= abi::kPathMax ||
+        reply->aux[1] >= abi::kPathMax || reply->aux[2] > 1 || !t.links.target.reserve(reply->len) ||
+        !copy_from_user(t.links.target.data(), static_cast<hal::VirtAddr>(reply->addr), reply->len)) return false;
+    t.links.target.set_size(reply->len);
+    t.links.rest = static_cast<uint32_t>(reply->aux[1]);
+    t.links.which = static_cast<uint32_t>(reply->aux[2]);
+    return true;
+}
+
+// After a reply with kErrLink: call_path() returns the way through that link from now on.
+int32_t follow_link(Task* t, const abi::Sqe& sqe) {
+    static constexpr uint32_t kMaxLinks = 40;
+    PathLinks& l = t->links;
+    const uint32_t which = l.which;
+    if (++l.count > kMaxLinks) return abi::kErrNoEnt;
+    if (l.target.empty() || (which != 0 && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kRename) && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kLink))) return abi::kErrIo;
+    const uint64_t addr = which ? sqe.aux[0] : sqe.addr, len = which ? sqe.aux[1] : sqe.len;
+    kern::String path;
+    const int32_t status = call_path(t, addr, len, path, which);
+    if (status != abi::kErrOk) return status;
+    kern::String asked = path;
+    if (asked.size() != path.size()) return abi::kErrNoMem;
+    if (!apply_binds(t, asked)) return abi::kErrNoEnt;
+
+    // The server saw the end of the path behind the binds. It is that of the path itself unless the link is in the way to the bound place.
+    if (l.rest >= asked.size()) return abi::kErrIo;
+    size_t at = asked.size() - l.rest;
+    while (at > 0 && asked[at - 1] == '/') --at;
+    while (at > 0 && asked[at - 1] != '/') --at;
+    const size_t tail = asked.size() - at;
+    const bool alike = at > 0 && tail < path.size() && path[path.size() - tail - 1] == '/' &&
+                       __builtin_memcmp(path.data() + path.size() - tail, asked.data() + at, tail) == 0;
+    const kern::String& base = alike ? path : asked;
+
+    kern::String next, to;
+    const size_t dir = l.target.data()[0] == '/' ? 0 : base.size() - tail;
+    if (!next.reserve(dir + l.target.size() + 1 + l.rest)) return abi::kErrNoMem;
+    next.append(base.data(), dir);
+    next.append(l.target.data(), l.target.size());
+    next.push_back('/');
+    next.append(base.data() + base.size() - l.rest, l.rest);
+    if (!resolve_cwd_path(t, next.c_str(), next.size(), to)) return abi::kErrNoEnt;
+    if (!same_text(path, l.to[which]) && !l.from[which].assign(path.data(), path.size())) return abi::kErrNoMem;
+    return l.to[which].assign(to.data(), to.size()) ? abi::kErrOk : abi::kErrNoMem;
+}
+
+// A signal handler has calls of its own. The one it interrupts begins again with its first path.
+void restart_links(Task& t) {
+    if (t.pending_ipc_done && (t.links.asking || t.pending_ipc_status == abi::kErrLink)) t.pending_ipc_done = false;
+    if (t.batch_ready && t.batch_results[0] == abi::kErrLink) t.batch_ready = false, t.batch_count = t.batch_done = 0;
+    t.links.release();
+}
+
 // Queues kOpen for sub on a service and blocks the task until its reply (fid or error).
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
-                     bool* should_resched) {
+                     bool* should_resched, const ControllingTty* tty) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (!svc.room()) return wait_service_space(t, svc_idx, abi::OpCode::kOpen, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-    msg.file_offset = sqe.op_flags & ~abi::kOpenCloseOnExec;
-    msg.fid = 0;
+    msg.file_offset = masked_mode(t, sqe.op_flags & ~abi::kOpenCloseOnExec, abi::OpCode::kOpen);
+    if (tty) {
+        msg.fid = tty->fid;
+        msg.file_offset |= static_cast<uint64_t>(tty->generation) << 32;
+    }
     if (!fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(svc_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, svc_idx, msg.op);
+    wake_service_waiters(svc_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -462,184 +599,340 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     return abi::kErrAgain;
 }
 
-int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat) {
-    auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) {
-        if (!stat) return alloc_fd(t, kind, service, sqe.op_flags, fid);
-        if (kind == FdKind::kBootElf) return stat_boot_module(sqe, fid);
-        return put_stat(sqe, {.inode = 0, .kind = kind == FdKind::kVfsDir ? 2u : 4u, .size = 0, .blocks = 0});
-    };
-    if (str_eq(resolved, resolved_len, "/dev/ticks")) {
-        return found(FdKind::kTicks);
+void format_dev_cpu_topo(uint32_t cpu, kern::String& out) {
+    const hal::CpuTopology& tp = g_per_cpu[cpu].topo;
+    if (tp.valid) {
+        out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
+                cpu, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
+    } else {
+        out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", cpu, cpu, cpu);
     }
-    if (str_eq(resolved, resolved_len, "/proc/ps")) {
-        return found(FdKind::kProcPs);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/args")) {
-        return found(FdKind::kProcArgs);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/argv")) {
-        return found(FdKind::kProcArgv);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/env")) {
-        return found(FdKind::kProcEnv);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cwd")) {
-        return found(FdKind::kProcCwd);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
-        return found(FdKind::kProcMeminfo);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/shm")) {
-        return found(FdKind::kProcShm);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/taskstats")) return found(FdKind::kProcTaskStats);
-    if (str_eq(resolved, resolved_len, "/proc/top")) {
-        return found(FdKind::kProcTop);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/mounts")) {
-        return found(FdKind::kProcMounts);
-    }
-    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
-        const char* mname = resolved + 6;
-        const size_t mlen = resolved_len - 6;
-        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
-                return found(FdKind::kBootElf, i);
+}
+
+void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
+    const bool online = g_online_cpus.test(cpu);
+    out.fmt("cpu             : %u\n", cpu);
+    out.fmt("online          : %u\n", online ? 1u : 0u);
+    out.fmt("arch            : %s\n", g_boot->arch_name ? g_boot->arch_name : "unknown");
+    out.fmt("platform        : %s\n", g_boot->platform_name ? g_boot->platform_name : "unknown");
+    out.fmt("cpus            : %u (online=%u)  page_size: %u  acpi: %u  tlb_shootdowns: %u\n",
+            g_boot->cpu_count, g_online_cpu_count, g_boot->page_size,
+            (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? 1u : 0u,
+            g_tlb_shootdowns);
+    if (online) {
+#if defined(__i386__) || defined(__x86_64__)
+        auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
+        };
+        uint32_t max_basic = 0, vb = 0, vc = 0, vd = 0;
+        cpuid(0, 0, max_basic, vb, vc, vd);
+        char vendor[13]{};
+        for (int i = 0; i < 4; ++i) {
+            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+        }
+        out.fmt("vendor_id       : %s\n", vendor);
+
+        uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
+        cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
+        if (max_ext >= 0x80000004u) {
+            char brand[49]{};
+            for (uint32_t l = 0; l < 3; ++l) {
+                uint32_t r[4]{};
+                cpuid(0x80000002u + l, 0, r[0], r[1], r[2], r[3]);
+                for (int w = 0; w < 4; ++w) {
+                    for (int k = 0; k < 4; ++k) {
+                        brand[l * 16 + w * 4 + k] = static_cast<char>((r[w] >> (k * 8)) & 0xFFu);
+                    }
+                }
+            }
+            const char* bp = brand;
+            while (*bp == ' ') ++bp;
+            out.fmt("model name      : %s\n", bp);
+        }
+        uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
+        if (max_basic >= 1u) {
+            cpuid(1, 0, f1a, f1b, f1c, f1d);
+            const uint32_t stepping = f1a & 0xFu;
+            const uint32_t base_mod = (f1a >> 4) & 0xFu;
+            const uint32_t base_fam = (f1a >> 8) & 0xFu;
+            const uint32_t ext_mod  = (f1a >> 16) & 0xFu;
+            const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
+            const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
+            const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
+            out.fmt("cpu family      : %u  model: %u  stepping: %u", fam, mod, stepping);
+            if ((f1d & (1u << 19)) != 0u) out.fmt("  clflush: %uB", ((f1b >> 8) & 0xFFu) * 8u);
+            out.fmt("  apic_id: %u\n", (f1b >> 24) & 0xFFu);
+        }
+        if (max_basic >= 0x1Au) {
+            uint32_t f7a = 0, f7b = 0, f7c = 0, f7d = 0;
+            cpuid(7, 0, f7a, f7b, f7c, f7d);
+            if (f7d & (1u << 15)) { // Hybrid part (Intel P-core / E-core)
+                uint32_t ha = 0, hb = 0, hc = 0, hd = 0;
+                cpuid(0x1Au, 0, ha, hb, hc, hd);
+                const uint32_t ctype = (ha >> 24) & 0xFFu;
+                const char* cname = (ctype == 0x40u) ? "Core (P-core)"
+                                  : (ctype == 0x20u) ? "Atom (E-core)" : "hybrid";
+                out.fmt("core_type       : %s (0x%02x)\n", cname, ctype);
             }
         }
-        return abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus")) {
-        return found(FdKind::kDevBus);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/time")) {
-        return found(FdKind::kDevTime);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/kcons")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        if (!stat) {
-            kern::SpinLockGuard guard(g_klog_lock);
-            const int32_t cur = g_kcons_owner_id;
-            if (cur >= 0 && cur != static_cast<int32_t>(t->pid)) {
-                const Task* o = find_task_by_id(static_cast<uint32_t>(cur));
-                if (o && o->state != TaskState::kExited && o->state != TaskState::kUnused) return abi::kErrExists;
+        if (max_ext >= 0x80000005u) {
+            uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
+            cpuid(0x80000005u, 0, a5, b5, c5, d5);
+            const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
+            const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
+            if (l1d_kb != 0 || l1i_kb != 0) {
+                out.fmt("cache L1        : %u KB data, %u KB inst\n", l1d_kb, l1i_kb);
             }
-            // Everything logged so far went to the hardware directly.
-            g_kcons_cursor = g_klog_seq;
-            __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_kcons_owner_id, static_cast<int32_t>(t->pid), __ATOMIC_RELEASE);
         }
-        return found(FdKind::kDevKcons);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/klog")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        return found(FdKind::kDevKlog);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/rtc")) {
-        return found(FdKind::kDevRtc);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/urandom")) {
-        return found(FdKind::kDevUrandom);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/pci")) {
-        return found(FdKind::kDevPci);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/acpi")) {
-        return found(FdKind::kDevAcpi);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/dt")) {
-        return found(FdKind::kDevDt);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/isa")) {
-        return found(FdKind::kDevIsa);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/null")) {
-        return found(FdKind::kDevNull);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/zero")) {
-        return found(FdKind::kDevZero);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/limits")) {
-        return found(FdKind::kProcLimits);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuidle")) {
-        return found(FdKind::kProcCpuidle);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
-        return found(FdKind::kProcLoadAvg);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/uptime")) {
-        return found(FdKind::kProcUptime);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
-        return found(FdKind::kProcCpuinfo);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/iommu")) {
-        return found(FdKind::kProcIommu);
-    }
-    if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
-        return found(FdKind::kProcCpuTopo);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/rtc")) {
-        return found(FdKind::kProcRtc);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
-        return found(FdKind::kProcCmdline);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/version")) {
-        return found(FdKind::kProcVersion);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/perf")) {
-        return found(FdKind::kProcPerf);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/power")) {
-        return found(FdKind::kDevPower);
-    }
-    // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
-    size_t dir_len = resolved_len;
-    if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
-    if (str_eq(resolved, dir_len, "/"))     return found(FdKind::kVfsDir, 7);
-    if (str_eq(resolved, dir_len, "/proc")) return found(FdKind::kVfsDir, 0);
-    if (str_eq(resolved, dir_len, "/dev"))  return found(FdKind::kVfsDir, 2);
-    if (str_eq(resolved, dir_len, "/net"))  return found(FdKind::kVfsDir, 3);
-    if (str_eq(resolved, dir_len, "/tmp"))  return found(FdKind::kVfsDir, 4);
-    if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
-    if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
-    if (str_eq(resolved, dir_len, "/srv"))  return found(FdKind::kVfsDir, 8);
-    if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
-        // Parse "/proc/<pid>" or "/proc/<pid>/status"
-        size_t p = 6;
-        uint32_t pid = 0;
-        bool any = false;
-        while (p < dir_len && resolved[p] >= '0' && resolved[p] <= '9') {
-            pid = pid * 10u + static_cast<uint32_t>(resolved[p++] - '0');
-            any = true;
-        }
-        if (any && p == dir_len) {
-            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
-            return found(FdKind::kVfsDir, 1);
-        }
-        if (any && str_eq(resolved + p, dir_len - p, "/status")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
+        if (max_ext >= 0x80000006u) {
+            uint32_t a6 = 0, b6 = 0, c6 = 0, d6 = 0;
+            cpuid(0x80000006u, 0, a6, b6, c6, d6);
+            const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
+            const uint32_t l2_line = c6 & 0xFFu;
+            if (l2_kb != 0) {
+                out.fmt("cache L2        : %u KB", l2_kb);
+                if (l2_line != 0) out.fmt(" (line %uB)", l2_line);
+                out += '\n';
             }
-            return found(FdKind::kProcStatus, pid, target->id_round);
         }
-        if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
+        uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
+        if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
+        if (max_basic >= 1u) {
+            out += "flags           :";
+            auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
+            flag(f1d & (1u << 0),  "fpu");
+            flag(f1d & (1u << 1),  "vme");
+            flag(f1d & (1u << 2),  "de");
+            flag(f1d & (1u << 3),  "pse");
+            flag(f1d & (1u << 4),  "tsc");
+            flag(f1d & (1u << 5),  "msr");
+            flag(f1d & (1u << 6),  "pae");
+            flag(f1d & (1u << 7),  "mce");
+            flag(f1d & (1u << 8),  "cx8");
+            flag(f1d & (1u << 9),  "apic");
+            flag(f1d & (1u << 11), "sep");
+            flag(f1d & (1u << 12), "mtrr");
+            flag(f1d & (1u << 13), "pge");
+            flag(f1d & (1u << 14), "mca");
+            flag(f1d & (1u << 15), "cmov");
+            flag(f1d & (1u << 16), "pat");
+            flag(f1d & (1u << 17), "pse36");
+            flag(f1d & (1u << 19), "clflush");
+            flag(f1d & (1u << 22), "acpi");
+            flag(f1d & (1u << 23), "mmx");
+            flag(f1d & (1u << 24), "fxsr");
+            flag(f1d & (1u << 25), "sse");
+            flag(f1d & (1u << 26), "sse2");
+            flag(f1d & (1u << 28), "htt");
+            flag(f1c & (1u << 0),  "sse3");
+            flag(f1c & (1u << 1),  "pclmulqdq");
+            flag(f1c & (1u << 9),  "ssse3");
+            flag(f1c & (1u << 12), "fma");
+            flag(f1c & (1u << 13), "cx16");
+            flag(f1c & (1u << 19), "sse4_1");
+            flag(f1c & (1u << 20), "sse4_2");
+            flag(f1c & (1u << 21), "x2apic");
+            flag(f1c & (1u << 22), "movbe");
+            flag(f1c & (1u << 23), "popcnt");
+            flag(f1c & (1u << 25), "aes");
+            flag(f1c & (1u << 26), "xsave");
+            flag(f1c & (1u << 28), "avx");
+            flag(f1c & (1u << 29), "f16c");
+            flag(f1c & (1u << 30), "rdrand");
+            flag(f1c & (1u << 31), "hypervisor");
+            flag(e1d & (1u << 11), "syscall");
+            flag(e1d & (1u << 20), "nx");
+            flag(e1d & (1u << 22), "mmxext");
+            flag(e1d & (1u << 26), "pdpe1gb");
+            flag(e1d & (1u << 27), "rdtscp");
+            flag(e1d & (1u << 29), "lm");
+            flag(e1d & (1u << 30), "3dnowext");
+            flag(e1d & (1u << 31), "3dnow");
+            flag(e1c & (1u << 0),  "lahf_lm");
+            flag(e1c & (1u << 2),  "svm");
+            flag(e1c & (1u << 5),  "lzcnt");
+            flag(e1c & (1u << 6),  "sse4a");
+            out += '\n';
+        }
+#elif defined(__aarch64__)
+        uint64_t midr = 0, mpidr = 0, isar0 = 0, pfr0 = 0;
+        asm volatile("mrs %0, midr_el1" : "=r"(midr));
+        asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+        asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        asm volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+        const uint32_t impl = static_cast<uint32_t>((midr >> 24) & 0xFFu);
+        const uint32_t var  = static_cast<uint32_t>((midr >> 20) & 0xFu);
+        const uint32_t part = static_cast<uint32_t>((midr >> 4) & 0xFFFu);
+        const uint32_t rev  = static_cast<uint32_t>(midr & 0xFu);
+        const char* vendor = (impl == 0x41u) ? "ARM" : (impl == 0x42u) ? "Broadcom"
+                           : (impl == 0x43u) ? "Cavium" : (impl == 0x4Eu) ? "NVIDIA"
+                           : (impl == 0x50u) ? "Ampere" : (impl == 0x51u) ? "Qualcomm"
+                           : (impl == 0x61u) ? "Apple" : "unknown";
+        const char* model = "unknown";
+        const char* ctype = nullptr;
+        if (impl == 0x41u) {
+            switch (part) {
+            case 0xD03u: model = "Cortex-A53";  ctype = "LITTLE"; break;
+            case 0xD04u: model = "Cortex-A35";  ctype = "LITTLE"; break;
+            case 0xD05u: model = "Cortex-A55";  ctype = "LITTLE"; break;
+            case 0xD07u: model = "Cortex-A57";  ctype = "big";    break;
+            case 0xD08u: model = "Cortex-A72";  ctype = "big";    break;
+            case 0xD09u: model = "Cortex-A73";  ctype = "big";    break;
+            case 0xD0Au: model = "Cortex-A75";  ctype = "big";    break;
+            case 0xD0Bu: model = "Cortex-A76";  ctype = "big";    break;
+            case 0xD0Cu: model = "Neoverse-N1"; ctype = "big";    break;
+            case 0xD0Du: model = "Cortex-A77";  ctype = "big";    break;
+            case 0xD40u: model = "Neoverse-V1"; ctype = "big";    break;
+            case 0xD41u: model = "Cortex-A78";  ctype = "big";    break;
+            case 0xD44u: model = "Cortex-X1";   ctype = "big";    break;
+            case 0xD46u: model = "Cortex-A510"; ctype = "LITTLE"; break;
+            case 0xD47u: model = "Cortex-A710"; ctype = "big";    break;
+            case 0xD48u: model = "Cortex-X2";   ctype = "big";    break;
+            default: break;
             }
-            return found(FdKind::kProcFds, pid);
+        }
+        out.fmt("vendor_id       : %s (0x%02x)\n", vendor, impl);
+        out.fmt("model name      : %s (part=0x%03x r%up%u)\n", model, part, var, rev);
+        if (ctype) out.fmt("core_type       : %s\n", ctype);
+        out.fmt("midr            : 0x%08x  mpidr: 0x%llx\n",
+                static_cast<uint32_t>(midr), static_cast<unsigned long long>(mpidr));
+        out += "flags           :";
+        auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
+        flag(((pfr0 >> 16) & 0xFu) != 0xFu, "fp");
+        flag(((pfr0 >> 20) & 0xFu) != 0xFu, "asimd");
+        flag(((pfr0 >> 32) & 0xFu) >= 1u,   "sve");
+        flag(((isar0 >> 4) & 0xFu) >= 1u,   "aes");
+        flag(((isar0 >> 4) & 0xFu) >= 2u,   "pmull");
+        flag(((isar0 >> 8) & 0xFu) >= 1u,   "sha1");
+        flag(((isar0 >> 12) & 0xFu) >= 1u,  "sha2");
+        flag(((isar0 >> 16) & 0xFu) >= 1u,  "crc32");
+        flag(((isar0 >> 20) & 0xFu) >= 2u,  "atomics");
+        out += '\n';
+#elif defined(__arm__)
+        uint32_t midr = 0, mpidr = 0;
+        asm volatile("mrc p15, 0, %0, c0, c0, 0" : "=r"(midr));
+        asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
+        const uint32_t impl = (midr >> 24) & 0xFFu;
+        const uint32_t var  = (midr >> 20) & 0xFu;
+        const uint32_t part = (midr >> 4) & 0xFFFu;
+        const uint32_t rev  = midr & 0xFu;
+        const char* model = (part == 0xB76u) ? "ARM1176" : (part == 0xC07u) ? "Cortex-A7"
+                          : (part == 0xC09u) ? "Cortex-A9" : (part == 0xC0Fu) ? "Cortex-A15"
+                          : (part == 0xD03u) ? "Cortex-A53" : "unknown";
+        const char* ctype = (part == 0xC07u || part == 0xD03u) ? "LITTLE"
+                          : (part == 0xC0Fu) ? "big" : nullptr;
+        out.fmt("vendor_id       : %s (0x%02x)\n", impl == 0x41u ? "ARM" : "unknown", impl);
+        out.fmt("model name      : %s (part=0x%03x r%up%u)\n", model, part, var, rev);
+        if (ctype) out.fmt("core_type       : %s\n", ctype);
+        out.fmt("midr            : 0x%08x  mpidr: 0x%08x\n", midr, mpidr);
+#endif
+    }
+    if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
+        g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
+        out += "hardware        :";
+        if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
+        if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
+        if (g_boot->acpi_ecam_base != 0)   out.fmt(" ecam=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ecam_base));
+        if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
+        out += '\n';
+    }
+    out.fmt("stats           : ticks=%u switches=%u syscalls=%u ipi=%u tlb=%u\n",
+            g_per_cpu[cpu].ticks, g_per_cpu[cpu].switches, g_per_cpu[cpu].syscalls,
+            g_per_cpu[cpu].ipi_count, g_per_cpu[cpu].tlb_flushes);
+}
+
+// "/dev/dt<path>" of the boot device tree node whose FDT_BEGIN_NODE is at node - 1
+static void format_dt_path(uint32_t node, kern::String& out) {
+    hal::fdt::FdtView fdt;
+    if (!node || !open_boot_fdt(fdt)) return;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (n.offset + 1u != node) return;
+        const size_t len = n.path(nullptr, 0);
+        out.append("/dev/dt", 7);
+        const size_t at = out.size();
+        for (size_t i = 0; i < len; ++i) out.push_back('/');
+        if (out.size() == at + len) n.path_chars([&](size_t i, char c) { out.data()[at + i] = c; }, len);
+        out.push_back('\n');
+    });
+}
+
+void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out) {
+    if (bus == 1 && idx < g_pci_devs.size()) {
+        const PciDevice& d = g_pci_devs[idx];
+        if (aid == 1) out.fmt("0x%04x\n", d.vendor);
+        else if (aid == 2) out.fmt("0x%04x\n", d.device);
+        else if (aid == 3) out.fmt("0x%02x\n", d.cls);
+        else if (aid == 4) out.fmt("0x%02x\n", d.sub);
+        else if (aid == 5) out.fmt("%u\n", d.irq);
+        else if (aid == 6) out.fmt("%u\n", (d.cmd & (abi::kPciCmdIoSpace | abi::kPciCmdMemSpace)) ? 1u : 0u);
+        else if (aid == 7) out.fmt("%u\n", (d.cmd & abi::kPciCmdBusMaster) ? 1u : 0u);
+        else if (aid == 8) out.fmt("%s\n", d.driver[0] ? d.driver : "none");
+        else if (aid == 9) out.fmt("%s\n", abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
+        else if (aid == 10) {
+            for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+                if (d.bars[b].size == 0) continue;
+                out.fmt("bar%u=0x%llx size=%llu flags=%s%s\n", b,
+                        static_cast<unsigned long long>(d.bars[b].addr),
+                        static_cast<unsigned long long>(d.bars[b].size),
+                        (d.bars[b].flags & abi::kPciBarIo) ? "io" :
+                            ((d.bars[b].flags & abi::kPciBarMem64) ? "mem64" : "mem32"),
+                        (d.bars[b].flags & abi::kPciBarPrefetch) ? ",pref" : "");
+            }
+        }
+    } else if (bus == 2 && idx < g_isa_dev_count) {
+        const auto& d = g_isa_devs[idx];
+        if (aid == 1) out.fmt("%s\n", d.pnp_id[0] ? d.pnp_id : "none");
+        else if (aid == 2) out.fmt("%s\n", d.name[0] ? d.name : abi::isa_pnp_device_name(d.pnp_id));
+        else if (aid == 3) out.fmt("%u\n", static_cast<unsigned>(d.csn));
+        else if (aid == 4) out.fmt("0x%x/%u\n", static_cast<unsigned>(d.io_base), static_cast<unsigned>(d.io_len));
+        else if (aid == 5) out.fmt("0x%x/0x%x\n", static_cast<unsigned>(d.mem_base), static_cast<unsigned>(d.mem_len));
+        else if (aid == 6) out.fmt("%u\n", static_cast<unsigned>(d.irq));
+        else if (aid == 7) out.fmt("%u\n", static_cast<unsigned>(d.dma));
+    } else if (bus == 3 && idx < g_dt_bus_devs.size()) {
+        const DtBusDev& d = g_dt_bus_devs[idx];
+        if (aid == 1) out.fmt("%s\n", d.compat);
+        else if (aid == 2) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_addr));
+        else if (aid == 3) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_size));
+        else if (aid == 4) out.fmt("%u\n", d.irq);
+        else if (aid == 5) format_dt_path(d.dt_node, out);
+    } else if (bus == 4 && idx < g_boot->cpu_count) {
+        if (aid == 1) out.fmt("%s\n", g_boot->arch_name);
+        else if (aid == 2) out.fmt("%s\n", g_boot->platform_name);
+        else if (aid == 3) {
+#if defined(__i386__) || defined(__x86_64__)
+            uint32_t a = 0, vb = 0, vc = 0, vd = 0;
+            asm volatile("cpuid" : "=a"(a), "=b"(vb), "=c"(vc), "=d"(vd) : "a"(0u), "c"(0u));
+            char vendor[13]{};
+            for (int i = 0; i < 4; ++i) {
+                vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+                vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+                vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+            }
+            out.fmt("%s\n", vendor);
+#elif defined(__aarch64__)
+            uint64_t midr = 0;
+            asm volatile("mrs %0, midr_el1" : "=r"(midr));
+            const uint32_t impl = static_cast<uint32_t>((midr >> 24) & 0xFFu);
+            out.fmt("%s\n", impl == 0x41u ? "ARM" : impl == 0x61u ? "Apple" : g_boot->arch_name);
+#else
+            out.fmt("%s\n", g_boot->arch_name);
+#endif
+        } else if (aid == 4) {
+            out.fmt("%u\n", g_online_cpus.test(idx) ? 1u : 0u);
+        } else if (aid == 5) {
+            format_dev_cpu_info(idx, out);
+        } else if (aid == 6) {
+            format_dev_cpu_topo(idx, out);
         }
     }
-    if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
-        return found(FdKind::kRemote);
-    }
-    return abi::kErrNoEnt;
+}
+
+bool open_boot_fdt(hal::fdt::FdtView& fdt) {
+    if (!g_boot || g_boot->platform_blob == 0 || g_dt_node_count == 0) return false;
+    return hal::fdt::FdtView::parse(
+        g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt);
 }
 
 int32_t prefix_service(const char* resolved, size_t resolved_len) {
@@ -657,81 +950,206 @@ int32_t prefix_service(const char* resolved, size_t resolved_len) {
     return best_svc;
 }
 
+int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out) {
+    if (fd > UINT32_MAX || !process.fds.open(static_cast<uint32_t>(fd))) return abi::kErrBadFd;
+    const FdEntry& entry = process.fds[static_cast<uint32_t>(fd)];
+    const ServiceEndpoint* svc = service_of(entry);
+    if (!svc || !svc->terminal || ((svc->is_prefix || svc->open_notify) && !entry.tty_generation))
+        return abi::kErrNotTty;
+    constexpr uint32_t rw = abi::kOpenRead | abi::kOpenWrite;
+    if ((entry.flags & rw) != rw) return abi::kErrPerm;
+    out = {entry.service_idx, entry.epoch, entry.server_fid, entry.tty_generation};
+    return abi::kErrOk;
+}
+
+bool in_group(Task& t, uint32_t gid) {
+    const kern::ByteBuf& groups = process_of(&t).groups;
+    if (t.gid == gid) return true;
+    for (size_t i = 0; i + sizeof(uint16_t) <= groups.size(); i += sizeof(uint16_t)) {
+        uint16_t g;
+        __builtin_memcpy(&g, groups.data() + i, sizeof(g));
+        if (g == gid) return true;
+    }
+    return false;
+}
+
+// The supplementary groups in uint16_t[len] at addr
+static int32_t set_groups(kern::ByteBuf& groups, const abi::Sqe& sqe) {
+    if (sqe.len > 0x10000u) return abi::kErrInval;
+    const size_t bytes = static_cast<size_t>(sqe.len) * sizeof(uint16_t);
+    kern::ByteBuf next{};
+    ByteBufGuard guard{next};
+    if (bytes != 0) {
+        if (!next.reserve(bytes)) return abi::kErrNoMem;
+        next.set_size(bytes);
+        if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), bytes)) return abi::kErrInval;
+    }
+    groups.release();
+    return groups.assign(next) ? abi::kErrOk : abi::kErrNoMem;
+}
+
+int32_t handle_groups(Task* t, const abi::Sqe& sqe) {
+    kern::ByteBuf& groups = process_of(t).groups;
+    const size_t bytes = static_cast<size_t>(sqe.len) * sizeof(uint16_t);
+    if (sqe.op_flags == abi::kGroupsTest) {
+        Task* const who = find_task_by_id(sqe.handle);
+        return who ? in_group(*who, sqe.len) : 0;
+    }
+    if (sqe.op_flags == abi::kGroupsGet) {
+        if (sqe.len != 0 && (bytes < groups.size() || (!groups.empty() &&
+            !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), groups.data(), groups.size())))) return abi::kErrInval;
+        return static_cast<int32_t>(groups.size() / sizeof(uint16_t));
+    }
+    if (sqe.op_flags != abi::kGroupsSet) return abi::kErrInval;
+    if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    return set_groups(groups, sqe);
+}
+
+int32_t handle_set_uid(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle == 0xFFFFFFFFu) return static_cast<int32_t>((static_cast<uint32_t>(t->gid) << 16) | t->uid);
+    if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (sqe.handle > 0xFFFFu || sqe.op_flags > 0xFFFFu) return abi::kErrInval;
+    constexpr uint32_t kUserCaps = kCapSpawn | kCapBind;
+    Task* who = &process_of(t);
+    uint32_t more = 0;
+    if (sqe.aux[0] != 0) {
+        Task* const client = waiting_client(static_cast<uint32_t>(sqe.aux[0]), static_cast<uint32_t>(process_idx()));
+        if (!client) return abi::kErrNoEnt;
+        who = &process_of(client);
+        if (who->debug != 0) return abi::kErrBusy; // its debugger would get the rights, too
+        if (const int32_t rc = set_groups(who->groups, sqe); rc != abi::kErrOk) return rc;
+        if (sqe.handle == 0) more = t->caps & (kCapSuper | abi::kCapHwCtl | kUserCaps);
+    }
+    const auto set_ids = [&](Task& th) {
+        th.uid = static_cast<uint16_t>(sqe.handle);
+        th.gid = static_cast<uint16_t>(sqe.op_flags);
+        th.caps = th.uid != 0 ? th.caps & kUserCaps : th.caps | more;
+    };
+    set_ids(*who);
+    for_threads(*who, set_ids);
+    return abi::kErrOk;
+}
+
+uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op) {
+    if ((flags & abi::kCreateMode) == 0) {
+        if (op == abi::OpCode::kOpen && (flags & abi::kOpenCreate) == 0) return flags;
+        flags |= abi::kCreateMode | (op == abi::OpCode::kMkdir ? 0777u : 0666u) << abi::kCreateModeShift;
+    }
+    return flags & ~(static_cast<uint32_t>(process_of(t).umask) << abi::kCreateModeShift);
+}
+
+bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags) {
+    if (t.uid == 0 || (t.caps & kCapSuper) != 0) return true;
+    const uint32_t bits = t.uid == svc.uid ? svc.mode >> 6 : in_group(t, svc.gid) ? svc.mode >> 3 : svc.mode;
+    if ((flags & (abi::kOpenRead | abi::kOpenWrite)) == 0) flags |= abi::kOpenRead; // it could still be mapped or controlled
+    return ((flags & abi::kOpenRead) == 0 || (bits & 4u) != 0) && ((flags & abi::kOpenWrite) == 0 || (bits & 2u) != 0);
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
-        const int32_t fd = t->pending_ipc_status < 0 ? t->pending_ipc_status
+        const bool link = t->pending_ipc_status == abi::kErrLink;
+        const int32_t fd = link ? follow_link(t, sqe) : t->pending_ipc_status < 0 ? t->pending_ipc_status
                          : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
                                     static_cast<uint32_t>(t->pending_ipc_status), t->pending_open_epoch);
         if (fd < 0) give_up_open(*t);
+        else if (!link) process_of(t).fds[fd].tty_generation = t->pending_tty_generation;
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        return fd;
-    }
-    kern::String raw_path;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
-    if (cerr != abi::kErrOk) {
-        return cerr;
+        if (!link || fd < 0) return fd;
     }
     kern::String norm_path;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_path)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, norm_path);
+    if (cerr != abi::kErrOk) return cerr;
+    if (!apply_binds(t, norm_path)) return abi::kErrNoEnt;
     const char* resolved = norm_path.c_str();
     const size_t resolved_len = norm_path.size();
 
-    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /tmp/note).
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && !g_services[i].is_prefix &&
-            str_eq(resolved, resolved_len, g_services[i].path.data())) {
-            if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
-            if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
-            return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags, 0, g_services[i].epoch);
-        }
+    // Resolve after namespace translation, before the console alias. A new
+    // open has independent status flags even when all three streams are pipes.
+    if (str_eq(resolved, resolved_len, "/dev/tty")) {
+        const ControllingTty& tty = process_of(t).ctty;
+        if (!tty.epoch || tty.service >= g_services.size()) return abi::kErrNoXio;
+        const ServiceEndpoint& svc = g_services[tty.service];
+        if (!svc.active || !svc.terminal || svc.epoch != tty.epoch) return abi::kErrNoXio;
+        if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
+        if (tty.generation) return forward_open(t, tty.service, ".", 1, sqe, should_resched, &tty);
+        return alloc_fd(t, FdKind::kService, tty.service, sqe.op_flags, 0, tty.epoch);
     }
 
-    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname).
+    // 1. Files that servers registered (e.g., /dev/cons).
+    if (const int32_t i = exact_service(resolved, resolved_len); i >= 0) {
+        const auto idx = static_cast<uint32_t>(i);
+        if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
+        if (!may_open_service(*t, g_services[idx], sqe.op_flags)) return abi::kErrPerm;
+        if (g_services[idx].open_notify) return forward_open(t, idx, ".", 1, sqe, should_resched);
+        return alloc_fd(t, FdKind::kService, idx, sqe.op_flags, 0, g_services[idx].epoch);
+    }
+
+    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname, / -> /etc/motd).
     const int32_t best_svc = prefix_service(resolved, resolved_len);
     if (best_svc >= 0) {
         const size_t best_len = g_services[best_svc].path.size();
-        const bool is_root = (resolved_len == best_len);
-        const char* sub = is_root ? "." : (resolved + best_len + 1);
-        const size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
+        if (best_len == 1u && is_kernel_mount_path(resolved, resolved_len)) {
+            return open_kernel_path(t, sqe, resolved, resolved_len);
+        }
+        if (!may_open_service(*t, g_services[best_svc], sqe.op_flags)) return abi::kErrPerm;
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        prefix_subpath(resolved, resolved_len, best_len, sub, sub_len);
         return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
     }
 
-    return builtin_path(t, sqe, resolved, resolved_len, false);
+    return open_kernel_path(t, sqe, resolved, resolved_len);
 }
 
-int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
+static bool put_mtime(const abi::Sqe& sqe, const abi::ClockTime& mtime) {
+    return !(sqe.op_flags & abi::kStatMtime) ||
+           (sqe.aux[1] && copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &mtime, sizeof(mtime)));
+}
+
+static int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
     const auto to = static_cast<hal::VirtAddr>(sqe.aux[0]);
     return to == 0 || copy_to_user(to, &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
 }
 
-int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i) {
-    const auto size = static_cast<uint32_t>(g_boot->modules[i].size);
-    return put_stat(sqe, {.inode = i + 1u, .kind = 1, .size = size, .blocks = size / 512u + (size % 512u != 0)});
+int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
+    if (!put_mtime(sqe, {g_boot_epoch, 0, 0})) return abi::kErrPerm;
+    return put_stat(sqe, info);
 }
 
 // Asks a server about a path below it, or about its open file fid; the call waits for the reply.
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,
-                     bool* should_resched) {
+                     bool* should_resched, uint32_t payload) {
     ServiceEndpoint& svc = g_services[svc_idx];
+    if (op == abi::OpCode::kFileControl) {
+        if (!svc.file_control || svc.remote_cpu) return abi::kErrNotImpl;
+        if (!validate_shm_range(payload, 0, 4096)) return abi::kErrInval;
+    }
     if (!svc.room()) return wait_service_space(t, svc_idx, op, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
-    msg.file_offset = op_flags;
+    stamp_client(msg, t);
+    msg.file_offset = op == abi::OpCode::kStat ? op_flags & abi::kStatNoFollow
+                    : op == abi::OpCode::kMkdir ? masked_mode(t, op_flags, op) : op_flags;
+    if (op == abi::OpCode::kFileControl) {
+        shm_grant(svc.owner_task_idx, payload);
+        msg.file_offset |= static_cast<uint64_t>(payload) << 32;
+        t->pending_ipc_svc = svc_idx;
+    }
     msg.op = static_cast<uint32_t>(op);
     msg.fid = fid;
-    if (fid == 0 && !fill_ipc_path(t, svc, msg, sub, sub_len)) {
+    if (op == abi::OpCode::kMap) {
+        msg.file_offset |= static_cast<uint64_t>(g_boot->page_size) << 32;
+        msg.len = payload;
+    }
+    if (fid == 0 && op != abi::OpCode::kAdvise && !fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(svc_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, svc_idx, msg.op);
+    wake_service_waiters(svc_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -747,45 +1165,64 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
-    if (fd.kind == FdKind::kVfsDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
-    if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
+    if (const int32_t st = kernel_fd_op(t, sqe, abi::OpCode::kStat, fd); st != abi::kErrNotImpl) return st;
     const ServiceEndpoint* svc = service_of(fd);
-    if (!svc || fd.server_fid == 0 || !svc->files) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
+    if (!svc || fd.server_fid == 0 || !svc->files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
     return send_meta_op(t, fd.service_idx, abi::OpCode::kStat, 0, nullptr, 0, fd.server_fid, should_resched);
 }
+
+// A server of devices that knows no attributes but kStat
+static bool serves_devices(const ServiceEndpoint& svc) { return svc.is_prefix && !svc.files && !svc.file_control && svc.remote_cpu == 0; }
 
 int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(op)) {
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        const int32_t st = t->pending_ipc_status;
+        const int32_t st = t->pending_ipc_status == abi::kErrLink ? follow_link(t, sqe) : t->pending_ipc_status;
+        if (t->pending_ipc_status == abi::kErrLink && st == abi::kErrOk) return handle_prefix_meta_op(t, sqe, op, should_resched);
+        if (op == abi::OpCode::kFileControl && serves_devices(g_services[t->pending_ipc_svc])) {
+            kern::String path;
+            const int32_t status = call_path(t, sqe.addr, sqe.len, path);
+            if (status != abi::kErrOk) return status;
+            return device_server_reply(t, sqe, t->pending_ipc_svc, st, path.c_str(), path.size());
+        }
+        if (op == abi::OpCode::kFileControl && st == 0 &&
+            sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
+            return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
         if (op == abi::OpCode::kStat && st >= 0) {
+            if (!put_mtime(sqe, t->pending_mtime)) return abi::kErrPerm;
             const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
-            return put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
+            const int32_t rc = put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
+            if (rc == 0 && (sqe.op_flags & abi::kStatMode) && (t->pending_stat_mode & abi::kStatModeValid))
+                return t->pending_stat_mode;
+            return rc;
         }
         return st;
     }
+    if (op == abi::OpCode::kFileControl && sqe.addr == 0) {
+        if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+        const FdEntry& fd = process_of(t).fds[sqe.handle];
+        const ServiceEndpoint* const svc = service_of(fd);
+        // a block device stores what its server still holds
+        const bool sync_block = svc && fd.server_fid && svc->block && svc->file_control &&
+                                sqe.op_flags == static_cast<uint32_t>(abi::FileControl::kSync);
+        if (!sync_block && (!svc || !fd.server_fid || !svc->is_prefix)) return kernel_fd_op(t, sqe, op, fd);
+        return send_meta_op(t, fd.service_idx, op, sqe.op_flags, nullptr, 0, fd.server_fid, should_resched,
+                            static_cast<uint32_t>(sqe.aux[0]));
+    }
     if (op == abi::OpCode::kStat && sqe.addr == 0) return stat_open_file(t, sqe, should_resched);
-    kern::String raw_path;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
-    if (cerr != abi::kErrOk) {
-        return cerr;
-    }
     kern::String path_str;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), path_str)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, path_str);
+    if (cerr != abi::kErrOk) return cerr;
+    if (!apply_binds(t, path_str)) return abi::kErrNoEnt;
     const char* path = path_str.c_str();
     const size_t plen = path_str.size();
-    if (op == abi::OpCode::kStat) {
-        for (size_t i = 0; i < g_services.size(); ++i) {
-            const ServiceEndpoint& svc = g_services[i];
-            if (svc.active && !svc.is_prefix && str_eq(path, plen, svc.path.data()))
-                return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
-        }
+    if (const int32_t svc = exact_service(path, plen); svc >= 0) return kernel_path_op(t, sqe, op, path, plen, svc);
+    int32_t best_svc = prefix_service(path, plen);
+    if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(path, plen)) {
+        best_svc = -1;
     }
-    const int32_t best_svc = prefix_service(path, plen);
     if (op == abi::OpCode::kStat && (sqe.op_flags & abi::kStatMount) != 0) {
         if (best_svc < 0 || !g_services[best_svc].fs_space) return abi::kErrNotImpl;
         const auto& mount = g_services[best_svc].path;
@@ -793,76 +1230,103 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
         return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
     }
-    if (best_svc < 0)
-        return op == abi::OpCode::kStat ? builtin_path(t, sqe, path, plen, true) : abi::kErrNoEnt;
+    if (best_svc < 0) return kernel_path_op(t, sqe, op, path, plen, -1);
     const ServiceEndpoint& svc = g_services[best_svc];
     const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
-    if (op == abi::OpCode::kStat && is_root && !svc.files) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
-    return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, is_root ? "." : path + best_len + 1,
-                        is_root ? 1u : plen - best_len - 1, 0, should_resched);
+    if (op == abi::OpCode::kStat && is_root && !svc.files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+    const char* sub = nullptr;
+    size_t sub_len = 0u;
+    prefix_subpath(path, plen, best_len, sub, sub_len);
+    if (op == abi::OpCode::kFileControl && serves_devices(svc)) {
+        if (is_root) return device_server_reply(t, sqe, static_cast<uint32_t>(best_svc), 2 << 28, path, plen);
+        const int32_t status = send_meta_op(t, static_cast<uint32_t>(best_svc), abi::OpCode::kStat, 0, sub, sub_len, 0, should_resched);
+        if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t->pending_ipc_op = static_cast<uint8_t>(op);
+            t->pending_ipc_svc = static_cast<uint32_t>(best_svc);
+        }
+        return status;
+    }
+    return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, sub, sub_len,
+                        0, should_resched, static_cast<uint32_t>(sqe.aux[0]));
 }
 
 int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return handle_prefix_meta_op(t, sqe, abi::OpCode::kUnlink, should_resched);
 }
 
+// kRename and kLink
 int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kRename)) {
+    if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        return t->pending_ipc_status;
+        const int32_t st = t->pending_ipc_status;
+        PathLinks& l = t->links;
+        const bool asking = l.asking, target = asking && l.asked == 3;
+        l.asking = false;
+        if (st == abi::kErrLink) {
+            if (asking) l.which = target, l.asked &= ~(1u << l.which);
+            const int32_t status = follow_link(t, sqe);
+            if (status != abi::kErrOk) return status;
+        } else if (!asking || (st < 0 && st != abi::kErrNotImpl && !(target && st == abi::kErrNoEnt))) {
+            return st;
+        }
     }
-    if (sqe.aux[1] == 0 || sqe.aux[1] >= abi::kPathMax) {
-        return abi::kErrInval;
-    }
-    kern::String raw_src, raw_dst;
-    const int32_t err_s = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_src);
-    if (err_s != abi::kErrOk) return err_s;
-    const int32_t err_d = copy_user_path(static_cast<hal::VirtAddr>(sqe.aux[0]),
-                                         static_cast<uint32_t>(sqe.aux[1]), raw_dst);
-    if (err_d != abi::kErrOk) return err_d;
     kern::String src_str, dst_str;
-    if (!resolve_task_path(t, raw_src.c_str(), raw_src.size(), src_str) ||
-        !resolve_task_path(t, raw_dst.c_str(), raw_dst.size(), dst_str)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t err_s = call_path(t, sqe.addr, sqe.len, src_str);
+    if (err_s != abi::kErrOk) return err_s;
+    const int32_t err_d = call_path(t, sqe.aux[0], sqe.aux[1], dst_str, 1);
+    if (err_d != abi::kErrOk) return err_d;
+    if (!apply_binds(t, src_str) || !apply_binds(t, dst_str)) return abi::kErrNoEnt;
     const char* src = src_str.c_str();
     const size_t slen = src_str.size();
     const char* dst = dst_str.c_str();
     const size_t dlen = dst_str.size();
 
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix && g_services[i].path.size() > best_len &&
-            prefix_matches(src, slen, g_services[i].path.data(), g_services[i].path.size()) &&
-            prefix_matches(dst, dlen, g_services[i].path.data(), g_services[i].path.size())) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
+    const int32_t best_svc = prefix_service(src, slen), dst_svc = prefix_service(dst, dlen);
+    const bool kernel_src = exact_service(src, slen) >= 0 || best_svc < 0 || (g_services[best_svc].path.size() == 1u && is_kernel_mount_path(src, slen));
+    if (kernel_src) return kernel_path_op(t, sqe, abi::OpCode::kUnlink, src, slen, exact_service(src, slen));
+    if (dst_svc < 0) return abi::kErrPerm;
+    const size_t best_len = g_services[best_svc].path.size();
+    if (slen == best_len || dlen == g_services[dst_svc].path.size()) return abi::kErrBusy; // a mount point
+    if (best_svc != dst_svc) {
+        // Symbolic links may still lead to the same file system.
+        PathLinks& l = t->links;
+        if (l.asked == 3) return abi::kErrXDev;
+        const bool first = (l.asked & 1u) == 0;
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        if (first) prefix_subpath(src, slen, best_len, sub, sub_len);
+        else prefix_subpath(dst, dlen, g_services[dst_svc].path.size(), sub, sub_len);
+        const int32_t status = send_meta_op(t, static_cast<uint32_t>(first ? best_svc : dst_svc), abi::OpCode::kStat, abi::kStatNoFollow,
+                                            sub, sub_len, 0, should_resched);
+        if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t->pending_ipc_op = sqe.opcode;
+            if (t->blocked_space_svc1 == 0) l.asking = true, l.asked |= first ? 1u : 2u;
         }
+        return status;
     }
-    if (best_svc < 0) return abi::kErrNoEnt;
+    if (best_len == 1u && (is_kernel_mount_path(src, slen) || is_kernel_mount_path(dst, dlen))) return abi::kErrPerm;
     ServiceEndpoint& svc = g_services[best_svc];
-    if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kRename, should_resched);
-    const char* ssub = src + best_len + 1;
-    const size_t sslen = slen - best_len - 1;
-    const char* dsub = dst + best_len + 1;
-    const size_t dslen = dlen - best_len - 1;
+    if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), static_cast<abi::OpCode>(sqe.opcode), should_resched);
+    const char* ssub = nullptr;
+    const char* dsub = nullptr;
+    size_t sslen = 0u, dslen = 0u;
+    prefix_subpath(src, slen, best_len, ssub, sslen);
+    prefix_subpath(dst, dlen, best_len, dsub, dslen);
 
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kRename);
+    stamp_client(msg, t);
+    msg.op = sqe.opcode;
     if (!fill_ipc_rename_paths(t, svc, msg, ssub, sslen, dsub, dslen)) {
         return abi::kErrNoMem;
     }
     ++svc.tail;
-    wake_service_waiters(static_cast<uint32_t>(best_svc));
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, static_cast<uint32_t>(best_svc), msg.op);
+    wake_service_waiters(static_cast<uint32_t>(best_svc), submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -870,7 +1334,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
-    t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
+    t->pending_ipc_op = sqe.opcode;
     *should_resched = true;
     return abi::kErrAgain;
 }
@@ -878,22 +1342,20 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 ShmObject* shm_obj_locked(uint32_t shm_id) {
     if (shm_id == 0 || shm_id > g_shm.size()) return nullptr;
     ShmObject& o = g_shm[shm_id - 1u];
-    return o.pa0 != 0 ? &o : nullptr;
+    return o.npages != 0 ? &o : nullptr;
 }
 
 size_t dma_kept_pages(const DmaKeep& k) {
     size_t n = k.pages.size();
     kern::SpinLockGuard sg(g_shm_lock);
     for (const kern::ShmRef& r : k.shms)
-        if (const ShmObject* o = shm_obj_locked(r.id)) n += o->npages;
+        if (const ShmObject* o = shm_obj_locked(r.id)) n += o->resident();
     return n;
 }
 
 void log_dma_kept(const PciDevice& d, const DmaKeep& k, const char* what) {
-    kern::String out;
-    out.fmt("[kern] pci %02x:%02x.%u %s %llu KiB of driver #%u\n", d.bus, d.slot, d.func, what,
-            static_cast<unsigned long long>(dma_kept_pages(k)) * (g_boot->page_size / 1024u), k.pid);
-    kwrite(out.c_str());
+    kwrite("[kern] pci %02x:%02x.%u %s %llu KiB of driver #%u\n", d.bus, d.slot, d.func, what,
+           static_cast<unsigned long long>(dma_kept_pages(k)) * (g_boot->page_size / 1024u), k.pid);
 }
 
 // The device does no DMA any more.
@@ -944,9 +1406,13 @@ bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
 }
 
 hal::PhysAddr shm_page_pa(uint32_t shm_id, size_t page) {
-    kern::SpinLockGuard sg(g_shm_lock);
-    const ShmObject* o = shm_obj_locked(shm_id);
-    return (o && page < o->npages) ? o->page(page) : 0;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        if (!o || page >= o->npages) return 0;
+        if (o->page(page) != 0 || !o->lazy) return o->page(page);
+    }
+    return shm_fill(shm_id, page);
 }
 
 // User VA of SHM object sid in t's address space, or 0 when it is not mapped there.
@@ -964,6 +1430,11 @@ void shm_grant(uint32_t task_slot, uint32_t shm_id) {
     kern::SpinLockGuard sg(g_shm_lock);
     ShmObject* o = shm_obj_locked(shm_id);
     if (o) (void)o->allowed.add(task_slot); // out of memory leaves the access denied
+}
+
+void shm_revoke(uint32_t task_slot, uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    if (ShmObject* o = shm_obj_locked(shm_id)) o->allowed.remove(task_slot);
 }
 
 void shm_grant_core1(uint32_t shm_id) {
@@ -1037,6 +1508,28 @@ int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len,
     return emit_read_span(sqe, reinterpret_cast<const uint8_t*>(data) + file_off, data_len - file_off, nul_terminate_shm);
 }
 
+struct PmuGroup {
+    hal::PmuOp op;
+    const char* name;
+    const char* fields[hal::PmuCounters::kPorts];
+};
+
+constexpr PmuGroup pmu_groups[] = {
+    {hal::PmuOp::kStartAll, "all", {}},
+    {hal::PmuOp::kFrontend, "frontend", {"icache_misses", "mite_uops", "dsb_uops", "undelivered_slots"}},
+    {hal::PmuOp::kMemory, "memory", {"l1d_replacements", "l2_fills", "dtlb_load_walks", "l2_stall_cycles"}},
+    {hal::PmuOp::kExecution, "execution", {"retired_uops", "issued_uops", "resource_stalls", "divider_cycles"}},
+    {hal::PmuOp::kBranch, "branch", {"cond_branches", "cond_misses", "indirect_misp_exec", "return_misp_exec"}},
+    {hal::PmuOp::kSimd, "simd", {"fp32_128_issued", "fp64_128_issued", "fp32_256_issued", "fp64_256_issued"}},
+    {hal::PmuOp::kFp32, "fp32", {"fp32_scalar_issued", "fp32_128_issued", "fp32_256_issued", "fp_assist_cycles"}},
+    {hal::PmuOp::kFp64, "fp64", {"fp64_scalar_issued", "fp64_128_issued", "fp64_256_issued", "fp_assist_cycles"}},
+    {hal::PmuOp::kAlignment, "alignment", {"split_loads", "split_stores", "store_forward_blocks", "address_aliases"}},
+    {hal::PmuOp::kRecovery, "recovery", {"dsb_mite_penalty_cycles", "recovery_cycles", "memory_order_clears", "ms_uops"}},
+    {hal::PmuOp::kTransitions, "transitions", {"avx_to_sse", "sse_to_avx", "fp_assist_cycles", "avx_store_assists"}},
+    {hal::PmuOp::kPorts, "ports", {"port0_cycles", "port1_cycles", "port2_cycles", "port3_cycles", "port4_cycles", "port5_cycles"}},
+    {hal::PmuOp::kMlp, "mlp", {"offcore_outstanding_raw", "offcore_demand_reads", "l1d_miss_cycles", "fill_buffer_full_cycles"}},
+};
+
 // First bytes of a write to a virtual file, from the caller's buffer or its shared-memory segment.
 bool write_payload(Task* t, const abi::Sqe& sqe, char* buf, size_t cap, size_t& n) {
     n = sqe.len < cap ? sqe.len : cap;
@@ -1105,16 +1598,47 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         update_idle_states();
         return static_cast<int32_t>(sizeof(spec));
     }
+    if (fd.kind == FdKind::kProcTrace) return trace_control(t, sqe);
     if (fd.kind == FdKind::kProcPerf) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
+        const bool full = str_starts_with(cmd, clen, "pmu");
+        if (full || str_starts_with(cmd, clen, "llc")) {
+            if (sqe.len != clen) return abi::kErrInval;
+            const bool start = str_starts_with(cmd, clen, full ? "pmu on " : "llc on ");
+            if (!start && !str_starts_with(cmd, clen, full ? "pmu off " : "llc off ")) return abi::kErrInval;
+            size_t i = start ? 7 : 8;
+            if (clen && cmd[clen - 1] == '\n') --clen;
+            if (i >= clen || cmd[i] == ' ') return abi::kErrInval;
+            uint64_t cpu = 0;
+            for (; i < clen && cmd[i] != ' '; ++i) {
+                if (cmd[i] < '0' || cmd[i] > '9') return abi::kErrInval;
+                cpu = cpu * 10 + static_cast<unsigned>(cmd[i] - '0');
+                if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+            }
+            if (task_pmu_owned(cpu)) return abi::kErrBusy;
+            uint64_t val = 0;
+            using Op = hal::PmuOp;
+            auto op = full ? (start ? Op::kStart : Op::kStop) : (start ? Op::kStartLlc : Op::kStopLlc);
+            if (i < clen) {
+                if (!full || !start) return abi::kErrInval;
+                ++i;
+                op = Op::kNone;
+                for (const auto& group : pmu_groups)
+                    if (str_eq(cmd + i, clen - i, group.name)) op = group.op;
+                if (op == Op::kNone) return abi::kErrInval;
+            }
+            const int32_t rc = cpu_reg_on(static_cast<hal::CpuId>(cpu), 0, &val, false, op);
+            return rc < 0 ? rc : static_cast<int32_t>(sqe.len);
+        }
         auto stop_sampling = [] {
             __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
             while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the ring
         };
-        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') stop_sampling(), g_pc_ring.release();
-        if (cmd[0] == 'o' && cmd[1] == 'n') {
+        if (str_starts_with(cmd, clen, "off")) stop_sampling(), g_pc_ring.release();
+        if (str_starts_with(cmd, clen, "on")) {
             stop_sampling();
             size_t want = 0;
             for (size_t i = 2; i < clen && (cmd[i] == ' ' || (cmd[i] >= '0' && cmd[i] <= '9')); ++i)
@@ -1123,12 +1647,21 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (want != g_pc_ring.size()) {
                 g_pc_ring.release();
                 if (g_pc_ring.reserve(want))
-                    for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u});
+                    for (size_t i = 0; i < want; ++i) g_pc_ring.push_back(PcSample{0u, 0u, 0u, 0u});
             }
             __atomic_store_n(&g_pc_pos, 0u, __ATOMIC_RELEASE);
             if (!g_pc_ring.empty()) __atomic_store_n(&g_pc_on, true, __ATOMIC_RELEASE);
         }
         g_perf_syscalls = 0;
+        memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
+        memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
+        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
+        memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
+        g_perf_vm_fills = 0;
+        memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));
+        g_perf_vm_io_overflow = 0;
+        memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
+        g_perf_vm_mmio_overflow = 0;
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
@@ -1137,19 +1670,25 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].user_ticks = 0;
+            g_tasks[i].kern_ticks = 0;
+            g_tasks[i].guest_ticks = 0;
             g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;
         }
         return static_cast<int32_t>(sqe.len);
     }
-    if (fd.kind == FdKind::kProcRtc) {
+    if (fd.kind == FdKind::kDevRtc) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         char cmd[32]{};
         size_t n = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
+        size_t i = 0;
+        if (n >= 6 && str_starts_with(cmd, n, "epoch=")) i = 6;
         uint64_t val = 0;
         bool any = false;
-        for (size_t i = 0; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
+        for (; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
             val = val * 10ULL + static_cast<uint64_t>(cmd[i] - '0');
             any = true;
         }
@@ -1202,11 +1741,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out = v;
             return true;
         };
-        bool is_bind = (n >= 13 && cmd_buf[0] == 'b' && cmd_buf[1] == 'i' &&
-                        cmd_buf[2] == 'n' && cmd_buf[3] == 'd' && cmd_buf[4] == ' ');
-        bool is_unbind = (n >= 14 && cmd_buf[0] == 'u' && cmd_buf[1] == 'n' &&
-                          cmd_buf[2] == 'b' && cmd_buf[3] == 'i' &&
-                          cmd_buf[4] == 'n' && cmd_buf[5] == 'd' && cmd_buf[6] == ' ');
+        bool is_bind = (n >= 13 && memcmp(cmd_buf, "bind ", 5) == 0);
+        bool is_unbind = (n >= 14 && memcmp(cmd_buf, "unbind ", 7) == 0);
         if (!is_bind && !is_unbind) return abi::kErrInval;
         const char* p = is_bind ? (cmd_buf + 5) : (cmd_buf + 7);
         uint8_t bus = 0, slot = 0;
@@ -1219,24 +1755,18 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
                 const bool dev_allowed =
-                    ((t->caps & abi::kCapSuper) != 0) ||
-                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn)) ||
-                    (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    (d.cls == abi::kPciClassStorage && (t->caps & kCapBlk) != 0) ||
-                    (d.cls == abi::kPciClassNetwork && (t->caps & kCapNet) != 0) ||
-                    (d.cls == abi::kPciClassDisplay && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == abi::kPciClassMultimedia && (t->caps & kCapConsole) != 0) ||
-                    (d.cls == 0x0Cu && d.sub == 0x03u && (t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && d.device == abi::kPciDevVirtioInpModern &&
-                     (t->caps & kCapConsole) != 0) ||
-                    (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
-                     (t->caps & kCapBlk) != 0);
+                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
+                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn));
                 if (!dev_allowed) return abi::kErrPerm;
                 if (is_bind && d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
                     return abi::kErrPerm;
                 }
                 if (is_unbind) {
+                    pci_io_bars(d, d.owner_pid, false);
                     pci_stop_dma(d);
+                    agp_gart_unbound(d);
+                    if (d.owner_pid == t->pid && (d.usb_hotplug || (d.vendor == 0x8086 && d.device == 0x15d4)))
+                        pci_release_usb_msi(d, *t);
                     d.driver[0] = '\0';
                     d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);
@@ -1261,6 +1791,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         ++pidp;
                     }
                 }
+                if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false), agp_gart_unbound(d);
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     pci_enable_bridges(d);
@@ -1346,9 +1877,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     ServiceEndpoint& svc = *server;
     abi::IpcMsg msg{};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     if (resize && (!svc.is_prefix || svc.remote_cpu != 0)) return abi::kErrNotImpl;
     msg.op = sqe.opcode;
     msg.file_offset = resize ? sqe.offset : sqe.aux[1];
@@ -1393,7 +1922,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             svc.at(svc.tail) = msg;
             ++g_zero_copy_writes;
             ++svc.tail;
-            wake_service_waiters(fd.service_idx);
+            const auto submitted = trace((sqe.flags & abi::kSqeFlagWaitReply) ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+            wake_service_waiters(fd.service_idx, submitted);
         }
         if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
             t->set_state(TaskState::kBlocked);
@@ -1421,6 +1951,12 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (len > 0 && !copy_from_user(msg.data, static_cast<hal::VirtAddr>(sqe.addr), len)) {
         return abi::kErrPerm;
     }
+    // On SMP an exiting disk program can race cons-srv on the same UART.
+    // Keep its inline write completion, but let the terminal drain before
+    // resuming the caller. Pipes and redirected output do not use this path.
+    // A resize has no payload to complete early; its status is the server's reply.
+    const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
+    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != process_idx() && svc.terminal;
     if (svc.remote_cpu != 0) {
         if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
         g_hal->ipi_send(g_sec_cpu_id);
@@ -1431,14 +1967,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (pass_cap != 0) cap_retain(pass_cap);
         svc.at(svc.tail) = msg;
         ++svc.tail;
-        wake_service_waiters(fd.service_idx);
+        const auto submitted = trace(wait_reply || drain_console ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+        wake_service_waiters(fd.service_idx, submitted);
     }
-    // On SMP an exiting disk program can race cons-srv on the same UART.
-    // Keep its inline write completion, but let the terminal drain before
-    // resuming the caller. Pipes and redirected output do not use this path.
-    // A resize has no payload to complete early; its status is the server's reply.
-    const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
-    const bool drain_console = t->reserve_stdio && svc.owner_task_idx != process_idx() && svc.terminal;
     if (wait_reply || drain_console) {
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
@@ -1455,8 +1986,24 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return static_cast<int32_t>(len);
 }
 
+const char* perf_opcode_name(uint32_t op) {
+    static constexpr const char* kNames[] = {
+        "nop", "open", "read", "write", "close", "exit", "serve", "ipc_recv",
+        "ipc_reply", "dev_map", "shm_create", "shm_map", "bind", "dma_alloc", "spawn", "irq_claim",
+        "irq_poll", "wait", "map", "pipe", "unlink", "unmap", "irq_wait", "stat",
+        "mkdir", "kill", "sleep", "chdir", "shm_unmap", "rename", "poll", "yield",
+        "signal", "protect", "thread_spawn", "futex_wait", "futex_wake", "mount", "unmount", "setuid",
+        "alarm", "fork", "exec", "sigaction", "sigreturn", "socketpair", "setprio", "setaffinity",
+        "unshare", "dup2", "remap", "advise", "ftruncate", "isatty", "settls", "thread_exit",
+        "getid", "debug", "ready", "fstatus", "fpos", "unserve", "setsched", "sleep_abs",
+        "ttyctl", "shm_cache", "clock", "kexec", "cap", "vm", "fctl", "droplocks",
+        "swap", "groups", "umask", "link",
+    };
+    return op < sizeof(kNames) / sizeof(kNames[0]) ? kNames[op] : "op";
+}
+
 // Counts the sampled task/PC (with_caller: task/PC/caller) keys in an open-addressed table and lists the most frequent.
-void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top) {
+void perf_pc_table(kern::String& out, uint32_t n, uint8_t filter_mode, bool with_caller, uint32_t top) {
     struct Hit {
         uint32_t task;
         hal::Word pc, caller;
@@ -1469,22 +2016,27 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
     for (size_t i = 0; i < cap; ++i) tab.push_back(Hit{0u, 0u, 0u, 0u});
     for (uint32_t i = 0; i < n; ++i) {
         const PcSample sm = g_pc_ring[i];
+        const uint8_t m = sm.mode ? sm.mode : 1u;
+        if (m != filter_mode) continue;
         const hal::Word caller = with_caller ? sm.caller : 0;
         size_t h = (static_cast<size_t>(sm.pc) * 2654435761u ^ static_cast<size_t>(caller) * 40503u ^ sm.task) & (cap - 1);
         while (tab[h].n && (tab[h].task != sm.task || tab[h].pc != sm.pc || tab[h].caller != caller)) h = (h + 1) & (cap - 1);
         if (!tab[h].n) tab[h].task = sm.task, tab[h].pc = sm.pc, tab[h].caller = caller;
         ++tab[h].n;
     }
+    const char* pfx = filter_mode == 2u ? (with_caller ? "kcall" : "kpc")
+                    : filter_mode == 3u ? "gpc"
+                    : (with_caller ? "call" : "pc");
     for (uint32_t k = 0; k < top; ++k) {
         size_t best = cap;
         for (size_t h = 0; h < cap; ++h)
             if (tab[h].n && (best == cap || tab[h].n > tab[best].n)) best = h;
         if (best == cap) break;
         if (with_caller)
-            out.fmt("call #%u %llx %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc),
+            out.fmt("%s #%u %llx %llx %u\n", pfx, tab[best].task, static_cast<unsigned long long>(tab[best].pc),
                     static_cast<unsigned long long>(tab[best].caller), tab[best].n);
         else
-            out.fmt("pc #%u %llx %u\n", tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
+            out.fmt("%s #%u %llx %u\n", pfx, tab[best].task, static_cast<unsigned long long>(tab[best].pc), tab[best].n);
         tab[best].n = 0;
     }
     tab.release();
@@ -1493,9 +2045,25 @@ void perf_pc_table(kern::String& out, uint32_t n, bool with_caller, uint32_t top
 void perf_pc_report(kern::String& out) {
     const uint32_t taken = __atomic_load_n(&g_pc_pos, __ATOMIC_ACQUIRE);
     const uint32_t n = taken < g_pc_ring.size() ? taken : static_cast<uint32_t>(g_pc_ring.size());
-    out.fmt("pc samples=%u window=%u\n", taken, static_cast<uint32_t>(g_pc_ring.size()));
-    perf_pc_table(out, n, false, 48);
-    perf_pc_table(out, n, true, 48);
+    uint32_t nu = 0, nk = 0, ng = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t m = g_pc_ring[i].mode ? g_pc_ring[i].mode : 1u;
+        if (m == 2u) ++nk;
+        else if (m == 3u) ++ng;
+        else ++nu;
+    }
+    out.fmt("pc samples=%u window=%u u=%u k=%u g=%u\n", taken, static_cast<uint32_t>(g_pc_ring.size()), nu, nk, ng);
+    if (nu) {
+        perf_pc_table(out, n, 1u, false, 32);
+        perf_pc_table(out, n, 1u, true, 32);
+    }
+    if (nk) {
+        perf_pc_table(out, n, 2u, false, 32);
+        perf_pc_table(out, n, 2u, true, 32);
+    }
+    if (ng) {
+        perf_pc_table(out, n, 3u, false, 32);
+    }
 }
 
 int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -1531,6 +2099,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrAgain;
         }
         const bool use_shm = (sqe.flags & abi::kSqeFlagShm) != 0;
+        const CallPin passed(t, fd.kind == FdKind::kSocket && !use_shm ? static_cast<hal::VirtAddr>(sqe.aux[0]) : 0, sizeof(uint32_t));
+        if (!passed.ok()) return passed.err();
         hal::VirtAddr dst_va = static_cast<hal::VirtAddr>(sqe.addr);
         uint32_t n = sqe.len;
         if (use_shm) {
@@ -1594,6 +2164,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcTrace) return trace_read(t, process_of(t).fds[sqe.handle], sqe);
     if (fd.kind == FdKind::kProcPerf) {
         kern::String out;
         out.fmt("ticks=%llu sw=%u sys=%u ipc=%u zc=%u irqw=%u irqh=%u irqto=%u cow=%u dem=%u cpus=%u lspin=%llu\n",
@@ -1608,16 +2179,127 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
+            if ((t->uid == 0 || (t->caps & kCapSuper)) && __atomic_load_n(&g_per_cpu[c].pmu_active, __ATOMIC_ACQUIRE)) {
+                uint64_t val = 0;
+                const int32_t rc = cpu_reg_on(c, 0, &val, false, hal::PmuOp::kRead);
+                if (rc < 0) {
+                    out.fmt("pmu cpu=%u error=%d\n", c, rc);
+                    continue;
+                }
+                using P = hal::PmuCounters;
+                const auto& pmu = g_per_cpu[c].pmu;
+                const char* name = pmu.fixed_mask ? "pmu" : "llc";
+                auto count = [&](P::Index i) { return static_cast<unsigned long long>(pmu.value[i]); };
+                const bool general_group = pmu.group == hal::PmuOp::kStartLlc || pmu.group == hal::PmuOp::kStart || pmu.group == hal::PmuOp::kStartAll;
+                out.fmt("%s cpu=%u", name, c);
+                if (pmu.all_rings) out += " mode=all";
+                if (general_group) {
+                    const auto refs = count(P::kRefs), misses = count(P::kMisses);
+                    out.fmt(" refs=%llu misses=%llu", refs, misses);
+                    if (refs && misses <= ~uint64_t{0} / 10000)
+                        out.fmt(" miss_bp=%llu", misses * 10000 / refs);
+                } else {
+                    for (const auto& group : pmu_groups) {
+                        if (group.op != pmu.group) continue;
+                        out.fmt(" group=%s", group.name);
+                        for (unsigned i = 0; i < P::selectors(group.op); ++i)
+                            out.fmt(" %s=%llu", group.fields[i], static_cast<unsigned long long>(pmu.value[i]));
+                    }
+                }
+                if (pmu.fixed_mask)
+                    out.fmt(" instructions=%llu cycles=%llu ref_cycles=%llu",
+                            count(P::kInstructions), count(P::kCycles), count(P::kRefCycles));
+                if ((pmu.group == hal::PmuOp::kStart || pmu.group == hal::PmuOp::kStartAll) && pmu.gp_count >= 4u)
+                    out.fmt(" branches=%llu branch_misses=%llu", count(P::kBranches), count(P::kMispredicts));
+                out.fmt("\n");
+            }
+        }
+        // Top syscall opcodes.
+        {
+            uint32_t ops[kPerfOpMax];
+            bool any_ops = false;
+            for (size_t i = 0; i < kPerfOpMax; ++i) {
+                ops[i] = __atomic_load_n(&g_perf_opcodes[i], __ATOMIC_RELAXED);
+                if (ops[i]) any_ops = true;
+            }
+            if (any_ops) {
+                out += "ops";
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    size_t best = kPerfOpMax;
+                    for (size_t i = 0; i < kPerfOpMax; ++i)
+                        if (ops[i] && (best == kPerfOpMax || ops[i] > ops[best])) best = i;
+                    if (best == kPerfOpMax) break;
+                    out.fmt(" %s=%u", perf_opcode_name(static_cast<uint32_t>(best)), ops[best]);
+                    ops[best] = 0;
+                }
+                out += '\n';
+            }
+        }
+        // VM exit / I/O port / MMIO breakdown (kvm_stat style).
+        const uint64_t vm_entries = __atomic_load_n(&g_perf_vm_entries, __ATOMIC_RELAXED);
+        if (vm_entries > 0) {
+            out.fmt("vm entries=%llu fills=%u io=%u mmio=%u hlt=%u int=%u cpuid=%u msr=%u intr=%u fault=%u fpu=%u vendor=%u\n",
+                    static_cast<unsigned long long>(vm_entries), g_perf_vm_fills,
+                    g_perf_vm_exits[abi::kVmExitIo], g_perf_vm_exits[abi::kVmExitMmio],
+                    g_perf_vm_exits[abi::kVmExitHlt], g_perf_vm_exits[abi::kVmExitInt],
+                    g_perf_vm_exits[abi::kVmExitCpuid], g_perf_vm_exits[abi::kVmExitMsr],
+                    g_perf_vm_exits[abi::kVmExitIntr], g_perf_vm_exits[abi::kVmExitFault],
+                    g_perf_vm_exits[abi::kVmExitFpu], g_perf_vm_exits[abi::kVmExitVendor]);
+            static constexpr const char* kVmOpNames[kPerfVmOps] = {
+                "query", "create", "map", "get_regs", "set_regs", "run",
+                "attach_pci", "set_ldt", "create_vcpu", "kick", "irqchip", "set_irq",
+            };
+            out += "vm_ops";
+            for (size_t i = 0; i < kPerfVmOps; ++i) {
+                const uint32_t cnt = __atomic_load_n(&g_perf_vm_ops[i], __ATOMIC_RELAXED);
+                if (cnt) out.fmt(" %s=%u", kVmOpNames[i], cnt);
+            }
+            out += '\n';
+            PerfVmIoSlot io[kPerfVmIoSlots];
+            memcpy(io, g_perf_vm_io, sizeof(io));
+            bool any_io = false;
+            for (size_t i = 0; i < kPerfVmIoSlots; ++i) if (io[i].used && io[i].count) any_io = true;
+            if (any_io) {
+                out += "vm_io";
+                for (uint32_t k = 0; k < 20u; ++k) {
+                    size_t best = kPerfVmIoSlots;
+                    for (size_t i = 0; i < kPerfVmIoSlots; ++i)
+                        if (io[i].used && io[i].count && (best == kPerfVmIoSlots || io[i].count > io[best].count)) best = i;
+                    if (best == kPerfVmIoSlots) break;
+                    out.fmt(" %s:%x=%u", io[best].is_in ? "in" : "out", io[best].port, io[best].count);
+                    io[best].count = 0;
+                }
+                if (g_perf_vm_io_overflow) out.fmt(" other=%u", g_perf_vm_io_overflow);
+                out += '\n';
+            }
+            PerfVmMmioSlot mmio[kPerfVmMmioSlots];
+            memcpy(mmio, g_perf_vm_mmio, sizeof(mmio));
+            bool any_mmio = false;
+            for (size_t i = 0; i < kPerfVmMmioSlots; ++i) if (mmio[i].used && mmio[i].count) any_mmio = true;
+            if (any_mmio) {
+                out += "vm_mmio";
+                for (uint32_t k = 0; k < 12u; ++k) {
+                    size_t best = kPerfVmMmioSlots;
+                    for (size_t i = 0; i < kPerfVmMmioSlots; ++i)
+                        if (mmio[i].used && mmio[i].count && (best == kPerfVmMmioSlots || mmio[i].count > mmio[best].count)) best = i;
+                    if (best == kPerfVmMmioSlots) break;
+                    out.fmt(" %llx=%u", static_cast<unsigned long long>(mmio[best].page), mmio[best].count);
+                    mmio[best].count = 0;
+                }
+                if (g_perf_vm_mmio_overflow) out.fmt(" other=%u", g_perf_vm_mmio_overflow);
+                out += '\n';
+            }
         }
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
             const uint32_t core = (g_tasks[i].running_on_cpu >= 0)
                 ? static_cast<uint32_t>(g_tasks[i].running_on_cpu)
                 : g_tasks[i].last_cpu;
-            out.fmt("#%u %s st=%c c=%u t=%u sw=%u sys=%u pg=%u\n",
+            out.fmt("#%u %s st=%c c=%u t=%u u=%u k=%u g=%u sw=%u sys=%u pg=%u\n",
                     g_tasks[i].id, g_tasks[i].name,
                     g_tasks[i].status_char(),
-                    core, g_tasks[i].cpu_ticks, g_tasks[i].switches, g_tasks[i].syscalls,
+                    core, g_tasks[i].cpu_ticks, g_tasks[i].user_ticks, g_tasks[i].kern_ticks, g_tasks[i].guest_ticks,
+                    g_tasks[i].switches, g_tasks[i].syscalls,
                     static_cast<uint32_t>(g_tasks[i].owned.size()));
         }
         if (__atomic_load_n(&g_pc_on, __ATOMIC_ACQUIRE)) perf_pc_report(out);
@@ -1657,11 +2339,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 command = p.args.data();
                 for (const char* c = command; *c; ++c) if (*c == '/' && c[1]) command = c + 1;
             }
-            size_t n = 0;
-            while (n + 1 < sizeof(name) && command[n]) {
-                const auto c = static_cast<unsigned char>(command[n]);
-                name[n++] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
-            }
+            size_t n = 0, len = 0;
+            while (command[len] && len < sizeof(name) + utf8::kMostBytes) ++len;
+            utf8::printable(command, len, [&, full = false](const char* c, size_t bytes) mutable {
+                full = full || n + bytes >= sizeof(name);
+                if (!full) __builtin_memcpy(name + n, c, bytes), n += bytes;
+            });
             name[n] = '\0';
             out.fmt("%u %u %u %c %u %lld %s\n", p.id, p.id_round,
                     static_cast<uint32_t>(p.uid), state, ticks, rss, name);
@@ -1696,7 +2379,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (const ShmObject& o : g_shm) {
-                if (o.pa0 != 0) ++shm_active;
+                if (o.npages != 0) ++shm_active;
             }
         }
         uint32_t active_tasks = 0;
@@ -1721,6 +2404,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kUser)),
                 static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kKernel)),
                 zombies, static_cast<unsigned long long>(zombie_pages));
+        swap_format_meminfo(out);
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kProcSwaps) {
+        kern::String out;
+        swap_format_swaps(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcShm) {
@@ -1728,10 +2417,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (size_t o = 0; o < g_shm.size(); ++o) {
-                if (g_shm[o].pa0 == 0) continue;
+                if (g_shm[o].npages == 0) continue;
                 const auto id = static_cast<uint32_t>(o + 1u);
                 out.fmt("id=%u pages=%u refs=%u owner=%u%s", id, g_shm[o].npages, g_shm[o].refs, g_shm[o].owner,
                         g_shm[o].owner == 0 || find_task_by_id(g_shm[o].owner) ? "" : "(ended)");
+                if (g_shm[o].lazy) out.fmt(" present=%u", g_shm[o].present);
                 for (size_t i = 0; i < g_task_count; ++i)
                     if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].vm.shm(id)) out.fmt(" #%u:%s", g_tasks[i].id, g_tasks[i].name);
                 out += '\n';
@@ -1767,84 +2457,29 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (off >= mod->size) return 0;
         return emit_read_span(sqe, mod->data + off, mod->size - off, false);
     }
-    if (fd.kind == FdKind::kDevBus) {
+    if (fd.kind == FdKind::kDevBusAttr) {
+        const uint32_t bus = fd.service_idx >> 24;
+        const uint32_t idx = fd.service_idx & 0xFFFFFFu;
+        const uint32_t aid = fd.server_fid;
+        if (bus == 4 && idx < g_boot->cpu_count && (aid == 3 || aid == 5 || aid == 6)) {
+            if (g_online_cpus.test(idx) && current_cpu() != idx) {
+                if (!t->cpu_probe_restore) {
+                    t->cpu_probe_saved_cpus.assign(affinity(*t));
+                    t->cpu_probe_restore = true;
+                }
+                affinity(*t).reset();
+                affinity(*t).set(idx);
+                kick_idle_cpu_for(t->slot);
+                *should_resched = true;
+                return abi::kErrAgain;
+            }
+            if (t->cpu_probe_restore) {
+                affinity(*t).assign(t->cpu_probe_saved_cpus);
+                t->cpu_probe_restore = false;
+            }
+        }
         kern::String out;
-        out.fmt("cons(kind=%u", g_boot->console_kind);
-        if (g_boot->console_phys != 0) out.fmt(",mmio=0x%llx", static_cast<unsigned long long>(g_boot->console_phys));
-        else if (g_boot->console_io_port != 0) out.fmt(",io=0x%x", g_boot->console_io_port);
-        out.fmt(",irq=%u)", g_boot->console_irq);
-        if (g_boot->blk_mmio_phys != 0 || g_boot->blk_io_port != 0) {
-            if (g_boot->blk_mmio_phys != 0) out.fmt(" virtio-blk(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->blk_mmio_phys), g_boot->blk_irq);
-            else out.fmt(" virtio-blk(pci_io=0x%x,irq=%u)", g_boot->blk_io_port, g_boot->blk_irq);
-        } else {
-            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-                const PciDevice& d = g_pci_devs[i];
-                if (d.vendor == abi::kPciVendVirtio &&
-                    (d.device == abi::kPciDevVirtioBlkLegacy || d.device == abi::kPciDevVirtioBlkModern)) {
-                    out.fmt(" virtio-blk(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
-                    break;
-                }
-            }
-        }
-        if (g_boot->net_mmio_phys != 0 || g_boot->net_io_port != 0) {
-            if (g_boot->net_mmio_phys != 0) out.fmt(" virtio-net(mmio=0x%llx,irq=%u)", static_cast<unsigned long long>(g_boot->net_mmio_phys), g_boot->net_irq);
-            else out.fmt(" virtio-net(pci_io=0x%x,irq=%u)", g_boot->net_io_port, g_boot->net_irq);
-        } else {
-            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-                const PciDevice& d = g_pci_devs[i];
-                if (d.vendor == abi::kPciVendVirtio &&
-                    (d.device == abi::kPciDevVirtioNetLegacy || d.device == abi::kPciDevVirtioNetModern)) {
-                    out.fmt(" virtio-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
-                    break;
-                }
-                if (d.vendor == abi::kPciVendIntel && d.device == abi::kPciDevIntelE1000) {
-                    out.fmt(" e1000-net(pci=0x%llx,irq=%u)", static_cast<unsigned long long>(d.bars[0].addr), d.irq);
-                    break;
-                }
-            }
-        }
-        for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
-            const hal::PlatformDevice& d = g_boot->platform_devices[i];
-            const char* name = d.compat[0] != '\0' ? d.compat
-                             : d.kind == abi::kPlatformSdhci       ? "sdhci"
-                             : d.kind == abi::kPlatformDwc2        ? "usb-dwc2"
-                             : d.kind == abi::kPlatformEhci        ? "usb-ehci"
-                             : d.kind == abi::kPlatformOhci        ? "usb-ohci"
-                             : d.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
-                             : d.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
-                             : d.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
-                             : d.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
-                             : d.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
-                             : d.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
-                             : d.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
-                             : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
-                             : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
-                             : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
-                             : d.kind == abi::kPlatformDwMmc       ? "dw-mmc"
-                             : d.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
-                             : d.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
-                             : d.kind == abi::kPlatformRkVop       ? "rk-vop"
-                             : d.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
-                                                                   : "plat";
-            out.fmt(" %s(mmio=0x%llx,irq=%u)", name, static_cast<unsigned long long>(d.phys), d.irq);
-        }
-        for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
-            const DtBusDev& d = g_dt_bus_devs[i];
-            bool dup = false;
-            for (uint32_t j = 0; j < g_boot->platform_device_count; ++j) {
-                if (g_boot->platform_devices[j].phys == d.reg_addr) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-            out.fmt(" dt:%s(mmio=0x%llx,size=0x%llx",
-                    d.compat,
-                    static_cast<unsigned long long>(d.reg_addr),
-                    static_cast<unsigned long long>(d.reg_size));
-            if (d.irq != 0) out.fmt(",irq=%u", d.irq);
-            out += ')';
-        }
+        format_dev_bus_attr(bus, idx, aid, out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKcons) {
@@ -1861,8 +2496,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 n = kcons_take_locked(tmp, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
-            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
-            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            if (shm) {
+                shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+            } else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) {
+                kern::SpinLockGuard klg(g_klog_lock);
+                kcons_give_back_locked(n);
+                return done > 0 ? static_cast<int32_t>(done) : abi::kErrPerm;
+            }
             done += n;
         }
         return static_cast<int32_t>(done);
@@ -1903,8 +2543,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return 0;
     }
     if (fd.kind == FdKind::kDevZero) {
-        static const uint8_t kZeros[256]{};
-        size_t rem = (sqe.len > g_boot->page_size) ? g_boot->page_size : sqe.len;
+        static const uint8_t kZeros[4096]{};
+        constexpr size_t kMaxZeroRead = 262144u;
+        size_t rem = (sqe.len > kMaxZeroRead) ? kMaxZeroRead : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
             if (!validate_shm_range(shm_id, sqe.offset, static_cast<uint32_t>(rem))) return abi::kErrInval;
@@ -1977,6 +2618,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcPerf) {
         g_perf_syscalls = 0;
+        memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
+        memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
+        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
+        memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
+        g_perf_vm_fills = 0;
+        memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));
+        g_perf_vm_io_overflow = 0;
+        memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
+        g_perf_vm_mmio_overflow = 0;
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
@@ -1985,19 +2635,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
             g_tasks[i].cpu_ticks = 0;
+            g_tasks[i].user_ticks = 0;
+            g_tasks[i].kern_ticks = 0;
+            g_tasks[i].guest_ticks = 0;
             g_tasks[i].child_cpu_ticks = 0;
             g_tasks[i].syscalls = 0;
             g_tasks[i].switches = 0;
         }
         return static_cast<int32_t>(sqe.len);
     }
-    if (fd.kind == FdKind::kProcRtc) {
-        const uint64_t now = g_rtc_base_secs + g_timer_ticks / 100u;
-        kern::String out;
-        out.fmt("%llu\n", static_cast<unsigned long long>(now));
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
-    if (fd.kind == FdKind::kProcIommu) {
+    if (fd.kind == FdKind::kDevIommu) {
         hal::IommuStatus st{};
         if (g_hal->iommu_status) (void)g_hal->iommu_status(&st);
         abi::VmCaps vc{};
@@ -2012,168 +2659,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out.fmt("\nvm=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx\n",
                 abi::vm_backend_name(vc.backend), vc.caps, vc.revision, vc.max_vcpus,
                 static_cast<unsigned long long>(vc.max_gpa));
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
-    if (fd.kind == FdKind::kProcCpuinfo) {
-        kern::String out;
-        out.fmt("arch=%s platform=%s cpus=%u online=%u page_size=%u acpi=%u tlb_shootdowns=%u\n",
-                g_boot->arch_name ? g_boot->arch_name : "unknown",
-                g_boot->platform_name ? g_boot->platform_name : "unknown",
-                g_boot->cpu_count, g_online_cpu_count, g_boot->page_size,
-                (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? 1u : 0u,
-                g_tlb_shootdowns);
-#if defined(__i386__) || defined(__x86_64__)
-        auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
-            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
-        };
-        uint32_t max_basic = 0, vb = 0, vc = 0, vd = 0;
-        cpuid(0, 0, max_basic, vb, vc, vd);
-        char vendor[13]{};
-        for (int i = 0; i < 4; ++i) {
-            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
-            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
-            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
-        }
-        out.fmt("vendor_id       : %s\n", vendor);
-
-        uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
-        cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
-        if (max_ext >= 0x80000004u) {
-            char brand[49]{};
-            for (uint32_t l = 0; l < 3; ++l) {
-                uint32_t r[4]{};
-                cpuid(0x80000002u + l, 0, r[0], r[1], r[2], r[3]);
-                for (int w = 0; w < 4; ++w) {
-                    for (int k = 0; k < 4; ++k) {
-                        brand[l * 16 + w * 4 + k] = static_cast<char>((r[w] >> (k * 8)) & 0xFFu);
-                    }
-                }
-            }
-            const char* bp = brand;
-            while (*bp == ' ') ++bp;
-            out.fmt("model name      : %s\n", bp);
-        }
-        uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
-        if (max_basic >= 1u) {
-            cpuid(1, 0, f1a, f1b, f1c, f1d);
-            const uint32_t stepping = f1a & 0xFu;
-            const uint32_t base_mod = (f1a >> 4) & 0xFu;
-            const uint32_t base_fam = (f1a >> 8) & 0xFu;
-            const uint32_t ext_mod  = (f1a >> 16) & 0xFu;
-            const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
-            const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
-            const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
-            out.fmt("cpu family      : %u  model: %u  stepping: %u", fam, mod, stepping);
-            if ((f1d & (1u << 19)) != 0u) out.fmt("  clflush: %uB", ((f1b >> 8) & 0xFFu) * 8u);
-            out.fmt("  apic_id: %u\n", (f1b >> 24) & 0xFFu);
-        }
-        if (max_ext >= 0x80000005u) {
-            uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
-            cpuid(0x80000005u, 0, a5, b5, c5, d5);
-            const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
-            const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
-            if (l1d_kb != 0 || l1i_kb != 0) {
-                out.fmt("cache L1        : %u KB data, %u KB inst\n", l1d_kb, l1i_kb);
-            }
-        }
-        if (max_ext >= 0x80000006u) {
-            uint32_t a6 = 0, b6 = 0, c6 = 0, d6 = 0;
-            cpuid(0x80000006u, 0, a6, b6, c6, d6);
-            const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
-            const uint32_t l2_line = c6 & 0xFFu;
-            if (l2_kb != 0) {
-                out.fmt("cache L2        : %u KB", l2_kb);
-                if (l2_line != 0) out.fmt(" (line %uB)", l2_line);
-                out += '\n';
-            }
-        }
-        uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
-        if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
-        if (max_basic >= 1u) {
-            out += "flags           :";
-            auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
-            flag(f1d & (1u << 0),  "fpu");
-            flag(f1d & (1u << 1),  "vme");
-            flag(f1d & (1u << 2),  "de");
-            flag(f1d & (1u << 3),  "pse");
-            flag(f1d & (1u << 4),  "tsc");
-            flag(f1d & (1u << 5),  "msr");
-            flag(f1d & (1u << 6),  "pae");
-            flag(f1d & (1u << 7),  "mce");
-            flag(f1d & (1u << 8),  "cx8");
-            flag(f1d & (1u << 9),  "apic");
-            flag(f1d & (1u << 11), "sep");
-            flag(f1d & (1u << 12), "mtrr");
-            flag(f1d & (1u << 13), "pge");
-            flag(f1d & (1u << 14), "mca");
-            flag(f1d & (1u << 15), "cmov");
-            flag(f1d & (1u << 16), "pat");
-            flag(f1d & (1u << 17), "pse36");
-            flag(f1d & (1u << 19), "clflush");
-            flag(f1d & (1u << 22), "acpi");
-            flag(f1d & (1u << 23), "mmx");
-            flag(f1d & (1u << 24), "fxsr");
-            flag(f1d & (1u << 25), "sse");
-            flag(f1d & (1u << 26), "sse2");
-            flag(f1d & (1u << 28), "htt");
-            flag(f1c & (1u << 0),  "sse3");
-            flag(f1c & (1u << 1),  "pclmulqdq");
-            flag(f1c & (1u << 9),  "ssse3");
-            flag(f1c & (1u << 12), "fma");
-            flag(f1c & (1u << 13), "cx16");
-            flag(f1c & (1u << 19), "sse4_1");
-            flag(f1c & (1u << 20), "sse4_2");
-            flag(f1c & (1u << 21), "x2apic");
-            flag(f1c & (1u << 22), "movbe");
-            flag(f1c & (1u << 23), "popcnt");
-            flag(f1c & (1u << 25), "aes");
-            flag(f1c & (1u << 26), "xsave");
-            flag(f1c & (1u << 28), "avx");
-            flag(f1c & (1u << 29), "f16c");
-            flag(f1c & (1u << 30), "rdrand");
-            flag(f1c & (1u << 31), "hypervisor");
-            flag(e1d & (1u << 11), "syscall");
-            flag(e1d & (1u << 20), "nx");
-            flag(e1d & (1u << 22), "mmxext");
-            flag(e1d & (1u << 26), "pdpe1gb");
-            flag(e1d & (1u << 27), "rdtscp");
-            flag(e1d & (1u << 29), "lm");
-            flag(e1d & (1u << 30), "3dnowext");
-            flag(e1d & (1u << 31), "3dnow");
-            flag(e1c & (1u << 0),  "lahf_lm");
-            flag(e1c & (1u << 2),  "svm");
-            flag(e1c & (1u << 5),  "lzcnt");
-            flag(e1c & (1u << 6),  "sse4a");
-            out += '\n';
-        }
-#endif
-        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
-            g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
-            out += "hardware        :";
-            if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
-            if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
-            if (g_boot->acpi_ecam_base != 0)   out.fmt(" ecam=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ecam_base));
-            if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
-            out += '\n';
-        }
-        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            out.fmt("cpu%u: ticks=%u switches=%u syscalls=%u ipi=%u tlb=%u\n",
-                    c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
-                    g_per_cpu[c].ipi_count, g_per_cpu[c].tlb_flushes);
-        }
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
-    if (fd.kind == FdKind::kProcCpuTopo) {
-        kern::String out;
-        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            const hal::CpuTopology& tp = g_per_cpu[c].topo;
-            if (tp.valid) {
-                out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
-                        c, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
-            } else {
-                out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", c, c, c);
-            }
-        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcVersion) {
@@ -2215,12 +2700,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevDt) {
-        if (g_dt_text && g_dt_text_len > 0) {
-            return emit_read_result(sqe, g_dt_text, g_dt_text_len);
-        }
-        static constexpr char kNone[] = "none\n";
-        return emit_read_result(sqe, kNone, sizeof(kNone) - 1);
+    if (fd.kind == FdKind::kDevDtProp) {
+        hal::fdt::FdtView fdt;
+        if (!open_boot_fdt(fdt)) return 0;
+        const uint8_t* const sbase = fdt.struct_data();
+        const uint32_t ssize = fdt.struct_size();
+        const uint32_t off = fd.service_idx;
+        if (!sbase || off + 12u > ssize || abi::rd_be32(sbase + off) != hal::fdt::kTokProp) return 0;
+        const uint32_t plen = abi::rd_be32(sbase + off + 4u);
+        if (off + 12u + plen > ssize) return 0;
+        return emit_read_result(sqe, sbase + off + 12u, plen);
     }
     if (fd.kind == FdKind::kDevIsa) {
         kern::String out;
@@ -2285,67 +2774,29 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevUrandom) {
-        // M6: ChaCha20 CSPRNG seeded from timer, RTC, and scheduler jitter.
-        static uint32_t key[8]{};
-        static uint32_t ctr = 0;
-        static bool seeded = false;
-        auto rotl32 = [](uint32_t v, int n) -> uint32_t { return (v << n) | (v >> (32 - n)); };
-        auto qr = [&](uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
-            a += b; d ^= a; d = rotl32(d, 16);
-            c += d; b ^= c; b = rotl32(b, 12);
-            a += b; d ^= a; d = rotl32(d, 8);
-            c += d; b ^= c; b = rotl32(b, 7);
-        };
-        auto chacha_block = [&](uint32_t out[16]) {
-            uint32_t st[16] = {
-                0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
-                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-                ctr++, static_cast<uint32_t>(g_hal->timer_now()),
-                static_cast<uint32_t>(g_context_switches), static_cast<uint32_t>(g_timer_ticks),
-            };
-            for (int i = 0; i < 16; ++i) out[i] = st[i];
-            for (int r = 0; r < 10; ++r) {
-                qr(out[0], out[4], out[8],  out[12]); qr(out[1], out[5], out[9],  out[13]);
-                qr(out[2], out[6], out[10], out[14]); qr(out[3], out[7], out[11], out[15]);
-                qr(out[0], out[5], out[10], out[15]); qr(out[1], out[6], out[11], out[12]);
-                qr(out[2], out[7], out[8],  out[13]); qr(out[3], out[4], out[9],  out[14]);
+    if (fd.kind == FdKind::kDevUrandom || fd.kind == FdKind::kDevRandom) {
+        if (fd.kind == FdKind::kDevRandom) {
+            const bool ready = random_ready();
+            if (ready || nonblocking(fd, sqe)) {
+                t->sleep_until = 0;
+                if (!ready) return abi::kErrWouldBlock;
+            } else {
+                if (t->sleep_until == 0 || has_passed(t->sleep_until)) arm_sleep(*t, sqe, 20);
+                note_sleep(*t);
+                t->set_state(TaskState::kBlocked);
+                *should_resched = true;
+                return abi::kErrAgain;
             }
-            for (int i = 0; i < 16; ++i) out[i] += st[i];
-        };
-        if (!seeded) {
-            uint64_t t0 = g_hal->timer_now();
-            uint64_t ep = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0x517cc1b727220a95ULL;
-            key[0] = static_cast<uint32_t>(t0); key[1] = static_cast<uint32_t>(t0 >> 32);
-            key[2] = static_cast<uint32_t>(ep); key[3] = static_cast<uint32_t>(ep >> 32);
-            key[4] = g_context_switches ^ 0x9e3779b9u;
-            key[5] = static_cast<uint32_t>(g_timer_ticks) ^ 0x7f4a7c15u;
-            key[6] = t->id ^ 0xbf58476du;
-            key[7] = g_ipc_replies ^ 0x94d049bbu;
-            seeded = true;
         }
-        key[0] ^= static_cast<uint32_t>(g_hal->timer_now());
-        key[1] ^= g_context_switches;
-        const size_t n = (sqe.len > 256) ? 256 : sqe.len;
         uint8_t rbuf[256];
-        size_t pos = 0;
-        while (pos < n) {
-            uint32_t blk[16];
-            chacha_block(blk);
-            for (size_t w = 0; w < 16 && pos < n; ++w) {
-                for (size_t b = 0; b < 4 && pos < n; ++b) {
-                    rbuf[pos++] = static_cast<uint8_t>((blk[w] >> (b * 8)) & 0xFFu);
-                }
-            }
-        }
-        // Fast key erasure (forward secrecy).
-        uint32_t rk[16];
-        chacha_block(rk);
-        for (int i = 0; i < 8; ++i) key[i] = rk[i];
-        return emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
+        const size_t n = sqe.len < sizeof(rbuf) ? sqe.len : sizeof(rbuf);
+        random_bytes(rbuf, n);
+        const int32_t r = emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
+        crypto::wipe(rbuf, sizeof(rbuf));
+        return r;
     }
     if (fd.kind == FdKind::kDevRtc) {
-        const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
+        const uint64_t epoch = realtime().sec;
         uint64_t days = epoch / 86400u;
         const uint32_t sec_of_day = static_cast<uint32_t>(epoch % 86400u);
         // Clamp to 1 billion years (2,500,000 Gregorian 400-year cycles) to prevent u32 year overflow.
@@ -2402,141 +2853,43 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 target->id, target->name, st, core, static_cast<uint32_t>(target->owned.size()),
                 target->caps, target->uid, target->gid, static_cast<int>(target->nice));
         cpuset_hex(affinity(*target), [&](char c) { out += c; });
-        out.fmt(" sw=%u rss=%llu", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))));
+        out.fmt(" sw=%u rss=%llu swapped=%u%s", target->switches, static_cast<unsigned long long>(resident_pages(process_of(target))),
+                static_cast<unsigned>(process_of(target).vm.swaps.size()), process_of(target).no_swap ? " noswap" : "");
+        // What a blocked task waits for, to find a lost wakeup. The ids reveal layout and IPC: only for who may debug it.
+        if (st == 'B' && may_inspect(t, process_of(target))) {
+            static constexpr const char* kWaits[] = {"none", "pipe", "space", "task", "child", "futex", "service", "debug",
+                                                     "position", "swap", "vcpu"};
+            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kVcpu) + 1u, "WaitOn names");
+            const auto kind = static_cast<size_t>(target->wait_kind);
+            out.fmt(" wait=%s", kind < sizeof(kWaits) / sizeof(kWaits[0]) ? kWaits[kind] : "?"); // read without a lock
+            if (kind != static_cast<size_t>(WaitOn::kNothing)) out.fmt(":%llu", static_cast<unsigned long long>(target->wait_id));
+            out.fmt(" svc=%d req=%u reply=%u tid=%d pipe=%d irq=%d futex=0x%llx", target->blocked_svc_idx,
+                    target->blocked_req_id, target->blocked_needs_reply ? 1u : 0u, target->blocked_wait_tid,
+                    target->blocked_pipe_idx, target->blocked_irq,
+                    static_cast<unsigned long long>(target->blocked_futex_va));
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kVfsDir) {
         kern::String out;
-        auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (!g_services[i].active) continue;
-                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), pfx, pfx_len)) continue;
-                const char* sub = g_services[i].path.data() + pfx_len + 1;
-                if (!out.empty()) out += ' ';
-                out += sub;
-                if (g_services[i].is_prefix) out += '/';
-            }
-        };
-        if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats iommu";
-            list_svc_prefix("/proc", 5);
-            for (size_t i = 0; i < g_task_count; ++i) {
-                if (g_tasks[i].state != TaskState::kUnused) {
-                    out.fmt(" %u/", g_tasks[i].id);
-                }
-            }
-        } else if (fd.server_fid == 1) { // /proc/<pid>
-            out += "status fds";
-        } else if (fd.server_fid == 2) { // /dev
-            list_svc_prefix("/dev", 4);
-            if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc pci acpi dt isa null zero urandom power";
-            if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
-        } else if (fd.server_fid == 3) { // /net
-            list_svc_prefix("/net", 4);
-        } else if (fd.server_fid == 4) { // /tmp
-            list_svc_prefix("/tmp", 4);
-        } else if (fd.server_fid == 5) { // /etc
-            list_svc_prefix("/etc", 4);
-        } else if (fd.server_fid == 6) { // /boot
-            for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-                if (i > 0) out += ' ';
-                out += g_boot->modules[i].name;
-            }
-        } else if (fd.server_fid == 7) { // /
-            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
-            struct RootEntry {
-                const char* data;
-                size_t len;
-            };
-            RootEntry dirs[32];
-            size_t ndirs = 0;
-            auto cmp_entry = [](const RootEntry& a, const RootEntry& b) {
-                size_t n = a.len < b.len ? a.len : b.len;
-                for (size_t i = 0; i < n; ++i) {
-                    if (a.data[i] != b.data[i]) {
-                        return static_cast<uint8_t>(a.data[i]) < static_cast<uint8_t>(b.data[i]) ? -1 : 1;
-                    }
-                }
-                return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
-            };
-            auto add_dir = [&](const char* name, size_t len) {
-                RootEntry e{name, len};
-                for (size_t i = 0; i < ndirs; ++i) {
-                    if (cmp_entry(dirs[i], e) == 0) return;
-                }
-                if (ndirs >= 32) return;
-                size_t pos = ndirs++;
-                dirs[pos] = e;
-                while (pos > 0 && cmp_entry(dirs[pos - 1], dirs[pos]) > 0) {
-                    RootEntry tmp = dirs[pos - 1];
-                    dirs[pos - 1] = dirs[pos];
-                    dirs[pos] = tmp;
-                    --pos;
-                }
-            };
-            for (const char* name : kRootDirs) {
-                size_t len = 0;
-                while (name[len] != '\0') ++len;
-                add_dir(name, len);
-            }
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                const ServiceEndpoint& svc = g_services[i];
-                if (!svc.active || !svc.is_prefix || svc.path.size() <= 1) continue;
-                const char* name = svc.path.data() + 1;
-                const size_t len = svc.path.size() - 1;
-                size_t pos = 0;
-                while (pos < len && name[pos] != '/') ++pos;
-                if (pos != len) continue;
-                add_dir(name, len);
-            }
-            for (size_t i = 0; i < ndirs; ++i) {
-                if (i > 0) out += ' ';
-                out.append(dirs[i].data, dirs[i].len);
-                out += '/';
-            }
-        } else if (fd.server_fid == 8) { // /srv
-            static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
-            bool first = true;
-            for (const char* sn : kSrvNames) {
-                kern::String full("/srv/");
-                full += sn;
-                const char* tgt = nullptr;
-                size_t tlen = 0;
-                if (resolve_srv_target(full.c_str(), full.size(), &tgt, &tlen)) {
-                    if (!first) out += ' ';
-                    out += sn;
-                    first = false;
-                }
-            }
-        }
+        list_kernel_dir(fd, out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcMounts) {
         kern::String out;
         for (size_t i = 0; i < g_services.size(); ++i) {
             const ServiceEndpoint& svc = g_services[i];
-            if (!svc.active) continue;
+            if (!svc.active || !svc.is_prefix) continue;
             const char* src = "srv";
             if (svc.owner_task_idx < g_task_count && g_tasks[svc.owner_task_idx].name[0] != '\0')
                 src = g_tasks[svc.owner_task_idx].name;
-            const char* fstype = svc.is_prefix ? "p9fs" : "devfs";
-            switch (svc.fs_type) {
-                case abi::FsType::kExt2: fstype = "ext2"; break;
-                case abi::FsType::kFat32: fstype = "vfat"; break;
-                case abi::FsType::kExFat: fstype = "exfat"; break;
-                case abi::FsType::kIso9660: fstype = "iso9660"; break;
-                case abi::FsType::kHfsPlus: fstype = "hfsplus"; break;
-                default:
-                    if (str_eq(svc.path.data(), svc.path.size(), "/nfs")) fstype = "nfs4";
-                    else if (str_eq(svc.path.data(), svc.path.size(), "/tmp")) fstype = "tmpfs";
-                    break;
-            }
+            const char* fstype = svc.fs_type[0] ? svc.fs_type : "p9fs";
             out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
                     svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
         }
         out += "proc /proc procfs ro 0 0\n";
         out += "dev /dev devfs rw 0 0\n";
+        out += "boot /boot bootfs ro 0 0\n";
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcPs) {
@@ -2603,9 +2956,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         abi::IpcMsg& msg = svc.remote_cpu != 0 ? remote_msg : svc.at(svc.tail);
         msg = {};
         msg.req_id = new_req_id();
-        msg.client_id = t->pid;
-        msg.client_uid = t->uid;
-        msg.client_gid = t->gid;
+        stamp_client(msg, t);
         msg.op = static_cast<uint32_t>(abi::OpCode::kRead);
         msg.len = sqe.len;
         msg.shm_id = shm_id;
@@ -2618,7 +2969,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_hal->ipi_send(g_sec_cpu_id);
         } else {
             ++svc.tail;
-            wake_service_waiters(fd.service_idx);
+            const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
+            wake_service_waiters(fd.service_idx, submitted);
         }
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
@@ -2645,6 +2997,17 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
     const bool probe = op == abi::OpCode::kIsatty;
     Task& m = process_of(t);
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kSetControlling))
+        return controlling_tty(m, sqe.handle, m.ctty);
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kDetachControlling)) {
+        ControllingTty tty{};
+        const int32_t rc = controlling_tty(m, sqe.handle, tty);
+        if (rc < 0) return rc;
+        if (tty.service != m.ctty.service || tty.epoch != m.ctty.epoch ||
+            tty.fid != m.ctty.fid || tty.generation != m.ctty.generation) return abi::kErrNotTty;
+        m.ctty = {};
+        return abi::kErrOk;
+    }
     // Unbound standard descriptors of disk executables fall back to /dev/cons.
     if (!m.fds.open(sqe.handle)) {
         const bool implicit_console = probe && !(sqe.op_flags & abi::kIsattyPosix) && m.reserve_stdio && sqe.handle < 3;
@@ -2662,6 +3025,24 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             case abi::TtyControl::kSetAttributesFlush: bytes = sizeof(abi::TtyAttributes); break;
             case abi::TtyControl::kGetWindow:
             case abi::TtyControl::kSetWindow: bytes = sizeof(abi::TtyWindow); break;
+            case abi::TtyControl::kSetForeground: {
+                ControllingTty tty{};
+                const int32_t rc = controlling_tty(m, sqe.handle, tty);
+                if (rc < 0) return rc;
+                if (tty.service != m.ctty.service || tty.epoch != m.ctty.epoch ||
+                    tty.fid != m.ctty.fid || tty.generation != m.ctty.generation) return abi::kErrPerm;
+                if (sqe.offset > UINT32_MAX) return abi::kErrInval;
+                if (sqe.offset) {
+                    Task* child = find_task_by_id(static_cast<uint32_t>(sqe.offset));
+                    if (!child || child->is_thread || child->parent_tid != m.pid ||
+                        child->state == TaskState::kUnused || child->state == TaskState::kExited) return abi::kErrPerm;
+                }
+                break;
+            }
+            case abi::TtyControl::kSetOwner:
+                if (t->uid != 0) return abi::kErrPerm;
+                bytes = sizeof(uint32_t);
+                break;
             default: return abi::kErrNotTty;
         }
         if (sqe.len != bytes || (bytes && (!(sqe.flags & abi::kSqeFlagShm) ||
@@ -2673,12 +3054,14 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = {};
     msg.req_id = new_req_id();
-    msg.client_id = t->pid;
-    msg.client_uid = t->uid;
-    msg.client_gid = t->gid;
+    stamp_client(msg, t);
     msg.op = sqe.opcode;
     msg.fid = fd.server_fid;
     msg.file_offset = sqe.op_flags;
+    if (!probe && sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kSetForeground)) {
+        const uint32_t pid = static_cast<uint32_t>(sqe.offset);
+        __builtin_memcpy(msg.data, &pid, sizeof(pid));
+    }
     if (bytes) {
         msg.len = bytes;
         msg.shm_id = static_cast<uint32_t>(sqe.aux[0]);
@@ -2686,7 +3069,8 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         shm_grant(svc.owner_task_idx, msg.shm_id);
     }
     ++svc.tail;
-    wake_service_waiters(fd.service_idx);
+    const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
+    wake_service_waiters(fd.service_idx, submitted);
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
@@ -2812,7 +3196,8 @@ int32_t handle_file_position(Task* t, const abi::Sqe& sqe, bool* should_resched)
     uint64_t position = 0;
     const bool got = copy_from_user(&position, static_cast<hal::VirtAddr>(sqe.addr), sizeof(position));
     if (got) f->position = position;
-    end_hold(*t);
+    // made again once its page is in, it keeps the hold: swap_repeat_call() ends it if not
+    if (got || t->copy_miss == CopyMiss::kNone || t->copy_miss == CopyMiss::kLost) end_hold(*t);
     return got ? abi::kErrOk : abi::kErrPerm;
 }
 

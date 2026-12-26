@@ -143,6 +143,7 @@ inline void enable_fixed(Device& d) {
         uint32_t flags = gpu::pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
         if (f == Fmt::kB8G8R8A8Unorm || f == Fmt::kR8G8B8A8Unorm)
             flags |= abi::kFmtCapFilter | abi::kFmtCapRender | abi::kFmtCapBlend;
+        if (f == Fmt::kX8B8G8R8Unorm) flags |= abi::kFmtCapFilter | abi::kFmtCapTexture; // sampled only (fixed_texture.h)
         if (f == Fmt::kZ16Unorm || f == Fmt::kZ24UnormS8Uint || f == Fmt::kZ32Float) flags |= abi::kFmtCapRender;
         return flags;
     };
@@ -170,7 +171,7 @@ inline bool graphics_control(FbDev* fb, const char* key, size_t len, uint32_t va
 
 inline void attach_graphics(Device& d, const abi::PciBar& bar) {
     constexpr uint32_t end = 256u << 20;
-    if (bar.map_size < end || bar.va > UINTPTR_MAX - end || !requested(*d.io, "juniper.gfx=1")) return;
+    if (bar.map_size < end || bar.va > UINTPTR_MAX - end || !usr::cmdline_has(*d.io, "juniper.gfx=1")) return;
     const auto loc = mmio_r32(d.mmio, 0x2024);
     if (loc == UINT32_MAX || d.mc + end > (uint64_t{(loc >> 16) + 1} << 24)) return;
     d.vram_heap_start = kScratch + kHeap - d.boot_offset;

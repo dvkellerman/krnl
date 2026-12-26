@@ -10,6 +10,7 @@
 #include "../common/ring_client.h"
 #include "abi/endian.h"
 #include "abi/input.h"
+#include "abi/utf8.h"
 #include "usr/usr.h"
 
 
@@ -126,8 +127,6 @@ struct ThreadTestState {
     volatile uint32_t exited[2]{};
 };
 
-constexpr size_t kListingBytes = 2048;
-
 using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #if defined(__i386__)
 #define SH_ARCH "x86"
@@ -147,14 +146,26 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #endif
 #elif defined(__powerpc__)
 #define SH_ARCH "ppc"
-#elif defined(__mips__)
+#elif defined(__mips64)
 #define SH_ARCH "mips64"
+#elif defined(__mips__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define SH_ARCH "mipsel"
+#elif defined(__mips__)
+#define SH_ARCH "mips"
 #elif defined(__sparc__)
 #define SH_ARCH "sparc64"
 #elif defined(__ia64__)
 #define SH_ARCH "ia64"
+#elif defined(__alpha__)
+#define SH_ARCH "alpha"
+#elif defined(__hppa__)
+#define SH_ARCH "hppa"
+#elif defined(__m68k__)
+#define SH_ARCH "m68k"
+#elif defined(__i860__)
+#define SH_ARCH "i860"
 #endif
-constexpr char kDefaultPath[] = "/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
+constexpr char kDefaultPath[] = "/bin:/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
 #undef SH_ARCH
 
 // Shared window program images are read through, kept for the shell's lifetime.
@@ -248,8 +259,6 @@ uint32_t read_cow_faults(abi::IoRing& ring);
 void run_cowtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_sigtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s);
-int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path,
-                     char* out, size_t capacity);
 int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path);
 bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path);
 int32_t write_text(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, int32_t fd,
@@ -287,9 +296,6 @@ void run_script_file(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                        uint32_t shm_id, char* shm_buf, const char* path);
 void run_scripttest(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf);
-bool lookup_passwd_user(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
-                                          const char* want_name, uint32_t want_uid, bool by_name,
-                                          char* out_name, size_t out_cap, uint32_t* out_uid, uint32_t* out_gid);
 void run_svcdtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_nctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_mmaptest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);

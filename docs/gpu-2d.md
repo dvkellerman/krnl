@@ -9,15 +9,16 @@ Fills, copies, composition and batched text for clients of `/dev/dri/card0`. The
 
 A 2D surface is a buffer object created with `DrmOp::kGemCreate` and `kGemFlag2d`: width, height, `fmt` (`Fmt2d`)
 and an optional row `pitch` in bytes. Surfaces of one command may have different pitches. The server places them
-in VRAM when the GPU composites, else in system memory. Handle 0 is the visible framebuffer (`kXrgb8888`).
+in VRAM when the GPU composites, else in system memory. Handle 0 is the visible framebuffer, in the screen's format (`kXrgb8888`, or the format of
+its [depth](gpu-3d-interface.md#screen-depths): `Drm2d::fmt`).
 Fixed-function colour buffers can be used as surfaces as well.
 
 | Bits | Formats (little-endian pixel words) |
 |---|---|
 | 16 | `kRgb565` `kBgr565` `kXrgb1555` `kArgb1555` `kArgb4444` |
 | 24 | `kRgb888` `kBgr888` (packed) |
-| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` |
-| 8 | `kA8` |
+| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` `kRgbx8888` (2D on the CPU, 3D as `kX8B8G8R8Unorm`) |
+| 8 | `kA8`, `kRgb332` |
 | 1 | `kA1` (leftmost pixel in bit 7; only masks and glyph atlases) |
 
 A command can read a surface in another format of the same pixel size, for example a `kArgb8888` surface as
@@ -91,7 +92,9 @@ Messages carry up to `kDrmShmMaxBytes` (64 KiB; 4 KiB on sparc, mips and 32-bit 
 | nv-fermi | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
 | nv-tesla | hooks for 32 bpp, else 3D engine | 3D engine for 8888 targets, else CPU | as composite |
 | virtio-gpu (virgl) | host GPU on the screen, else CPU | host GPU on the screen, else CPU | as composite |
+| virtio-gpu without VirGL | CPU; changed rows of the screen go to the host 60 times a second | CPU | CPU |
 | matrox-mga, ati-radeon, amd-r300, amd-r600, intel-i915, intel-i965 | hooks for 32 bpp, else CPU | CPU; unscaled `kSrc` through the hooks | opaque 1 bpp through the mono hook, else CPU |
+| number9-i128 | BITBLT at 1, 2 and 4 bytes per pixel | CPU; unscaled `kSrc` through the hooks | CPU |
 | boot-fb, bochs-vbe | CPU | CPU | CPU |
 
 Details and limits:
@@ -123,9 +126,9 @@ Porter-Duff operator.
 
 ## Tests
 
-- **`2dsuite`** (`user/2dsuite`) runs on the target. It is not part of the images:
+- **`2dsuite`** (`tests/2dsuite`) runs on the target. It is not part of the images:
   ```
-  make ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/2dsuite.elf
+  make ARCH=x86_64 INTERACTIVE=1 build/x86_64/tests/2dsuite.elf
   ```
   It draws every operator, format, filter and text mode into offscreen surfaces and a window of the screen, reads
   the pixels back, and compares them with its own reference. The screen is restored. `-v` lists every check,

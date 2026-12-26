@@ -21,11 +21,14 @@ inline constexpr uint32_t kMiFlushDw = 0x13000002, kFlushStoreIndex = 1u << 21, 
 inline constexpr uint32_t kFlushOpStoreDw = 1u << 14, kFlushUseGtt = 1u << 2;
 
 struct PpgttPdp;
+struct PpgttPml4;
 
-// 4-level PPGTT shared by every context; GPU VA = GGTT address of each mapping.
+// PPGTT shared by every context; GPU VA = GGTT address of each mapping.
+// DG1 is 4-level (root = L3); Battlemage is 5-level (root = L4, vm_max_level = 4).
 struct Ppgtt {
-    Mem pml4;
-    PpgttPdp* pdp[512]{};
+    Mem root;
+    PpgttPml4* l3[512]{}; // BMG: L4 entries (VA bits 56:48) -> L3 directories
+    PpgttPdp* pdp[512]{}; // DG1: L3 entries (VA bits 47:39) -> PDP directories
 };
 
 enum class EngineKind : uint8_t { kRender, kCopy };
@@ -79,6 +82,14 @@ volatile uint32_t* lrc_regs(Engine& e);
 volatile uint32_t* hws(Engine& e);
 // Per-request overhead in dwords of emit_request_start() + request_end().
 uint32_t request_overhead(const Engine& e);
+
+// MCR registers from 12.70 on: multicast write, read of instance 0
+void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v);
+uint32_t mcr_multicast_read(Device& d, uint32_t reg);
+
+// mtl.cc: PAT and MOCS of 12.70
+bool mtl_pat(Device& d);
+bool mtl_mocs(Device& d);
 
 // LRC state page dword indices (L/gt/intel_lrc_reg.h:14-28, 0x42 + 1 for RCS RPCS).
 inline constexpr uint32_t kCtxContextControl = 0x02, kCtxRingHead = 0x04, kCtxRingTail = 0x06, kCtxRingStart = 0x08;

@@ -120,6 +120,69 @@ longjmp:
     csinc w0, w1, wzr, ne
     ret
 
+#elif defined(__riscv) && __riscv_xlen == 32
+
+setjmp:
+    sw ra, 0(a0)
+    sw sp, 4(a0)
+    sw s0, 8(a0)
+    sw s1, 12(a0)
+    sw s2, 16(a0)
+    sw s3, 20(a0)
+    sw s4, 24(a0)
+    sw s5, 28(a0)
+    sw s6, 32(a0)
+    sw s7, 36(a0)
+    sw s8, 40(a0)
+    sw s9, 44(a0)
+    sw s10, 48(a0)
+    sw s11, 52(a0)
+    fsd fs0, 56(a0)
+    fsd fs1, 64(a0)
+    fsd fs2, 72(a0)
+    fsd fs3, 80(a0)
+    fsd fs4, 88(a0)
+    fsd fs5, 96(a0)
+    fsd fs6, 104(a0)
+    fsd fs7, 112(a0)
+    fsd fs8, 120(a0)
+    fsd fs9, 128(a0)
+    fsd fs10, 136(a0)
+    fsd fs11, 144(a0)
+    li a0, 0
+    ret
+
+longjmp:
+    lw ra, 0(a0)
+    lw sp, 4(a0)
+    lw s0, 8(a0)
+    lw s1, 12(a0)
+    lw s2, 16(a0)
+    lw s3, 20(a0)
+    lw s4, 24(a0)
+    lw s5, 28(a0)
+    lw s6, 32(a0)
+    lw s7, 36(a0)
+    lw s8, 40(a0)
+    lw s9, 44(a0)
+    lw s10, 48(a0)
+    lw s11, 52(a0)
+    fld fs0, 56(a0)
+    fld fs1, 64(a0)
+    fld fs2, 72(a0)
+    fld fs3, 80(a0)
+    fld fs4, 88(a0)
+    fld fs5, 96(a0)
+    fld fs6, 104(a0)
+    fld fs7, 112(a0)
+    fld fs8, 120(a0)
+    fld fs9, 128(a0)
+    fld fs10, 136(a0)
+    fld fs11, 144(a0)
+    seqz a0, a1
+    add a0, a0, a1
+    ret
+
 #elif defined(__riscv)
 
 setjmp:
@@ -283,6 +346,56 @@ longjmp:
     ldc1 $f29, 136($4)
     ldc1 $f30, 144($4)
     ldc1 $f31, 152($4)
+    sltiu $2, $5, 1
+    jr $31
+    addu $2, $2, $5
+.set reorder
+
+#elif defined(__mips__)
+
+// o32: $s0-$s7, $gp, $sp, $fp, $ra and the doubles $f20-$f30
+.set noreorder
+setjmp:
+    sw $16, 0($4)
+    sw $17, 4($4)
+    sw $18, 8($4)
+    sw $19, 12($4)
+    sw $20, 16($4)
+    sw $21, 20($4)
+    sw $22, 24($4)
+    sw $23, 28($4)
+    sw $28, 32($4)
+    sw $29, 36($4)
+    sw $30, 40($4)
+    sw $31, 44($4)
+    sdc1 $f20, 48($4)
+    sdc1 $f22, 56($4)
+    sdc1 $f24, 64($4)
+    sdc1 $f26, 72($4)
+    sdc1 $f28, 80($4)
+    sdc1 $f30, 88($4)
+    jr $31
+    move $2, $0
+
+longjmp:
+    lw $16, 0($4)
+    lw $17, 4($4)
+    lw $18, 8($4)
+    lw $19, 12($4)
+    lw $20, 16($4)
+    lw $21, 20($4)
+    lw $22, 24($4)
+    lw $23, 28($4)
+    lw $28, 32($4)
+    lw $29, 36($4)
+    lw $30, 40($4)
+    lw $31, 44($4)
+    ldc1 $f20, 48($4)
+    ldc1 $f22, 56($4)
+    ldc1 $f24, 64($4)
+    ldc1 $f26, 72($4)
+    ldc1 $f28, 80($4)
+    ldc1 $f30, 88($4)
     sltiu $2, $5, 1
     jr $31
     addu $2, $2, $5
@@ -475,6 +588,184 @@ longjmp:
     ;;
     br.ret.sptk.many b0
     ;;
+
+#elif defined(__alpha__)
+
+setjmp:
+    stq     $9,  0($16)
+    stq     $10, 8($16)
+    stq     $11, 16($16)
+    stq     $12, 24($16)
+    stq     $13, 32($16)
+    stq     $14, 40($16)
+    stq     $15, 48($16)
+    stq     $26, 56($16)    /* ra */
+    stq     $30, 64($16)    /* sp */
+    stt     $f2, 72($16)
+    stt     $f3, 80($16)
+    stt     $f4, 88($16)
+    stt     $f5, 96($16)
+    stt     $f6, 104($16)
+    stt     $f7, 112($16)
+    stt     $f8, 120($16)
+    stt     $f9, 128($16)
+    clr     $0
+    ret     $31, ($26), 1
+
+longjmp:
+    ldq     $9,  0($16)
+    ldq     $10, 8($16)
+    ldq     $11, 16($16)
+    ldq     $12, 24($16)
+    ldq     $13, 32($16)
+    ldq     $14, 40($16)
+    ldq     $15, 48($16)
+    ldq     $26, 56($16)    /* ra */
+    ldq     $30, 64($16)    /* sp */
+    ldt     $f2, 72($16)
+    ldt     $f3, 80($16)
+    ldt     $f4, 88($16)
+    ldt     $f5, 96($16)
+    ldt     $f6, 104($16)
+    ldt     $f7, 112($16)
+    ldt     $f8, 120($16)
+    ldt     $f9, 128($16)
+    mov     $17, $0
+    cmoveq  $0, 1, $0
+    ret     $31, ($26), 1
+
+#elif defined(__hppa__)
+
+setjmp:
+    stw     %r3,   0(%r26)
+    stw     %r4,   4(%r26)
+    stw     %r5,   8(%r26)
+    stw     %r6,  12(%r26)
+    stw     %r7,  16(%r26)
+    stw     %r8,  20(%r26)
+    stw     %r9,  24(%r26)
+    stw     %r10, 28(%r26)
+    stw     %r11, 32(%r26)
+    stw     %r12, 36(%r26)
+    stw     %r13, 40(%r26)
+    stw     %r14, 44(%r26)
+    stw     %r15, 48(%r26)
+    stw     %r16, 52(%r26)
+    stw     %r17, 56(%r26)
+    stw     %r18, 60(%r26)
+    stw     %r2,  64(%r26)   /* rp */
+    stw     %r30, 68(%r26)   /* sp */
+    bv      %r0(%r2)
+    ldi     0, %r28
+
+longjmp:
+    ldw      0(%r26), %r3
+    ldw      4(%r26), %r4
+    ldw      8(%r26), %r5
+    ldw     12(%r26), %r6
+    ldw     16(%r26), %r7
+    ldw     20(%r26), %r8
+    ldw     24(%r26), %r9
+    ldw     28(%r26), %r10
+    ldw     32(%r26), %r11
+    ldw     36(%r26), %r12
+    ldw     40(%r26), %r13
+    ldw     44(%r26), %r14
+    ldw     48(%r26), %r15
+    ldw     52(%r26), %r16
+    ldw     56(%r26), %r17
+    ldw     60(%r26), %r18
+    ldw     64(%r26), %r2    /* rp */
+    ldw     68(%r26), %r30   /* sp */
+    comib,<> 0, %r25, 1f
+    copy    %r25, %r28
+    ldi     1, %r28
+1:
+    bv,n    %r0(%r2)
+
+#elif defined(__i860__)
+
+/* jmp_buf: r1, sp, fp, r4-r15, f2-f7 (the callee-saved state); from the musl port */
+setjmp:
+	st.l	%r1,0(%r16)
+	st.l	%sp,4(%r16)
+	st.l	%fp,8(%r16)
+	st.l	%r4,12(%r16)
+	st.l	%r5,16(%r16)
+	st.l	%r6,20(%r16)
+	st.l	%r7,24(%r16)
+	st.l	%r8,28(%r16)
+	st.l	%r9,32(%r16)
+	st.l	%r10,36(%r16)
+	st.l	%r11,40(%r16)
+	st.l	%r12,44(%r16)
+	st.l	%r13,48(%r16)
+	st.l	%r14,52(%r16)
+	st.l	%r15,56(%r16)
+	fst.l	%f2,60(%r16)
+	fst.l	%f3,64(%r16)
+	fst.l	%f4,68(%r16)
+	fst.l	%f5,72(%r16)
+	fst.l	%f6,76(%r16)
+	fst.l	%f7,80(%r16)
+	bri	%r1
+	mov	%r0,%r16
+
+longjmp:
+	mov	%r17,%r18
+	btne	0,%r18,1f
+	or	1,%r0,%r18
+1:	ld.l	4(%r16),%sp
+	ld.l	8(%r16),%fp
+	ld.l	12(%r16),%r4
+	ld.l	16(%r16),%r5
+	ld.l	20(%r16),%r6
+	ld.l	24(%r16),%r7
+	ld.l	28(%r16),%r8
+	ld.l	32(%r16),%r9
+	ld.l	36(%r16),%r10
+	ld.l	40(%r16),%r11
+	ld.l	44(%r16),%r12
+	ld.l	48(%r16),%r13
+	ld.l	52(%r16),%r14
+	ld.l	56(%r16),%r15
+	fld.l	60(%r16),%f2
+	fld.l	64(%r16),%f3
+	fld.l	68(%r16),%f4
+	fld.l	72(%r16),%f5
+	fld.l	76(%r16),%f6
+	fld.l	80(%r16),%f7
+	ld.l	0(%r16),%r1
+	bri	%r1
+	mov	%r18,%r16
+
+#elif defined(__m68k__)
+
+setjmp:
+    move.l  4(%sp), %a0
+    movem.l %d2-%d7/%a2-%a6, (%a0)
+    move.l  %sp, 44(%a0)
+    move.l  (%sp), 48(%a0)
+    moveq   #0, %d0
+    rts
+
+longjmp:
+    move.l  4(%sp), %a0
+    move.l  8(%sp), %d0
+    bne.s   1f
+    moveq   #1, %d0
+1:
+    movem.l (%a0), %d2-%d7/%a2-%a6
+    move.l  44(%a0), %sp
+    move.l  48(%a0), (%sp)
+    rts
+
+.globl __m68k_read_tp
+.type __m68k_read_tp, @function
+__m68k_read_tp:
+    trap    #2
+    rts
+.size __m68k_read_tp, . - __m68k_read_tp
 
 #else
 #error "setjmp of this architecture"

@@ -14,7 +14,7 @@ namespace {
 uint32_t format_comps(GLenum format) {
     switch (integer_ok() ? plain_format(format) : format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
-    case GL_INTENSITY: case GL_STENCIL_INDEX:
+    case GL_STENCIL_INDEX: // GL_INTENSITY is no pixel format (GL 2.1 table 3.6)
         return 1;
     case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;
@@ -117,10 +117,13 @@ void store_component(GLenum type, uint8_t* p, uint32_t i, float c) {
 
 // Stencil index to a type: integer types keep the low bits, float the value.
 void store_index(GLenum type, uint8_t* p, uint32_t s) {
-    switch (type) {
-    case GL_UNSIGNED_BYTE: case GL_BYTE:   p[0] = static_cast<uint8_t>(s); break;
-    case GL_UNSIGNED_SHORT: case GL_SHORT: store(p, static_cast<uint16_t>(s)); break;
-    case GL_UNSIGNED_INT: case GL_INT:     store(p, s); break;
+    switch (type) { // signed types mask with 2^(n-1) - 1 (GL 4.6 table 18.3)
+    case GL_UNSIGNED_BYTE:  p[0] = static_cast<uint8_t>(s); break;
+    case GL_BYTE:           p[0] = static_cast<uint8_t>(s & 0x7fu); break;
+    case GL_UNSIGNED_SHORT: store(p, static_cast<uint16_t>(s)); break;
+    case GL_SHORT:          store(p, static_cast<uint16_t>(s & 0x7fffu)); break;
+    case GL_UNSIGNED_INT:   store(p, s); break;
+    case GL_INT:            store(p, s & 0x7fffffffu); break;
     case GL_FLOAT:                         store(p, static_cast<float>(s)); break;
     case GL_HALF_FLOAT:                    store(p, gpu::sw::f2h(static_cast<float>(s))); break;
     default: break;
@@ -169,7 +172,10 @@ GLenum px_error(GLenum format, GLenum type) {
     // Integer components come from integer types, packed ones included (GL 3.3 table 3.8)
     if (int_pixels(format)) {
         const Packed* pk = packed(type);
-        if (!integer_ok() || (pk ? !pk->bits[0] : type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
+        if (!integer_ok()) return GL_INVALID_ENUM;
+        // floating-point types are an operation error (GL 4.6 section 8.4.4), unknown ones an enum error
+        if ((pk && !pk->bits[0]) || type == GL_FLOAT || type == GL_HALF_FLOAT) return GL_INVALID_OPERATION;
+        if (!pk && (type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
         return px_valid(plain_format(format), type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
     }
     if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;
@@ -308,9 +314,9 @@ void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t) {
     p[1] = t.s;
 }
 
-void px_pack_ds(GLenum type, const DsTexel& t, void* dst) {
-    const double z = depth_transfer(t.z);
-    const uint32_t s = stencil_transfer(t.s) & 0xffu;
+void px_pack_ds(GLenum type, const DsTexel& t, void* dst, bool tex_image) {
+    const double z = tex_image ? (t.z > 0.0 ? (t.z < 1.0 ? t.z : 1.0) : 0.0) : depth_transfer(t.z);
+    const uint32_t s = (tex_image ? t.s : stencil_transfer(t.s)) & 0xffu;
     uint32_t w[2] = {to_d24(z) << 8 | s, 0u};
     if (ds_bytes(type) == 8u) ds_store(abi::PipeFmt::kZ32FloatS8X24Uint, w, {z, s});
     __builtin_memcpy(dst, w, ds_bytes(type));
@@ -329,29 +335,32 @@ DsTexel px_unpack_ds(GLenum type, const void* src) {
 uint32_t px_unpack_stencil(GLenum type, const void* src) { return stencil_transfer(static_cast<int32_t>(px_index(type, src))) & 0xffu; }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
-// Texture images (glGetTexImage) take luminance from R alone (table 6.1).
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp) {
+// Texture images (glGetTexImage) take luminance from R alone (table 6.1) and no pixel transfer (section 6.1.4).
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp, bool snorm) {
     auto* p = static_cast<uint8_t*>(dst);
     const GlContext& g = ctx();
     if (format == GL_STENCIL_INDEX) {
-        store_index(type, p, stencil_transfer(static_cast<int64_t>(v[0])));
+        const int64_t s = static_cast<int64_t>(v[0]);
+        store_index(type, p, tex_image ? static_cast<uint32_t>(s) : stencil_transfer(s));
         if (g.pack_swap) swap_elems(p, type_bytes(type), type_bytes(type));
         return;
     }
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t n = 1;
     if (format == GL_DEPTH_COMPONENT) {
-        c[0] = clamp01(v[0] * g.depth_scale + g.depth_bias);
+        c[0] = clamp01(tex_image ? v[0] : v[0] * g.depth_scale + g.depth_bias);
     } else {
-        float x[4];
+        float x[4], y[4];
         const bool all = !clamp && (type == GL_FLOAT || type == GL_HALF_FLOAT || type == GL_UNSIGNED_INT_10F_11F_11F_REV ||
                                     type == GL_UNSIGNED_INT_5_9_9_9_REV);
-        const float lo = !clamp && (type == GL_BYTE || type == GL_SHORT || type == GL_INT) ? -1.0f : 0.0f;
-        auto lim = [all, lo](float f) { return all ? f : f < lo ? lo : f > 1.0f ? 1.0f : f; };
-        for (int i = 0; i < 4; ++i) x[i] = lim(v[i] * g.px_scale[i] + g.px_bias[i]);
-        if (g.map_color)
-            for (uint32_t i = 0; i < 4; ++i) x[i] = lim(pixel_map_color(GL_PIXEL_MAP_R_TO_R + i, x[i]));
-        const float l = tex_image ? x[0] : lim(x[0] + x[1] + x[2]); // ReadPixels sums RGB
+        // [-1, 1] only from signed normalized buffers without clamping (GL 4.6 section 18.2.8), NaN as the lower bound
+        const float lo = !clamp && snorm && (type == GL_BYTE || type == GL_SHORT || type == GL_INT) ? -1.0f : 0.0f;
+        auto lim = [all, lo](float f) { return all ? f : !(f >= lo) ? lo : f > 1.0f ? 1.0f : f; };
+        for (int i = 0; i < 4; ++i) y[i] = tex_image ? v[i] : v[i] * g.px_scale[i] + g.px_bias[i];
+        if (g.map_color && !tex_image)
+            for (uint32_t i = 0; i < 4; ++i) y[i] = pixel_map_color(GL_PIXEL_MAP_R_TO_R + i, lim(y[i]));
+        for (int i = 0; i < 4; ++i) x[i] = lim(y[i]);
+        const float l = tex_image ? x[0] : lim(y[0] + y[1] + y[2]); // ReadPixels sums RGB, then clamps (GL 2.1 section 4.3.2)
         switch (format) {
         case GL_RED:   c[0] = x[0]; break;
         case GL_GREEN: c[0] = x[1]; break;
@@ -503,7 +512,8 @@ bool px_plain() {
     return ident;
 }
 
-bool srgb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
+bool srgb_tex_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
+bool srgb_ok() { return srgb_tex_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2SrgbRender); }
 
 bool packed_float_ok() { return color_float() && (ctx().pipe_caps.features & abi::kPipeFeatFmtWide); }
 
@@ -517,7 +527,7 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
     case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC:
-        return srgb_ok() ? kSrgbFmt : kColorFmt;
+        return srgb_tex_ok() ? kSrgbFmt : kColorFmt;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT:
     case GL_COMPRESSED_R11_EAC: case GL_COMPRESSED_SIGNED_R11_EAC: case GL_COMPRESSED_RG11_EAC: case GL_COMPRESSED_SIGNED_RG11_EAC:
         return abi::PipeFmt::kR16G16B16A16Float;
@@ -601,13 +611,13 @@ bool fmt_renderable(abi::PipeFmt f) {
 
 abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
     const abi::PipeFmt f = image_fmt(base, ifmt);
-    return rbo || !fbo_direct(ctx()) ? f : store_fmt(base, f);
+    return rbo ? f : store_fmt(base, f);
 }
 
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
 
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
-    if (hw_fixed(ctx())) return fixed_pack16(to, src, n, dst);
+    if (hw_fixed(ctx())) return fixed_pack(to, src, n, dst);
     const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
     const bool bgra = from == kColorFmt, swap = raw_fmt(from) == kColorFmt && raw_fmt(to) == abi::PipeFmt::kR8G8B8A8Unorm;
     for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {
@@ -634,13 +644,27 @@ bool fmt_wide(abi::PipeFmt f) {
            f == PF::kR10G10B10A2Unorm;
 }
 
+// Component sizes R, G, B, A of the format, zero for those it lacks
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
-    const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
-    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR10G10B10A2Uint;
-    const GLint n = r11 ? 11 : rgb10 ? 10 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
+    struct Packed {
+        PF f;
+        GLint r, g, b, a;
+    };
+    static constexpr Packed kPacked[] = {
+        {PF::kB5G6R5Unorm, 5, 6, 5, 0},          {PF::kB4G4R4A4Unorm, 4, 4, 4, 4},        {PF::kB5G5R5A1Unorm, 5, 5, 5, 1},
+        {PF::kB2G3R3Unorm, 3, 3, 2, 0},          {PF::kB8G8R8Unorm, 8, 8, 8, 0},          {PF::kX8B8G8R8Unorm, 8, 8, 8, 0},
+        {PF::kR10G10B10A2Unorm, 10, 10, 10, 2},  {PF::kR10G10B10A2Uint, 10, 10, 10, 2},   {PF::kR11G11B10Float, 11, 11, 10, 0},
+        {PF::kR9G9B9E5Float, 9, 9, 9, 0},
+    };
+    for (const Packed& p : kPacked)
+        if (p.f == f) {
+            bits[0] = p.r, bits[1] = p.g, bits[2] = p.b, bits[3] = p.a;
+            return;
+        }
+    // Components of one size; callers drop those the base format lacks
+    const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f);
+    const GLint n = fi.compressed || !fi.comps ? 8 : static_cast<GLint>(fi.bytes * 8u / fi.comps);
     bits[0] = bits[1] = bits[2] = bits[3] = n;
-    if (r11) bits[2] = 10;
-    if (rgb10) bits[3] = 2;
 }
 
 void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]) {

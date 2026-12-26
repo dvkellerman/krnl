@@ -45,7 +45,43 @@ uint64_t g_alarm_at = 0;
 uint32_t g_load_due = 500;    // tick of the next load sample
 // Runnable tasks, sampled every five seconds in units of 1/2048 task.
 uint32_t g_load_avg[3]{};
+uint64_t g_boot_epoch = 0;
 uint64_t g_rtc_base_secs = 0;
+
+// Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
+#ifdef KRNL_SELFTEST
+// Whether word stands alone on the command line
+static bool cmdline_word(const char* cmd, const char* word) {
+    size_t len = 0;
+    while (word[len]) ++len;
+    while (cmd && *cmd) {
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        const char* p = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\t') ++cmd;
+        if (static_cast<size_t>(cmd - p) == len && __builtin_memcmp(p, word, len) == 0) return true;
+    }
+    return false;
+}
+#endif
+
+static int32_t rtc_offset(const char* cmd) {
+    constexpr char key[] = "rtc.offset=";
+    while (cmd && *cmd) {
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        const char* p = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\t') ++cmd;
+        if (cmd - p < static_cast<int>(sizeof(key)) || __builtin_memcmp(p, key, sizeof(key) - 1)) continue;
+        p += sizeof(key) - 1;
+        const bool negative = *p == '-';
+        if (negative || *p == '+') ++p;
+        if (p == cmd) continue;
+        int32_t seconds = 0;
+        while (p < cmd && *p >= '0' && *p <= '9' && seconds <= 86400)
+            seconds = seconds * 10 + (*p++ - '0');
+        if (p == cmd && seconds <= 86400) return negative ? -seconds : seconds;
+    }
+    return 0;
+}
 // Guarded by g_shm_lock. All slots below g_shm_free_hint are in use, so ids stay dense.
 kern::Vec<ShmObject> g_shm;
 size_t g_shm_free_hint = 0;
@@ -78,15 +114,24 @@ size_t klog_copy(char* dst, uint64_t seq, size_t cap) {
     return n;
 }
 
+static constexpr char kKlogGap[] = "\n[kern] a part of the log is missing here\n";
+
+// The length visible through /dev/klog, including the boot prefix and any gap.
+// The caller holds g_klog_lock.
+uint64_t klog_size() {
+    const uint64_t first = klog_first();
+    if (first <= g_klog_kept) return g_klog_seq;
+    return g_klog_kept + sizeof(kKlogGap) - 1u + (g_klog_seq - first);
+}
+
 // What /dev/klog has at off: the start of the boot also when the ring has lost it, then a line that says so, then the ring.
 size_t klog_read(char* dst, uint64_t off, size_t cap) {
-    static constexpr char kGap[] = "\n[kern] a part of the log is missing here\n";
     const uint64_t first = klog_first();
     const bool gap = first > g_klog_kept;
-    const uint64_t head = gap ? g_klog_kept + sizeof(kGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
+    const uint64_t head = gap ? g_klog_kept + sizeof(kKlogGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
     if (off >= head) return klog_copy(dst, gap ? first + off - head : off, cap);
     size_t n = 0;
-    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kGap[off + n - g_klog_kept];
+    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kKlogGap[off + n - g_klog_kept];
     return n;
 }
 
@@ -120,6 +165,12 @@ size_t kcons_take_locked(char* dst, size_t cap) {
     return n;
 }
 
+// Bytes taken that could not be handed out: the next read gets them again
+void kcons_give_back_locked(size_t n) {
+    g_kcons_cursor -= n;
+    __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
+}
+
 // The owner went away: the kernel prints what it left and writes directly again.
 void kcons_release(int32_t owner_id) {
     kern::SpinLockGuard guard(g_klog_lock);
@@ -138,44 +189,31 @@ void kcons_reclaim() {
     if (owner >= 0) kcons_release(owner);
 }
 
-void kwrite(const char* s) {
+void kwrite(const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[256];
     size_t len = 0;
-    while (s[len] != '\0') ++len;
-    kwrite_buf(s, len);
-}
-
-void kwrite_uint(uint64_t value) {
-    char buf[21];
-    size_t i = 0;
-    if (value == 0) {
-        buf[i++] = '0';
-    } else {
-        char rev[21];
-        size_t r = 0;
-        while (value > 0) {
-            rev[r++] = static_cast<char>('0' + (value % 10u));
-            value /= 10u;
+    auto flush = [&]() {
+        if (len > 0) {
+            kwrite_buf(buf, len);
+            len = 0;
         }
-        while (r > 0) buf[i++] = rev[--r];
-    }
-    kwrite_buf(buf, i);
-}
-
-void kwrite_hex(uint64_t value) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    char buf[20];
-    size_t len = 0;
-    buf[len++] = '0';
-    buf[len++] = 'x';
-    bool started = false;
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xf);
-        if (nibble != 0 || started || shift == 0) {
-            buf[len++] = kHex[nibble];
-            started = true;
+    };
+    auto emit = [&](const char* s, size_t n) {
+        while (n > 0) {
+            if (len == sizeof(buf)) flush();
+            const size_t space = sizeof(buf) - len;
+            const size_t take = n < space ? n : space;
+            for (size_t i = 0; i < take; ++i) buf[len++] = s[i];
+            s += take;
+            n -= take;
         }
-    }
-    kwrite_buf(buf, len);
+    };
+    va_list ap;
+    va_start(ap, fmt);
+    kern::vformat(emit, fmt, ap);
+    va_end(ap);
+    flush();
 }
 
 bool str_eq(const char* a, size_t a_len, const char* b) {
@@ -210,13 +248,8 @@ kern::Vec<PciDevice> g_pci_devs;
 
 kern::CpuSet g_online_cpus; // CPUs the scheduler uses
 
-// Firmware left a small MMIO BAR0 unassigned (addr == 0): place it in the legacy 0xE0000000 window.
-uint64_t g_pci_mmio_next = 0xE0000000ULL;
-
 kern::Vec<DtBusDev> g_dt_bus_devs;
 uint32_t g_dt_node_count    = 0;
-char*    g_dt_text          = nullptr;
-size_t   g_dt_text_len      = 0;
 
 // ISA & ISAPnP 1.0a discovered devices.
 abi::IsaDevice g_isa_devs[kern::isa::kMaxIsaDevices];
@@ -247,6 +280,15 @@ uint32_t g_cow_faults = 0;
 uint32_t g_demand_faults = 0;
 uint32_t g_pt_pages_alloc = 0;
 uint32_t g_perf_syscalls = 0;
+uint32_t g_perf_opcodes[kPerfOpMax]{};
+uint32_t g_perf_vm_ops[kPerfVmOps]{};
+uint64_t g_perf_vm_entries = 0;
+uint32_t g_perf_vm_exits[kPerfVmExits]{};
+uint32_t g_perf_vm_fills = 0;
+PerfVmIoSlot g_perf_vm_io[kPerfVmIoSlots]{};
+uint32_t g_perf_vm_io_overflow = 0;
+PerfVmMmioSlot g_perf_vm_mmio[kPerfVmMmioSlots]{};
+uint32_t g_perf_vm_mmio_overflow = 0;
 uint32_t g_perf_irq_waits = 0;
 uint32_t g_perf_irq_timeouts = 0;
 uint32_t g_perf_irq_hits = 0;
@@ -323,6 +365,9 @@ void leave_process(Task& thread) {
     if (thread.thread_next) g_tasks[thread.thread_next - 1u].thread_prev = thread.thread_prev;
     thread.thread_next = thread.thread_prev = 0;
     __atomic_fetch_add(&leader.cpu_ticks, thread.cpu_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.user_ticks, thread.user_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.kern_ticks, thread.kern_ticks, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&leader.guest_ticks, thread.guest_ticks, __ATOMIC_RELAXED);
     --leader.threads;
     thread.is_thread = false;
 }
@@ -362,7 +407,10 @@ bool g_pc_on = false;
 
 // Maps a page whose content is new. No CPU fetches what the frame held before, or what is still in a data cache.
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    if ((flags & hal::kMapExec) && g_hal->icache_sync) g_hal->icache_sync(pa, g_boot->page_size);
+    if ((flags & hal::kMapExec) && g_hal->icache_sync) {
+        g_hal->icache_sync(pa, g_boot->page_size);
+        icache_sync_other_cpus();
+    }
     return g_hal->aspace_map_page(aspace, va, pa, flags);
 }
 ServiceTable g_services;
@@ -413,7 +461,7 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 size_t g_handoff_target = kNoTask;
 kern::Vec<LostOpen> g_lost_opens;
 
-uint32_t g_vm_refs[16]{};
+kern::Table<VmObject> g_vms;
 IdleChoice* g_idle_choices = nullptr;
 IdleUse* g_idle_use = nullptr;  // g_idle_limit per CPU
 uint32_t g_idle_count = 0, g_idle_limit = 0;
@@ -442,9 +490,8 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     }
     const hal::VirtAddr page_va = ring_user_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
     auto pin = [&](hal::PhysAddr pa) {
-        const uintptr_t kva = g_boot->phys_map_base + static_cast<uintptr_t>(pa) + static_cast<uintptr_t>(page_off);
         t->pinned_ring_va = ring_user_addr;
-        t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(kva);
+        t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
         return t->pinned_ring_ptr;
     };
     Task& p = process_of(t);
@@ -461,6 +508,13 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     if (v && v->kind == VmaKind::kAnon && (v->flags & kPageFlagShared) == 0 && g_hal->aspace_query_page &&
         g_hal->aspace_query_page(p.aspace, page_va, &pa, &flags) && pa != 0 && (flags & hal::kMapWrite) != 0) return pin(pa);
     return nullptr;
+}
+
+// A call that has no effect when it fails for want of memory: it waits while swapping frees pages, as fork does. Not
+// at the count limit of pipe pages, which is no lack of memory.
+static bool no_mem_waits(const abi::Sqe& sqe) {
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    return (op == abi::OpCode::kPipe && pipe_room(1)) || (op == abi::OpCode::kSocketPair && pipe_room(2));
 }
 
 int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place) {
@@ -505,11 +559,19 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     } else {
         res = dispatch_sqe(t, sqe, should_resched);
     }
+    if (swap_repeat_call(t, res)) {
+        *should_resched = *retry_in_place = true;
+        return abi::kErrAgain;
+    }
+    // The call is over; others may come between its repetitions.
+    if ((t->links.count | t->links.asked) != 0 && res != abi::kErrAgain && takes_path(sqe.opcode)) t->links.release();
 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
                           op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
-    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1)) {
+    // kVmRun comes again by itself: after an interrupt of the host, or once its vCPU has an interrupt to take
+    if (res == abi::kErrAgain && (op == abi::OpCode::kVm ||
+        (*should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)))) {
         *retry_in_place = true;
         return res;
     }
@@ -542,6 +604,130 @@ bool starts_ipc_batch(const abi::Sqe& sqe) {
            (sqe.flags & (abi::kSqeFlagLink | abi::kSqeFlagLastFd)) == abi::kSqeFlagLink;
 }
 
+bool starts_open_fd_io_batch(const abi::Sqe& sqe) {
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    if (op != abi::OpCode::kRead && op != abi::OpCode::kWrite) return false;
+    if ((sqe.flags & abi::kSqeFlagShm) == 0 || sqe.len == 0) return false;
+    if ((sqe.flags & (abi::kSqeFlagLink | abi::kSqeFlagLastFd | abi::kSqeFlagPassFd | abi::kSqeFlagNonBlock)) != 0) {
+        return false;
+    }
+    if (op == abi::OpCode::kWrite && (sqe.flags & abi::kSqeFlagWaitReply) == 0) return false;
+    return true;
+}
+
+// Enqueues 2..Task::kMaxIpcBatch independent SHM kRead/kWrite SQEs on open service fds
+// owned by the same local server in a single sys_ring_enter round-trip (true async multi-in-flight I/O).
+bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
+                          bool* should_resched, bool* retry_in_place) {
+    if (avail < 2u || !starts_open_fd_io_batch(sqes[0])) return false;
+
+    const uint32_t limit = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
+    uint32_t svc_idxs[Task::kMaxIpcBatch]{};
+    uint32_t fids[Task::kMaxIpcBatch]{};
+    uint32_t res_flags[Task::kMaxIpcBatch]{};
+    uint32_t shms_to_grant[Task::kMaxIpcBatch]{};
+    uint32_t shm_cnt = 0;
+    uint32_t owner = 0;
+    bool owner_set = false;
+    bool any_streaming = false;
+    uint32_t n = 0;
+
+    for (uint32_t j = 0; j < limit; ++j) {
+        const abi::Sqe& sj = sqes[j];
+        if (!starts_open_fd_io_batch(sj)) break;
+        const auto op = static_cast<abi::OpCode>(sj.opcode);
+        if (!process_of(t).fds.open(sj.handle)) break;
+        const FdEntry* fd = &process_of(t).fds[sj.handle];
+        if (fd->kind != FdKind::kService) break;
+        if (op == abi::OpCode::kRead && (fd->flags & abi::kOpenRead) == 0) break;
+        if (op == abi::OpCode::kWrite && (fd->flags & abi::kOpenWrite) == 0) break;
+        ServiceEndpoint* sp = service_of(*fd);
+        if (!sp || sp->remote_cpu != 0) break;
+        if (!owner_set) {
+            owner = sp->owner_task_idx;
+            owner_set = true;
+        } else if (sp->owner_task_idx != owner) {
+            break;
+        }
+        const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
+        if (!validate_shm_range(sid, sj.offset, sj.len)) break;
+
+        // Count how many entries in this batch already target fd->service_idx.
+        uint32_t need = 1u;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (svc_idxs[k] == fd->service_idx) ++need;
+        }
+        if (!sp->room(need)) break;
+
+        svc_idxs[n] = fd->service_idx;
+        fids[n] = fd->server_fid;
+        res_flags[n] = (op == abi::OpCode::kWrite) ? append_flag(fd->flags) : 0u;
+        any_streaming |= service_is_streaming(*sp);
+
+        bool seen_shm = false;
+        for (uint32_t s = 0; s < shm_cnt; ++s) {
+            if (shms_to_grant[s] == sid) {
+                seen_shm = true;
+                break;
+            }
+        }
+        if (!seen_shm) shms_to_grant[shm_cnt++] = sid;
+        ++n;
+    }
+    if (n < 2u) return false;
+
+    for (uint32_t s = 0; s < shm_cnt; ++s) shm_grant(owner, shms_to_grant[s]);
+
+    for (uint32_t j = 0; j < n; ++j) {
+        const abi::Sqe& sj = sqes[j];
+        ServiceEndpoint& svc = g_services[svc_idxs[j]];
+        svc.last_client_slot = process_idx();
+        const uint32_t rid = new_req_id();
+        abi::IpcMsg& msg = svc.at(svc.tail);
+        msg = {};
+        msg.req_id = rid;
+        stamp_client(msg, t);
+        msg.op = sj.opcode;
+        msg.len = sj.len;
+        msg.shm_id = static_cast<uint32_t>(sj.aux[0]);
+        msg.shm_offset = static_cast<uint32_t>(sj.offset);
+        msg.file_offset = sj.aux[1];
+        msg.fid = fids[j];
+        msg.reserved = res_flags[j];
+        t->batch_req_ids[j] = rid;
+        t->batch_results[j] = 0;
+        ++svc.tail;
+        trace(TraceEvent::Batch, t->id, rid, svc_idxs[j], msg.op);
+        if (sj.opcode == static_cast<uint8_t>(abi::OpCode::kWrite)) ++g_zero_copy_writes;
+    }
+
+    // Wake each touched service endpoint once.
+    for (uint32_t j = 0; j < n; ++j) {
+        bool dup = false;
+        for (uint32_t k = 0; k < j; ++k) {
+            if (svc_idxs[k] == svc_idxs[j]) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) wake_service_waiters(svc_idxs[j]);
+    }
+
+    t->set_state(TaskState::kBlocked);
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = 0;
+    t->blocked_req_owner = owner;
+    t->blocked_needs_reply = false;
+    await_reply(*t, !any_streaming);
+    t->blocked_xcore = false;
+    t->batch_count = static_cast<uint8_t>(n);
+    t->batch_done = 0;
+    t->batch_ready = false;
+    *should_resched = true;
+    *retry_in_place = true;
+    return true;
+}
+
 // Enqueues an entire linked kOpen -> (kRead|kWrite)* -> kClose SQE chain to a
 // batch-capable server in one go (standard Plan 9 ops, single client<->server round-trip).
 bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
@@ -557,12 +743,17 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
             t->batch_ready = false;
             return false;
         }
-        for (uint8_t k = 0; k < n; ++k) out_res[k] = t->batch_results[k];
-        *out_n = n;
+        const bool link = t->batch_results[0] == abi::kErrLink;
+        int32_t status = !link ? static_cast<int32_t>(abi::kErrOk) : starts_ipc_batch(sqes[0]) ? follow_link(t, sqes[0]) : static_cast<int32_t>(abi::kErrIo);
         t->batch_count = 0;
         t->batch_done = 0;
         t->batch_ready = false;
-        return true;
+        if (!link || status != abi::kErrOk) {
+            for (uint8_t k = 0; k < n; ++k) out_res[k] = link ? status : t->batch_results[k];
+            *out_n = n;
+            t->links.release();
+            return true;
+        }
     }
     if (avail < 2u) return false;
     const abi::Sqe& s0 = sqes[0];
@@ -588,27 +779,19 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         return false;
     }
 
-    kern::String raw_path;
-    if (copy_user_path(static_cast<hal::VirtAddr>(s0.addr), s0.len, raw_path) != abi::kErrOk) return false;
     kern::String norm_str;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_str)) return false;
+    if (call_path(t, s0.addr, s0.len, norm_str) != abi::kErrOk || !apply_binds(t, norm_str)) return false;
     const char* norm_path = norm_str.c_str();
     const size_t resolved_len = norm_str.size();
 
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_batch &&
-            g_services[i].remote_cpu == 0 && g_services[i].path.size() > best_len &&
-            (prefix_matches(norm_path, resolved_len, g_services[i].path.data(), g_services[i].path.size()) ||
-             str_eq(norm_path, resolved_len, g_services[i].path.data()))) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
-        }
-    }
+    // Match the true longest-prefix service first (respecting kernel mount
+    // precedence for /dev, /proc, /boot, /srv), then check if it supports batching.
+    const int32_t best_svc = prefix_service(norm_path, resolved_len);
     if (best_svc < 0) return false;
-
     ServiceEndpoint& svc = g_services[best_svc];
+    if (svc.path.size() == 1u && is_kernel_mount_path(norm_path, resolved_len)) return false;
+    if (!svc.supports_batch || svc.remote_cpu != 0) return false;
+    if (!may_open_service(*t, svc, s0.op_flags)) return false; // the calls fail one by one then
     if (!svc.room(n)) {
         *should_resched = true;
         *retry_in_place = true;
@@ -630,7 +813,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
 
     msgs[0].op = static_cast<uint32_t>(abi::OpCode::kOpen);
     msgs[0].len = static_cast<uint32_t>(rel_len);
-    msgs[0].file_offset = s0.op_flags;
+    msgs[0].file_offset = masked_mode(t, s0.op_flags, abi::OpCode::kOpen);
     msgs[0].reserved = abi::kIpcFlagLink;
     for (size_t k = 0; k < rel_len; ++k) msgs[0].data[k] = rel[k];
     msgs[0].data[rel_len] = '\0';
@@ -638,6 +821,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     for (uint32_t j = 1; j < n; ++j) {
         const abi::Sqe& sj = sqes[j];
         const auto opj = static_cast<abi::OpCode>(sj.opcode);
+        if (opj != abi::OpCode::kClose && (s0.op_flags & (opj == abi::OpCode::kRead ? abi::kOpenRead : abi::kOpenWrite)) == 0) return false;
         msgs[j].op = static_cast<uint32_t>(opj);
         msgs[j].reserved = abi::kIpcFlagLastFid | ((j + 1u < n) ? abi::kIpcFlagLink : 0u);
         if (opj == abi::OpCode::kRead) {
@@ -676,13 +860,12 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t rid = new_req_id();
         msgs[j].req_id = rid;
-        msgs[j].client_id = t->pid;
-        msgs[j].client_uid = t->uid;
-        msgs[j].client_gid = t->gid;
+        stamp_client(msgs[j], t);
         t->batch_req_ids[j] = rid;
         t->batch_results[j] = 0;
         svc.at(svc.tail) = msgs[j];
         ++svc.tail;
+        trace(TraceEvent::Batch, t->id, rid, best_svc, msgs[j].op);
     }
     wake_service_waiters(static_cast<uint32_t>(best_svc));
 
@@ -728,28 +911,46 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
 }
 
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed) {
+    bool cq_ok = true;
     if (processed > 0) {
         const hal::VirtAddr base = addr + offsetof(abi::IoRing, cq);
         const uint32_t start = ring.cq_tail & ring.mask;
         const uint32_t first = processed <= abi::kRingCapacity - start ? processed : abi::kRingCapacity - start;
-        if (!copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe))) {
-            return false;
-        }
-        if (processed > first && !copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe))) {
-            return false;
-        }
+        cq_ok = copy_to_user(base + start * sizeof(abi::Cqe), ring.cq, first * sizeof(abi::Cqe)) &&
+                (processed <= first || copy_to_user(base, &ring.cq[first], (processed - first) * sizeof(abi::Cqe)));
     }
-    // Publish only kernel-owned indices, after the completions are visible.
+    // Publish only kernel-owned indices, after the completions are visible. The calls ran: sq_head passes them also
+    // when their completions are lost, as a call made again could write, rename or unlink twice.
     const uint32_t sq_head = ring.sq_head + processed, cq_tail = ring.cq_tail + processed;
-    return copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head)) &&
-           copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
+    const bool head_ok = copy_to_user(addr + offsetof(abi::IoRing, sq_head), &sq_head, sizeof(sq_head));
+    if (!cq_ok) {
+        const Task* t = current_task();
+        klog_fmt_unlocked_kern("[kern] ring of task #%u: completions of %u calls lost, they are not made again\n",
+                               t ? static_cast<unsigned>(t->id) : 0u, static_cast<unsigned>(processed));
+        return false;
+    }
+    return head_ok && copy_to_user(addr + offsetof(abi::IoRing, cq_tail), &cq_tail, sizeof(cq_tail));
 }
 
-intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
+intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
     Task* t = current_task();
 
+    // The completions are written after the calls ran: a ring that cannot take them would have its calls made again.
+    // So it is made present and writable first (a page swapped out, copy-on-write or read-only), nothing run before.
+    abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr);
+    if (!k_ring) {
+        t->copy_miss = CopyMiss::kNone;
+        if (!fault_user_range(t, ring_user_addr, sizeof(abi::IoRing), true)) {
+            int32_t res = abi::kErrPerm;
+            if (!swap_repeat_call(t, res)) return res;
+            resched = RingResched::kSwitch; // enters again once the page is there
+            return 0;
+        }
+        k_ring = resolve_pinned_ring(t, ring_user_addr);
+    }
+
     // Zero-copy kernel-pinned IoRing fast path: read/write SQEs & CQEs directly in kernel RAM.
-    if (abi::IoRing* k_ring = resolve_pinned_ring(t, ring_user_addr)) {
+    if (k_ring) {
         if (k_ring->capacity != abi::kRingCapacity || k_ring->mask != abi::kRingMask) {
             return abi::kErrInval;
         }
@@ -761,10 +962,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
                static_cast<uint32_t>(k_ring->cq_tail - k_ring->cq_head) < abi::kRingCapacity) {
             const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - k_ring->sq_head);
+            abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
+            if (swap_await_operands(t, ring_user_addr, sqe)) {
+                should_resched = true;
+                break;
+            }
             // Skip speculative copies for Reply+Recv and other unlinked SQEs.
             // The batch parser still validates the private snapshot below.
             if (t->batch_ready ||
-                (avail >= 2u && starts_ipc_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask]))) {
+                (avail >= 2u && (starts_ipc_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask]) ||
+                                 starts_open_fd_io_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask])))) {
                 const uint32_t batch_sq_head = k_ring->sq_head;
                 const uint32_t batch_cq_tail = k_ring->cq_tail;
                 abi::Sqe batch_sqes[Task::kMaxIpcBatch]{};
@@ -775,7 +982,9 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 uint32_t bn = 0;
                 int32_t bres[Task::kMaxIpcBatch]{};
                 bool retry_batch = false;
-                if (try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch)) {
+                const bool handled = try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch) ||
+                                     try_open_fd_io_batch(t, batch_sqes, copy_n, &should_resched, &retry_batch);
+                if (handled) {
                     if (retry_batch) break;
                     if (t->pinned_ring_ptr != k_ring) {
                         uint32_t cq_tail = batch_cq_tail;
@@ -802,7 +1011,6 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 }
                 if (t->pinned_ring_ptr != k_ring) break;
             }
-            const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
             ++k_ring->sq_head;
             const uint32_t sq_head_after = k_ring->sq_head;
             const uint32_t cq_tail_before = k_ring->cq_tail;
@@ -822,9 +1030,15 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
                 hal::Word exec_arg = 0;
-                const int32_t eres = handle_exec(t, sqe, &exec_arg);
+                int32_t eres = handle_exec(t, sqe, &exec_arg);
                 if (eres == abi::kErrOk) {
                     return static_cast<intptr_t>(exec_arg);
+                }
+                if (swap_repeat_call(t, eres) || (eres == abi::kErrNoMem && swap_wait_for_memory(t))) {
+                    const uint32_t prev_sq_head = sq_head_after - 1u;
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
+                    should_resched = true;
+                    break;
                 }
                 if (t->pinned_ring_ptr != k_ring) {
                     const abi::Cqe cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
@@ -847,8 +1061,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
                 res = handle_fork(t, ring_user_addr, &forked_child);
                 fork_cq_idx = cq_tail_before & abi::kRingMask;
+                if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             } else {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+                if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             }
             if (t->pinned_ring_ptr != k_ring) {
                 if (retry_in_place) {
@@ -896,16 +1112,16 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 break;
             }
         }
-        if (should_resched) {
-            if (g_hal->ctx_set_retval) {
-                g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-            }
-            deliver_pending_signal(*t); // one that came while the call was entered ends its wait
-            schedule_next();
-        }
+        if (should_resched) resched = RingResched::kSignalThenSwitch;
         return static_cast<intptr_t>(processed);
     }
 
+    // A ring across two pages: not swapped out until its completions are written
+    struct Entered {
+        Task* t;
+        ~Entered() { t->entered_ring_va = 0; }
+    } entered{t};
+    t->entered_ring_va = ring_user_addr;
     abi::IoRing ring;
     uint32_t pending = 0;
     const int32_t err = read_ring_batch(ring_user_addr, ring, pending);
@@ -918,11 +1134,18 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
     for (uint32_t i = 0; i < pending && !should_resched &&
          static_cast<uint32_t>(ring.cq_tail - ring.cq_head) + processed < abi::kRingCapacity; ++i) {
+        abi::Sqe& sqe = ring.sq[i];
+        if (swap_await_operands(t, ring_user_addr, sqe)) {
+            should_resched = true;
+            break;
+        }
         if (pending - i >= 2u || t->batch_ready) {
             uint32_t bn = 0;
             int32_t bres[Task::kMaxIpcBatch];
             bool retry_batch = false;
-            if (try_linked_ipc_batch(t, &ring.sq[i], pending - i, &bn, bres, &should_resched, &retry_batch)) {
+            const bool handled = try_linked_ipc_batch(t, &ring.sq[i], pending - i, &bn, bres, &should_resched, &retry_batch) ||
+                                 try_open_fd_io_batch(t, &ring.sq[i], pending - i, &should_resched, &retry_batch);
+            if (handled) {
                 if (retry_batch) break;
                 for (uint32_t b = 0; b < bn; ++b) {
                     ring.cq[processed++] = abi::Cqe{.user_data = ring.sq[i + b].user_data, .result = bres[b], .flags = 0};
@@ -931,7 +1154,6 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 continue;
             }
         }
-        const abi::Sqe& sqe = ring.sq[i];
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
             if (!t->in_signal) {
@@ -949,9 +1171,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
             hal::Word exec_arg = 0;
-            const int32_t eres = handle_exec(t, sqe, &exec_arg);
+            int32_t eres = handle_exec(t, sqe, &exec_arg);
             if (eres == abi::kErrOk) {
                 return static_cast<intptr_t>(exec_arg);
+            }
+            if (swap_repeat_call(t, eres) || (eres == abi::kErrNoMem && swap_wait_for_memory(t))) {
+                should_resched = true;
+                break;
             }
             ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
             continue;
@@ -962,8 +1188,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
             res = handle_fork(t, ring_user_addr, &forked_child);
             fork_local_idx = processed;
+            if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         } else {
             res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
+            if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         }
         if (retry_in_place) break;
 
@@ -986,13 +1214,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         write_ring_batch(ring_user_addr, ring, processed);
         g_hal->aspace_switch(t->aspace);
     }
-    if (should_resched) {
-        if (g_hal->ctx_set_retval) {
-            g_hal->ctx_set_retval(&t->ctx, static_cast<hal::Word>(processed));
-        }
-        deliver_pending_signal(*t);
-        schedule_next();
-    }
+    if (should_resched) resched = RingResched::kSignalThenSwitch;
     return static_cast<intptr_t>(processed);
 }
 
@@ -1002,6 +1224,24 @@ void expire_deadlines(bool busy) {
     const auto over = [now](uint64_t at) { return at != 0 && at <= now; };
     uint64_t next_earliest = 0, next_lazy = 0;
     const auto track = [](uint64_t& next, uint64_t at) { if (next == 0 || at < next) next = at; };
+    if constexpr (kRtLocalTimer) {
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            __atomic_store_n(&g_per_cpu[c].local_deadline, uint64_t{0}, __ATOMIC_RELAXED);
+        }
+    }
+    const auto track_local = [](const Task& t, uint64_t at) {
+        if constexpr (!kRtLocalTimer) {
+            (void)t;
+            (void)at;
+            return;
+        } else {
+            const uint32_t home = pinned_rt_cpu(t);
+            if (home == kern::CpuSet::kNone) return;
+            uint64_t& deadline = g_per_cpu[home].local_deadline;
+            const uint64_t cur = __atomic_load_n(&deadline, __ATOMIC_RELAXED);
+            if (cur == 0 || at < cur) __atomic_store_n(&deadline, at, __ATOMIC_RELEASE);
+        }
+    };
     if (const uint64_t tick = irq_release_held()) track(next_earliest, time_of_tick(tick));
     for (uint32_t i : g_timed) {
         bool woke = false;
@@ -1013,7 +1253,9 @@ void expire_deadlines(bool busy) {
         }
         if (g_tasks[i].state == TaskState::kBlocked &&
             over(g_tasks[i].blocked_deadline)) {
-            if (waits_for_debugged(g_tasks[i])) {
+            if (swap_deadline_over(g_tasks[i])) {
+                woke = true;
+            } else if (waits_for_debugged(g_tasks[i])) {
                 await_reply(g_tasks[i]);
             } else if (const uint64_t at = working_deadline(g_tasks[i], now)) {
                 g_tasks[i].blocked_deadline = at;
@@ -1021,6 +1263,7 @@ void expire_deadlines(bool busy) {
                 give_up_open(g_tasks[i]);
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].blocked_deadline = 0;
+                if (g_tasks[i].blocked_req_id) trace(TraceEvent::Timeout, g_tasks[i].id, g_tasks[i].blocked_req_id);
                 g_tasks[i].blocked_req_id = 0;
                 g_tasks[i].blocked_req_owner = 0;
                 g_tasks[i].blocked_xcore = false;
@@ -1033,6 +1276,7 @@ void expire_deadlines(bool busy) {
                 for (uint8_t k = 0; k < g_tasks[i].batch_count; ++k) {
                     if (g_tasks[i].batch_req_ids[k] != 0) {
                         g_tasks[i].batch_results[k] = abi::kErrTimedOut;
+                        trace(TraceEvent::Timeout, g_tasks[i].id, g_tasks[i].batch_req_ids[k]);
                         g_tasks[i].batch_req_ids[k] = 0;
                     }
                 }
@@ -1061,6 +1305,7 @@ void expire_deadlines(bool busy) {
         for (const uint64_t at : times) {
             if (!live || at == 0 || over(at)) continue;
             track(next_earliest, at);
+            track_local(t, at);
             pending = true;
         }
         if (!pending) g_timed.clear(i);
@@ -1182,7 +1427,7 @@ bool TaskTable::init(size_t limit, uint32_t cpus) {
 bool TaskTable::grow() {
     if (count_ >= limit_) return false;
     // Zeroed memory is a valid unused Task.
-    auto* mem = boot_array<uint8_t>(kChunk * (sizeof(Task) + cpu_words_ * sizeof(kern::CpuSet::Word)));
+    auto* mem = boot_array<uint8_t>(kChunk * (sizeof(Task) + 2u * cpu_words_ * sizeof(kern::CpuSet::Word)));
     if (!mem) return false;
     auto* chunk = reinterpret_cast<Task*>(mem);
     auto* words = reinterpret_cast<kern::CpuSet::Word*>(mem + kChunk * sizeof(Task));
@@ -1190,7 +1435,9 @@ bool TaskTable::grow() {
     for (size_t i = 0; i < kChunk && count_ < limit_; ++i, ++count_) {
         chunk[i].slot = static_cast<uint32_t>(count_);
         chunk[i].rt_prio = 0;
-        chunk[i].cpus.attach(words + i * cpu_words_, cpu_words_);
+        chunk[i].rt_cpu1 = 0;
+        chunk[i].cpus.attach(words + (2u * i) * cpu_words_, cpu_words_);
+        chunk[i].cpu_probe_saved_cpus.attach(words + (2u * i + 1u) * cpu_words_, cpu_words_);
         g_in_state[static_cast<size_t>(TaskState::kUnused)].set(chunk[i].slot);
     }
     return true;
@@ -1240,9 +1487,7 @@ void init_limits(uint32_t cpus) {
         kwrite("[kern] not enough memory for the task table\n");
         g_hal->halt();
     }
-    kwrite("[kern] tasks: limit=");
-    kwrite_uint(static_cast<uint32_t>(limit));
-    kwrite("\n");
+    kwrite("[kern] tasks: limit=%zu\n", limit);
 }
 
 // Links the online threads of each core into a ring.
@@ -1260,14 +1505,26 @@ void link_smt_siblings() {
         ++cores;
     });
     if (cores == g_online_cpu_count) return;
-    kwrite("[smp] smt: cores=");
-    kwrite_uint(cores);
-    kwrite(" threads=");
-    kwrite_uint(g_online_cpu_count);
-    kwrite("\n");
+    kwrite("[smp] smt: cores=%u threads=%u\n", cores, g_online_cpu_count);
 }
 
 // Starts the CPUs one after another; each must answer an IPI before the scheduler may use it.
+// A CPU that did not come up may still run the start code: then its memory stays taken.
+void release_held_ram(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held) {
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < held.size(); ++i) if (held[i]) bytes += boot.held_ram[i].size;
+    if (bytes == 0) return;
+    if (g_online_cpu_count != g_cpu_limit) {
+        kwrite("[kern] memory: %llu KiB of the CPU start code stay taken, %u of %u CPUs run\n",
+               static_cast<unsigned long long>(bytes >> 10), g_online_cpu_count, g_cpu_limit);
+        return;
+    }
+    for (size_t i = 0; i < held.size(); ++i)
+        if (held[i]) g_pmm.free_contiguous(boot.held_ram[i].base, boot.held_ram[i].size / kern::Pmm::kPageSize);
+    kwrite("[kern] memory: +%llu KiB after the CPUs started, %zu pages free\n", static_cast<unsigned long long>(bytes >> 10),
+           g_pmm.free_pages());
+}
+
 void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
     bool ipi_all_ok = true;
     uint32_t failed = 0;
@@ -1279,11 +1536,7 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
         return false;
     };
     auto report_failure = [](uint32_t c, const char* why) {
-        kwrite("[smp] cpu");
-        kwrite_uint(c);
-        kwrite(": ");
-        kwrite(why);
-        kwrite("\n");
+        kwrite("[smp] cpu%u: %s\n", c, why);
     };
     for (uint32_t c = 0; c < g_cpu_limit; ++c) {
         if (c == boot.boot_cpu_id) continue;
@@ -1317,15 +1570,17 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
             abi::atomic_store_rel(&g_core1_online, 1u);
         }
     }
-    kwrite("[smp] online_cpus=");
-    kwrite_uint(g_online_cpu_count);
-    kwrite(" mask=");
-    cpuset_hex(g_online_cpus, [](char ch) { kwrite_buf(&ch, 1); });
+    char mask_buf[64];
+    size_t mask_len = 0;
+    cpuset_hex(g_online_cpus, [&](char ch) { if (mask_len + 1 < sizeof(mask_buf)) mask_buf[mask_len++] = ch; });
+    mask_buf[mask_len] = '\0';
     if (failed != 0) {
-        kwrite(" failed=");
-        kwrite_uint(failed);
+        kwrite("[smp] online_cpus=%u mask=%s failed=%u %s\n", g_online_cpu_count, mask_buf, failed,
+               ipi_all_ok ? "ipi_all=OK (symmetric SMP scheduler)" : "ipi_all=FAIL");
+    } else {
+        kwrite("[smp] online_cpus=%u mask=%s %s\n", g_online_cpu_count, mask_buf,
+               ipi_all_ok ? "ipi_all=OK (symmetric SMP scheduler)" : "ipi_all=FAIL");
     }
-    kwrite(ipi_all_ok ? " ipi_all=OK (symmetric SMP scheduler)\n" : " ipi_all=FAIL\n");
     link_smt_siblings();
 }
 
@@ -1340,9 +1595,7 @@ bool irq_without_source(uint32_t irq) {
             const uint32_t cmd = (cs & 0xFFFFu) | abi::kPciCmdIntxOff;
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
             d.cmd = static_cast<uint16_t>(cmd);
-            kern::String out;
-            out.fmt("[kern] irq %u: switched off in %02x:%02x.%u, which has no driver for it\n", irq, d.bus, d.slot, d.func);
-            kwrite(out.c_str());
+            kwrite("[kern] irq %u: switched off in %02x:%02x.%u, which has no driver for it\n", irq, d.bus, d.slot, d.func);
         } else if (d.irq != irq) {
             continue; // the driver has kept the line it got at the start
         }
@@ -1366,7 +1619,43 @@ const hal::KernelCallbacks g_callbacks{
     .on_irq = on_irq,
     .alloc_pt_page = pmm_alloc_pt_page,
     .free_pt_page = pmm_free_pt_page,
+    .alloc_pt_block = [](size_t pages) { return g_pmm.alloc_aligned(pages, kern::PageUse::kPageTable); },
+    .free_pt_block = [](hal::PhysAddr pa, size_t pages) { g_pmm.free_contiguous(pa, pages); },
+    .tlb_shootdown_all = tlb_shootdown_all,
 };
+
+// A kernel device mapping made after the first address space exists reaches the device from that one too. With a large
+// framebuffer the mappings take more than the 8 MiB the i386 HAL sets up at boot, and the last one is checked.
+void check_runtime_mmio(hal::AspaceId as) {
+    if (!g_hal->unmap_mmio || as == hal::kInvalidAspace) return;
+    constexpr size_t kChunk = 1u << 20, kChunks = 9;
+    for (const PciDevice& d : g_pci_devs) {
+        if (d.cls != abi::kPciClassDisplay) continue;
+        for (const auto& b : d.bars) {
+            if (!(b.flags & abi::kPciBarPrefetch) || (b.flags & abi::kPciBarIo) || !b.addr || b.size < 4096u) continue;
+            const size_t n = b.size >= kChunk * kChunks ? kChunks : 1, len = n > 1 ? kChunk : 4096u;
+            volatile uint32_t* map[kChunks]{};
+            bool all = true;
+            for (size_t i = 0; i < n; ++i)
+                all &= (map[i] = static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + b.addr + i * len, len))) != nullptr;
+            uint32_t want = 0, seen = ~0u;
+            if (all) {
+                volatile uint32_t* p = map[n - 1];
+                const uint32_t old = p[0];
+                p[0] = want = old ^ 0x5a3c96e1u;
+                g_hal->aspace_switch(as);
+                seen = p[0];
+                g_hal->aspace_switch(0);
+                p[0] = old;
+            }
+            for (size_t i = 0; i < n; ++i)
+                if (map[i]) g_hal->unmap_mmio(const_cast<uint32_t*>(map[i]), len);
+            kwrite("[kern] runtime mmio: %02x:%02x.%u framebuffer seen from the first address space %s (%u KiB mapped)\n", d.bus,
+                   d.slot, d.func, seen == want ? "ok" : "FAILED", static_cast<unsigned>(n * len / 1024u));
+            return;
+        }
+    }
+}
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {
     for (uint32_t i = 0; i < boot.module_count; ++i) {
@@ -1404,6 +1693,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         loaded.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
+        klog_fmt_unlocked_kern("[kern] spawn of %s failed: ELF image not loadable\n", mod_name);
         return false;
     }
     if (release_lock) kern_lock_acquire();
@@ -1457,6 +1747,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         return false;
     }
     t.is_server = is_server;
+    t.no_swap = is_server;
     t.working_at = 0;
     if (!is_server) g_seen_client_task = true;
     t.owned.transfer_from(g_pmm, loaded.pages);
@@ -1472,10 +1763,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.reserve_stdio = false;
     release_task_strings(t);
     bool str_ok = pack_args(t.args, args_blk);
-    if (str_ok && parent && !process_of(parent).env.empty()) str_ok = t.env.assign(process_of(parent).env);
-    if (str_ok) {
-        str_ok = (parent && !process_of(parent).cwd.empty()) ? t.cwd.assign(process_of(parent).cwd) : t.cwd.assign("/", 1);
-    }
+    str_ok = str_ok && inherit_settings(t, parent);
     if (!str_ok) {
         release_task_strings(t);
         t.vm.release();
@@ -1487,11 +1775,15 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     }
     t.blocked_req_owner = 0;
     t.cpu_ticks = 0;
+    t.user_ticks = 0;
+    t.kern_ticks = 0;
+    t.guest_ticks = 0;
     t.child_cpu_ticks = 0;
     t.syscalls = 0;
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
+    t.rt_cpu1 = 0;
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
@@ -1517,19 +1809,9 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     g_hal->aspace_switch(aspace);
     const hal::Word arg0 = has_dyn ? static_cast<hal::Word>(dyn_info_va) : raw_arg0;
     g_hal->task_init_context(&t.ctx, loaded.entry, init_sp, arg0);
-    {
-        KlogBuf log;
-        log.puts("[kern] spawned task #");
-        log.put_uint(id);
-        log.puts(" (");
-        log.puts(mod_name);
-        log.puts(") aspace=");
-        log.put_uint(aspace);
-        log.puts(" entry=");
-        log.put_hex(loaded.entry);
-        log.putc('\n');
-        klog_emit_unlocked_kern(log);
-    }
+    klog_fmt_unlocked_kern("[kern] spawned task #%u (%s) aspace=%u entry=0x%llx\n",
+                           static_cast<unsigned>(id), mod_name, static_cast<unsigned>(aspace),
+                           static_cast<unsigned long long>(loaded.entry));
     t.set_state(TaskState::kRunnable);
     return true;
 }
@@ -1549,57 +1831,54 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_start = ops.timer_now();
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
+    const int32_t correction = rtc_offset(boot.cmdline);
+    if (g_rtc_base_secs && (correction >= 0 || g_rtc_base_secs > static_cast<uint32_t>(-correction)))
+        g_rtc_base_secs += correction;
 
-    kwrite("[kern] krnl booting on ");
-    kwrite(boot.arch_name);
-    kwrite(" (");
-    kwrite_uint(boot.word_bits);
-    kwrite("-bit) / ");
-    kwrite(boot.platform_name);
-    kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
+    kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
+           boot.arch_name, boot.word_bits, boot.platform_name);
     if (ops.boot_report) ops.boot_report(kwrite_buf);
+    g_boot_epoch = realtime().sec;
 
-    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count, boot.dma_limit);
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count,
+               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end, boot.high_mem);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
+    kern::PageHeap::high_base = boot.high_mem_base;
+    kern::PageHeap::high_mem = boot.high_mem;
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;
+    kern::Vec<uint8_t> held; // which held_ram regions are claimed until the CPUs run
+    for (uint32_t i = 0; i < boot.held_ram_count; ++i)
+        if (!held.push_back(g_pmm.claim(boot.held_ram[i].base, boot.held_ram[i].size / kern::Pmm::kPageSize) ? 1u : 0u)) break;
     init_per_cpu(boot.cpu_count);
     init_limits(g_cpu_limit);
     enumerate_pci_bus();
     enumerate_device_tree();
     g_isa_dev_count = kern::isa::enumerate_isa_bus(g_isa_devs, kern::isa::kMaxIsaDevices, &g_isapnp_rd_port);
     if (g_dt_node_count > 0) {
-        kwrite("[kern] fdt: nodes=");
-        kwrite_uint(g_dt_node_count);
-        kwrite(" devs=");
-        kwrite_uint(g_dt_bus_devs.size());
-        kwrite("\n");
+        kwrite("[kern] fdt: nodes=%u devs=%zu\n", g_dt_node_count, g_dt_bus_devs.size());
+    }
+    if (boot.fb_phys != 0) {
+        kwrite("[kern] boot-fb: pa=0x%llx %ux%ux%u\n", static_cast<unsigned long long>(boot.fb_phys),
+               boot.fb_width, boot.fb_height, boot.fb_bpp);
     }
     if (g_isa_dev_count > 0) {
-        kwrite("[kern] isa: devices=");
-        kwrite_uint(g_isa_dev_count);
         if (g_isapnp_rd_port != 0) {
-            kwrite(" isapnp_rd=");
-            kwrite_hex(g_isapnp_rd_port);
+            kwrite("[kern] isa: devices=%zu isapnp_rd=0x%x\n", g_isa_dev_count, static_cast<unsigned>(g_isapnp_rd_port));
+        } else {
+            kwrite("[kern] isa: devices=%zu\n", g_isa_dev_count);
         }
-        kwrite("\n");
     }
-    kwrite("[kern] pmm: regions=");
-    kwrite_uint(boot.mem_region_count);
-    kwrite(" usable_kib=");
-    kwrite_uint(g_pmm.total_usable_bytes() >> 10);
-    kwrite(" free_pages=");
-    kwrite_uint(g_pmm.free_pages());
-    kwrite(" cpus=");
-    kwrite_uint(boot.cpu_count);
     if (boot.blk_irq || boot.net_irq) {
-        kwrite(" blk_irq=");
-        kwrite_uint(boot.blk_irq);
-        kwrite(" net_irq=");
-        kwrite_uint(boot.net_irq);
+        kwrite("[kern] pmm: regions=%u usable_kib=%llu free_pages=%zu cpus=%u blk_irq=%u net_irq=%u\n",
+               boot.mem_region_count, static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 10),
+               g_pmm.free_pages(), boot.cpu_count, boot.blk_irq, boot.net_irq);
+    } else {
+        kwrite("[kern] pmm: regions=%u usable_kib=%llu free_pages=%zu cpus=%u\n",
+               boot.mem_region_count, static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 10),
+               g_pmm.free_pages(), boot.cpu_count);
     }
-    kwrite("\n");
 
     init_vdso_clock(boot);
     ops.register_callbacks(&g_callbacks);
@@ -1610,6 +1889,14 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         // More devices than the boot CPU has vectors.
         for (PciDevice& d : g_pci_devs) if (!d.msi_enabled) (void)pci_configure_msi(d);
     }
+    if (ops.cpus_started) ops.cpus_started();
+#ifdef KRNL_SELFTEST
+    if (cmdline_word(boot.cmdline, "nxtest")) nx_selftest(boot, held);
+#endif
+    release_held_ram(boot, held);
+#ifdef KRNL_SELFTEST
+    if (cmdline_word(boot.cmdline, "tlbtest")) tlb_selftest();
+#endif
 #if defined(__aarch64__) || defined(__x86_64__)
     check_cpu_features();
     const uint32_t features = __atomic_load_n(&g_cpu_features, __ATOMIC_ACQUIRE);
@@ -1625,8 +1912,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     // Minimal microkernel boot: spawn ONLY the user-space init supervisor (#0).
     // init delegates least-privilege capabilities to servers & clients and serves /proc/svc.
     const uint32_t init_caps = kCapConsole | kCapServer | kCapBlk | kCapNet |
-                               kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon;
+                               kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon | abi::kCapHwCtl;
     spawn_elf_task(boot, 0, "init", init_caps, true);
+    check_runtime_mmio(g_tasks[0].aspace);
 
     g_per_cpu[boot.boot_cpu_id].current_idx = 0;
     g_tasks[0].running_on_cpu = static_cast<int32_t>(boot.boot_cpu_id);
@@ -1641,6 +1929,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         });
     }
 
+    (void)random_ready(); // from the CPU's generator, if there is one
     start_ticks(boot.boot_cpu_id);
 
     kwrite("[kern] starting multi-server user space...\n");

@@ -12,15 +12,30 @@
 
 namespace hid {
 
+// Keep the E0 prefix for media keys. Their low bytes alone are D, C and B.
+constexpr uint16_t kSpeakerMute = 0xe020, kVolumeDown = 0xe02e, kVolumeUp = 0xe030;
+
+constexpr uint16_t kBrightnessDown = 0xe012, kBrightnessUp = 0xe017;
+
+inline int brightness_direction(uint16_t code) {
+    return code == kBrightnessDown ? -1 : code == kBrightnessUp ? 1 : 0;
+}
+
+inline bool speaker_key(uint16_t code) {
+    return code == kSpeakerMute || code == kVolumeDown || code == kVolumeUp;
+}
+
 struct EventSink {
     void (*push_kbd)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void (*push_mouse)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void* ctx = nullptr;
+    bool pointer_open = true;
 };
 
 struct KeyboardState {
     // Track each side independently, even when the device repeats a key press.
     uint8_t left = 0, right = 0;
+    bool hp_brightness = false;
     bool ext_e0 = false;
     uint8_t ext_e1_skip = 0;
 
@@ -39,15 +54,18 @@ struct SynapticsInfo {
     uint32_t id = 0, caps = 0, ext = 0;
     bool valid = false, has_ext = false, restored = false;
 
+    bool syn3027() const { return valid && has_ext && id == 0x014718 && caps == 0xD00123 && ext == 0x027C00; }
     bool multifinger() const { return valid && (caps & 0x800002u) == 0x800002u; }
     bool advanced() const { return has_ext && (ext & (1u << 19)); }
     bool image_sensor() const { return has_ext && (ext & (1u << 11)); }
 };
 
 int32_t probe_synaptics(const EventSink& sink);
+void start_syn3027(abi::IoRing& ring, const EventSink& sink);
 
 struct SynTrial {
     bool active = false, pending = false, started = false;
+    bool pointer = false; // persistent clickpad mode, separate from the timed capture
     bool saved_valid = false, changed = false, pressure = false;
     uint8_t mode = 0, index = 0, w = 0, contacts = 0;
     uint64_t deadline = 0;
@@ -55,10 +73,13 @@ struct SynTrial {
     uint32_t secondary = 0, contact2 = 0, contact3 = 0, bad = 0;
 };
 
-int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel);
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer = false);
 
 struct Ps2AuxStats {
     SynTrial trial{};
+    bool mux = false;
+    uint32_t stick = 0, scroll = 0, horizontal = 0, left = 0, right = 0;
+    uint32_t taps[3]{};
     SynapticsInfo syn{};
     bool ack = false;
     bool stream_ack = false;
@@ -95,10 +116,14 @@ struct GameportDev {
 };
 
 HidDev* probe_ps2(abi::IoRing& ring);
+HidDev* probe_i2c_hid(abi::IoRing& ring);
+HidDev* probe_apple_spi_hid(abi::IoRing& ring);
+HidDev* probe_apple_dockchannel_hid(abi::IoRing& ring);
 HidDev* probe_rk_gamepad(abi::IoRing& ring);
 GameportDev* probe_gameport_isa(abi::IoRing& ring);
 HidDev* probe_hid_ipc(abi::IoRing& ring);
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+HidDev* probe_ioc3_ps2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 HidDev* probe_hid(abi::IoRing& ring);
 
 } // namespace hid

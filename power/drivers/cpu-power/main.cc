@@ -3,11 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/hwreg.h"
+#include "abi/modinfo.h"
 #include "acpi/acpi-srv/hardware.h"
 #include "power/cpu/firmware.h"
 #include "power/cpu/idle.h"
 #include "user/common/klog.h"
 #include "user/common/read_all.h"
+
+KRNL_MOD_NAME("cpu-power-drv");
+KRNL_MOD_ROLE("cpu-power");
+KRNL_MOD_CAPS("server,super");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_ACPI("*");
 
 namespace {
 
@@ -29,7 +36,7 @@ public:
     bool init() {
         usr::Vec<char> table;
         (void)hw_.init(nullptr);
-        if (usr::read_all(ring_, "/acpi/tables/FACP", table) && acpi::parse_fadt(reinterpret_cast<const uint8_t*>(table.data()), table.size() - 1, fadt)) hw_.set_fadt(fadt);
+        if (usr::read_all(ring_, "/dev/acpi/tables/FACP", table) && acpi::parse_fadt(reinterpret_cast<const uint8_t*>(table.data()), table.size() - 1, fadt)) hw_.set_fadt(fadt);
         time_fd_ = usr::p9_open(ring_, "/dev/time", abi::kOpenRead);
         times_fd_ = usr::p9_open(ring_, "/proc/cpuidle", abi::kOpenRead);
         uint32_t words = 32;
@@ -118,7 +125,7 @@ struct Events {
     static void run(uintptr_t arg) {
         Events& e = *reinterpret_cast<Events*>(arg);
         usr::ring_init(e.ring);
-        const int32_t fd = usr::p9_open(e.ring, "/acpi/event", abi::kOpenRead);
+        const int32_t fd = usr::p9_open(e.ring, "/dev/acpi/event", abi::kOpenRead);
         usr::SharedPage page(e.ring);
         for (int32_t n; fd >= 0 && (n = page.read(fd, 0)) > 0;) {
             bool ours = false;
@@ -144,7 +151,7 @@ public:
 
     void run(Events& events) {
         using Need = power::FirmwarePerf::Need;
-        const int32_t ep = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3));
+        const int32_t ep = usr::ring_call(ring_, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3), 0644));
         uint32_t seen = 0;
         uint64_t due = 0;
         bool lazy = false;
@@ -217,7 +224,7 @@ private:
     // A number from 0 to 255 is the preference for all CPUs.
     int32_t write(const abi::IpcMsg& msg, const char* p) {
         uint32_t v = 0, n = 0;
-        if (msg.client_uid) return abi::kErrPerm;
+        if ((msg.client_caps & abi::kCapHwCtl) == 0) return abi::kErrPerm;
         while (n < msg.len && n < 4 && p[n] >= '0' && p[n] <= '9') v = v * 10 + static_cast<uint32_t>(p[n++] - '0');
         if (!n || v > 255 || (n < msg.len && p[n] != '\n' && p[n])) return abi::kErrInval;
         restart_ = true;
@@ -296,7 +303,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
         facts.steady_clock = clock_is_steady(ring, facts);
         usr::Vec<char> pcct;
         if (method == power::Method::kNone && platform.init()) {
-            if (has_procs) (void)usr::read_all(ring, "/acpi/tables/PCCT", pcct);
+            if (has_procs) (void)usr::read_all(ring, "/dev/acpi/tables/PCCT", pcct);
             method = control.load(processors, pcct, platform.fadt, facts, power::kBalanced);
             set = static_cast<uint32_t>(control.cpus()) - control.given_up();
         }

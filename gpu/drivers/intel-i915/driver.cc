@@ -6,41 +6,14 @@
 #include "i915_internal.h"
 #include "fragment.h"
 #include "common/klog.h"
-#include "drivers/common/legacy_3d.h"
 #include "core/mem.h"
 
 namespace fb::i915 {
 
-
-uintptr_t i915_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000200000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20040000U);
-#else
-    return driver_fixed_va(0x10200000U);
-#endif
-}
-
 I915Dev g_i915{};
 
 void i915_invalidate_cache(I915Dev* d) {
-    d->cache_valid    = false;
-    d->pipe_valid     = false;
-    d->last_ps_key    = 0xFFFFFFFFu;
-    d->last_dst_off   = 0xFFFFFFFFu;
-    d->last_pitch     = 0xFFFFFFFFu;
-    d->last_z_off     = 0xFFFFFFFFu;
-    d->last_fog_rgb   = 0xFFFFFFFFu;
-    d->last_sc_xy     = 0xFFFFFFFFu;
-    d->last_sc_wh     = 0xFFFFFFFFu;
-    d->last_tex0_off  = 0xFFFFFFFFu;
-    d->last_tex0_w    = 0u;
-    d->last_tex0_h    = 0u;
-    d->last_tex1_off  = 0xFFFFFFFFu;
-    d->last_tex1_w    = 0u;
-    d->last_tex1_h    = 0u;
-    d->last_tex_flags = 0xFFFFFFFFu;
+    d->pipe_valid = false;
 }
 
 bool i915_probe_edid_gpio(uintptr_t mmio, uintptr_t gpio_reg, EdidModeInfo* out) {
@@ -760,19 +733,19 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.vram_bytes = d.base.fb_bytes;
         bool fp = false;
 #if defined(__x86_64__)
-        fp = pineview_requested(ring, "pnv_fp");
-        if (pineview_requested(ring, "pnv_ring128")) d.ring_bytes = 128u << 10;
-        else if (pineview_requested(ring, "pnv_ring64")) d.ring_bytes = 64u << 10;
+        fp = usr::cmdline_has(ring, "pnv_fp");
+        if (usr::cmdline_has(ring, "pnv_ring128")) d.ring_bytes = 128u << 10;
+        else if (usr::cmdline_has(ring, "pnv_ring64")) d.ring_bytes = 64u << 10;
 #endif
         pineview_accel(&d, fp);
         usr::KlogLine(ring).s("[i915] command ring KiB ").u(d.ring_bytes >> 10);
 #if defined(__x86_64__)
-        const bool async = pineview_requested(ring, "pnv_async");
-        const bool batch = pineview_requested(ring, "pnv_batch");
+        const bool async = usr::cmdline_has(ring, "pnv_async");
+        const bool batch = usr::cmdline_has(ring, "pnv_batch");
         if ((async || batch) && pineview_options(&d.base, async, batch))
             usr::KlogLine(ring).s("[i915] async ").u(async).s(" batch ").u(batch);
-        if (pineview_requested(ring, "pnv_gtt")) {
-            const bool large = pineview_requested(ring, "pnv_gtt64");
+        if (usr::cmdline_has(ring, "pnv_gtt")) {
+            const bool large = usr::cmdline_has(ring, "pnv_gtt64");
             if (large) {
                 const auto& a = pinfo.bar[2];
                 const auto& t = pinfo.bar[3];
@@ -781,8 +754,8 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     d.gtt_max_entries = pnv::extended;
             }
             const char* result = pnv::expand(d, pinfo, large);
-            if (pineview_requested(ring, "pnv_stage")) pineview_upload_init(&d.base);
-            if (pineview_requested(ring, "pnv_vbo")) pineview_vertex_probe(&d);
+            if (usr::cmdline_has(ring, "pnv_stage")) pineview_upload_init(&d.base);
+            if (usr::cmdline_has(ring, "pnv_vbo")) pineview_vertex_probe(&d);
             const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
             usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
         }
@@ -792,9 +765,6 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     d.base.hw_2d_accel = true;
     d.base.hw_3d_accel = true;
-    d.base.hw_warp1    = true;
-    d.base.hw_dual_tex = true;
-    d.base.hw_tex16    = true;
     d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 2));
@@ -809,20 +779,6 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_mode             = i915_hw_set_mode;
     d.base.hw_set_scanout          = i915_hw_set_scanout;
     d.base.hw_wait_idle            = i915_wait_idle;
-    d.base.hw_clear_z16            = i915_hw_clear_z16;
-    d.base.hw_clear_z24s8          = i915_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = i915_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = i915_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = i915_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = i915_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = i915_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = i915_hw_draw_dual_tex_tris_f;
-    d.base.hw_upload_tex           = i915_hw_upload_tex;
-    d.base.hw_set_3d_state         = i915_hw_set_3d_state;
-    legacy_3d_bind_hooks<I915Dev>(d.base);
-    d.base.hw_set_tex_meta         = i915_hw_set_tex_meta;
-    d.base.hw_create_shader        = i915_hw_create_shader;
-    d.base.hw_bind_shader          = i915_hw_bind_shader;
     d.base.hw_cursor_set           = i915_hw_cursor_set;
     d.base.hw_cursor_move          = i915_hw_cursor_move;
     i915_init_pipe(d.base);
@@ -835,11 +791,12 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Allocate 64 KiB contiguous <4 GiB DMA memory (32 KiB PRB0 ring + 4 KiB HWS + scratch + 16 KiB cursor).
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, i915_dma_va_base(), kDmaTotalBytes, 0, 132);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaTotalBytes, 0, 132);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
-        d.dma_va = i915_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
+        d.dma_va = static_cast<uintptr_t>(dma_va);
         d.dma_pa = static_cast<uint32_t>(dma_pa);
         i915_place_status_page(&d, abi::pci_bar_va(pinfo, 2), static_cast<uint32_t>(d.base.vram_bytes));
         (void)i915_ring_init(&d);

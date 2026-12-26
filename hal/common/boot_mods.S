@@ -29,6 +29,47 @@ g_mod_net_srv_start:
     .incbin "net-srv.elf"
 g_mod_net_srv_end:
 
+#if defined(__x86_64__)
+#include "intel_7260_bt_files.h"
+#define BT_FW_PATH(path) #path
+#define BT_FW_FILE(name) BT_FW_PATH(lib/firmware/intel-7260-bt/name)
+#define EMBED_BT_FILE(id, name) \
+    .balign 16 ; .global g_mod_##id##_start ; .global g_mod_##id##_end ; \
+    g_mod_##id##_start: ; .incbin BT_FW_FILE(name) ; g_mod_##id##_end: ;
+KRNL_INTEL_7260_BT_FILES(EMBED_BT_FILE)
+#undef EMBED_BT_FILE
+#undef BT_FW_FILE
+#undef BT_FW_PATH
+
+.balign 16
+.global g_mod_iwlwifi_7260_start
+.global g_mod_iwlwifi_7260_end
+g_mod_iwlwifi_7260_start:
+    .incbin "lib/firmware/iwlwifi-7260-17.ucode"
+g_mod_iwlwifi_7260_end:
+
+.global g_mod_iwlwifi_licence_start
+.global g_mod_iwlwifi_licence_end
+g_mod_iwlwifi_licence_start:
+    .incbin "lib/firmware/LICENCE.iwlwifi_firmware"
+g_mod_iwlwifi_licence_end:
+#endif
+
+#ifdef KRNL_BOOT_TOOLS
+#define TOOL_FILE(file) #file
+#ifdef __hppa__
+#define EMBED_TOOL(name) .balign 16 ! .global g_mod_##name##_start ! .global g_mod_##name##_end ! \
+    g_mod_##name##_start: ! .incbin TOOL_FILE(ext2_##name.elf) ! g_mod_##name##_end: !
+#else
+#define EMBED_TOOL(name) .balign 16 ; .global g_mod_##name##_start ; .global g_mod_##name##_end ; \
+    g_mod_##name##_start: ; .incbin TOOL_FILE(ext2_##name.elf) ; g_mod_##name##_end: ;
+#endif
+KRNL_BOOT_TOOLS(EMBED_TOOL)
+EMBED_TOOL(sysinfo)
+#undef EMBED_TOOL
+#undef TOOL_FILE
+#endif
+
 .balign 16
 .global g_mod_hello_start
 .global g_mod_hello_end
@@ -42,6 +83,22 @@ g_mod_hello_end:
 g_mod_sh_start:
     .incbin "sh.elf"
 g_mod_sh_end:
+
+#if defined(KRNL_POSIX_SHELL)
+.balign 16
+.global g_mod_ls_start
+.global g_mod_ls_end
+g_mod_ls_start:
+    .incbin "ext2_ls.elf"
+g_mod_ls_end:
+
+.balign 16
+.global g_mod_cat_start
+.global g_mod_cat_end
+g_mod_cat_start:
+    .incbin "ext2_cat.elf"
+g_mod_cat_end:
+#endif
 
 .balign 16
 .global g_mod_tmpfs_srv_start
@@ -77,6 +134,15 @@ g_mod_vmtest_end:
 g_mod_init_start:
     .incbin "init.elf"
 g_mod_init_end:
+
+#ifdef KRNL_POSIX_SHELL
+.balign 16
+.global g_mod_stat_start
+.global g_mod_stat_end
+g_mod_stat_start:
+    .incbin "ext2_stat.elf"
+g_mod_stat_end:
+#endif
 
 .balign 16
 .global g_mod_grep_start
@@ -124,7 +190,11 @@ g_mod_rshd_end:
 .global g_mod_tail_start
 .global g_mod_tail_end
 g_mod_tail_start:
+#if defined(KRNL_POSIX_SHELL)
+    .incbin "ext2_tail.elf"
+#else
     .incbin "tail.elf"
+#endif
 g_mod_tail_end:
 
 .balign 8
@@ -258,6 +328,36 @@ g_mod_nfs_srv_start:
     .incbin "nfs-srv.elf"
 g_mod_nfs_srv_end:
 
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
+.balign 16
+.global g_mod_btrfs_srv_start
+.global g_mod_btrfs_srv_end
+g_mod_btrfs_srv_start:
+    .incbin "btrfs-srv.elf"
+g_mod_btrfs_srv_end:
+
+.balign 16
+.global g_mod_squashfs_srv_start
+.global g_mod_squashfs_srv_end
+g_mod_squashfs_srv_start:
+    .incbin "squashfs-srv.elf"
+g_mod_squashfs_srv_end:
+
+.balign 16
+.global g_mod_udf_srv_start
+.global g_mod_udf_srv_end
+g_mod_udf_srv_start:
+    .incbin "udf-srv.elf"
+g_mod_udf_srv_end:
+
+.balign 16
+.global g_mod_smb_srv_start
+.global g_mod_smb_srv_end
+g_mod_smb_srv_start:
+    .incbin "smb-srv.elf"
+g_mod_smb_srv_end:
+#endif
+
 .balign 16
 .global g_mod_wm_srv_start
 .global g_mod_wm_srv_end
@@ -293,6 +393,15 @@ g_mod_snd_srv_start:
     .incbin "snd-srv.elf"
 g_mod_snd_srv_end:
 
+#ifdef KRNL_SOF_CNL
+.balign 16
+.global g_mod_sof_cnl_start
+.global g_mod_sof_cnl_end
+g_mod_sof_cnl_start:
+    .incbin "sof-cnl.ri"
+g_mod_sof_cnl_end:
+#endif
+
 .balign 16
 .global g_mod_bt_srv_start
 .global g_mod_bt_srv_end
@@ -314,7 +423,7 @@ g_mod_i2c_srv_start:
     .incbin "i2c-srv.elf"
 g_mod_i2c_srv_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gpu_srv_start
 .global g_mod_gpu_srv_end
@@ -331,11 +440,11 @@ g_mod_term_start:
 g_mod_term_end:
 
 .balign 16
-.global g_mod_font8x16_start
-.global g_mod_font8x16_end
-g_mod_font8x16_start:
-    .incbin "font8x16.psf"
-g_mod_font8x16_end:
+.global g_mod_console_font_start
+.global g_mod_console_font_end
+g_mod_console_font_start:
+    .incbin "console8x16.psf"
+g_mod_console_font_end:
 
 .balign 16
 .global g_mod_font8x8_start
@@ -351,6 +460,7 @@ g_mod_cursor_cur_start:
     .incbin "cursor.cur"
 g_mod_cursor_cur_end:
 
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_tri3d_start
 .global g_mod_tri3d_end
@@ -358,7 +468,6 @@ g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
 .balign 16
 .global g_mod_gldemo_start
 .global g_mod_gldemo_end
@@ -381,7 +490,7 @@ g_mod_glgears_start:
 g_mod_glgears_end:
 #endif
 
-#if defined(__riscv)
+#if defined(__riscv) && __riscv_xlen == 64
 .balign 16
 .global g_mod_bench_rt_start
 .global g_mod_bench_rt_end
@@ -439,4 +548,19 @@ g_mod_acpi_battery_drv_end:
 g_mod_cpu_power_drv_start:
     .incbin "cpu-power-drv.elf"
 g_mod_cpu_power_drv_end:
+
+.balign 16
+.global g_mod_parport_drv_start
+.global g_mod_parport_drv_end
+g_mod_parport_drv_start:
+    .incbin "parport-drv.elf"
+g_mod_parport_drv_end:
+#endif
+#ifdef KRNL_RASPI
+.balign 16
+.global g_mod_bcm_temp_drv_start
+.global g_mod_bcm_temp_drv_end
+g_mod_bcm_temp_drv_start:
+    .incbin "bcm-temp-drv.elf"
+g_mod_bcm_temp_drv_end:
 #endif

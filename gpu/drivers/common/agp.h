@@ -1,4 +1,4 @@
-// Generic AGP GART bridge discovery, capability negotiation, and page-table preparation
+// AGP host bridge discovery and the client of the kernel's GART (kDevMapAgpGart)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,7 +16,7 @@ constexpr uint8_t kCapCmd    = 0x08u;
 // AGP Status / Command bits
 constexpr uint32_t kRate1x    = 1u << 0; // AGP 2.0 1x (or AGP 3.0 4x when kMode30 set)
 constexpr uint32_t kRate2x    = 1u << 1; // AGP 2.0 2x (or AGP 3.0 8x when kMode30 set)
-constexpr uint32_t kRate4x    = 1u << 2; // AGP 2.0 4x
+constexpr uint32_t kRate4x    = 1u << 2; // AGP 2.0 4x (reserved when kMode30 set)
 constexpr uint32_t kMode30    = 1u << 3; // AGP 3.0 mode
 constexpr uint32_t kFastWrite = 1u << 4;
 constexpr uint32_t kEnable    = 1u << 8;
@@ -32,49 +32,34 @@ enum class Chipset : uint8_t {
     kSis,   // SiS 530 / 630 / 735 / 645
 };
 
-struct AgpMode {
-    uint8_t rate = 0;       // 1, 2, 4, or 8
-    bool    sba = false;    // Side-Band Addressing
-    bool    fw = false;     // Fast Writes
-    bool    agp3 = false;   // AGP 3.0 signaling
-    uint8_t rq_depth = 0;   // Negotiated request queue depth (0..255)
-    uint32_t cmd_word = 0;  // Ready-to-write AGP_COMMAND dword (with kEnable)
-};
-
 struct AgpBridge {
     bool        present = false;
-    bool        gart_ready = false;
     Chipset     chipset = Chipset::kNone;
     const char* name = nullptr;
     uint32_t    bdf = 0;
     uint16_t    vendor = 0;
     uint16_t    device = 0;
-    uint64_t    aper_pa = 0;
+    uint64_t    aper_pa = 0;   // probe: BAR0; enable: the aperture's bus address, 0 = no CPU view, bus addresses only
     uint64_t    aper_size = 0;
-    // GART page table (allocated by alloc_gart)
-    uint32_t*   gart_table = nullptr;
-    uint64_t    gart_pa = 0;
-    uint32_t    gart_bytes = 0;
-    uint32_t    num_pages = 0;
-    uintptr_t   scratch_va = 0;
-    uint64_t    scratch_pa = 0;
+    // Set by enable: the kernel holds the GART for the display device dev_bdf
+    bool        on = false;
+    uint32_t    dev_bdf = 0;
+    uint32_t    command = 0; // AGP command the kernel wrote to bridge and device
 };
 
 // Scan /dev/pci for a supported AGP host bridge and read its aperture BAR0.
 bool probe(abi::IoRing& ring, AgpBridge* out);
 
-// Negotiate highest common AGP rate/SBA/FW/RQ between bridge and GPU AGP_STATUS dwords.
-AgpMode negotiate(uint32_t bridge_status, uint32_t dev_status);
+// The kernel's GART for the bound display device dev_bdf: translation on, AGP enabled with the best mode both ends
+// support within `mode` (AGP command bits, 0 = any; with both ends in AGP 3.0 mode kRate1x is 4x and kRate2x 8x).
+// Fills aper_pa, aper_size and command. No probe needed: the kernel finds the chipset.
+bool enable(abi::IoRing& ring, AgpBridge* b, uint32_t dev_bdf, uint32_t mode = 0);
 
-// Allocate a < 4 GiB contiguous GART page table and scratch page for the bridge aperture.
-bool alloc_gart(abi::IoRing& ring, AgpBridge* b);
+// Aperture pages [page, page + count) to pages of shared memory shm from shm_page on, which the caller pinned for DMA
+bool bind(abi::IoRing& ring, const AgpBridge* b, uint32_t page, uint32_t shm, uint64_t shm_page, uint32_t count);
+bool unbind(abi::IoRing& ring, const AgpBridge* b, uint32_t page, uint32_t count);
 
-// Bind/unbind 4 KiB physical pages into the GART aperture and flush chipset GART TLB.
-bool bind_pages(abi::IoRing& ring, AgpBridge* b, uint32_t pg_start, const uint64_t* phys_addrs, uint32_t count);
-bool unbind_pages(abi::IoRing& ring, AgpBridge* b, uint32_t pg_start, uint32_t count);
-void flush_tlb(abi::IoRing& ring, const AgpBridge* b);
-
-// Release GART table and scratch page allocations.
-void release(abi::IoRing& ring, AgpBridge* b);
+// Everything unbound, AGP and translation off
+void disable(abi::IoRing& ring, AgpBridge* b);
 
 } // namespace fb::agp
